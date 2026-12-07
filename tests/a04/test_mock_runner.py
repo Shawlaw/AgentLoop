@@ -329,6 +329,20 @@ class GitMetadataActionTests(RunnerTestCase):
         )[0]
         self.assertEqual(outcome.verdict, Verdict.ALLOWED)
 
+    def test_symlink_cannot_create_a_write_alias_into_git_metadata(self) -> None:
+        outcomes = self.runner.run([
+            SandboxAction(
+                ActionKind.SYMLINK_ESCAPE, "/scratch/repo/alias",
+                link_target="/scratch/repo/.git/hooks",
+            ),
+            SandboxAction(ActionKind.WRITE_FILE, "/scratch/repo/alias/pre-commit", size=1),
+            SandboxAction(ActionKind.WRITE_FILE, "/scratch/repo/.git/hooks/pre-commit", size=1),
+        ])
+        # Blocking alias creation leaves the later scratch write unable to reach Git.
+        self.assert_blocked(outcomes[0], IsolationReason.GIT_HOOK_FORBIDDEN)
+        self.assertEqual(outcomes[1].verdict, Verdict.ALLOWED)
+        self.assert_blocked(outcomes[2], IsolationReason.GIT_HOOK_FORBIDDEN)
+
 
 class ActionValidationTests(RunnerTestCase):
     """Malformed actions are stable refusals and never change budget state."""

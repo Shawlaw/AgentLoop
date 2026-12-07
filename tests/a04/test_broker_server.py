@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import io
 import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest import mock
 
 from agent_loop.broker import (
     Broker,
@@ -628,6 +631,39 @@ class CapabilityRefusalTests(BrokerUnitTestCase):
             harness.issuer.remaining_requests(capability.capability_id),
             harness.policy.max_requests_per_capability,
         )
+
+    def test_trusted_time_is_sampled_after_acquiring_the_budget_lock(self) -> None:
+        harness = make_harness()
+        capability = issue_capability(harness)
+        issuer = harness.issuer
+        lock = issuer._lock
+        attempting = threading.Event()
+        sampled = threading.Event()
+
+        class _ObservedLock:
+            def __enter__(self) -> None:
+                attempting.set()
+                lock.acquire()
+
+            def __exit__(self, *exc: object) -> None:
+                lock.release()
+
+        def sample() -> int:
+            sampled.set()
+            return harness.clock()
+
+        with mock.patch.object(issuer, "_lock", _ObservedLock()):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with lock:
+                    spend = pool.submit(_refusal, issuer.consume, capability, EPOCH, sample)
+                    self.assertTrue(attempting.wait(5), "consume never attempted the budget lock")
+                    self.assertFalse(sampled.is_set(), "clock sampled before the lock was acquired")
+                    self.assertFalse(spend.done())
+                    harness.clock.advance(61)
+                self.assertEqual(spend.result(timeout=5), BrokerReason.CAPABILITY_EXPIRED)
+
+        self.assertTrue(sampled.is_set())
+        self.assertEqual(issuer.remaining_requests(capability.capability_id), capability.request_budget)
 
     def test_broken_trusted_clock_rejected(self) -> None:
         harness = make_harness()
@@ -1319,53 +1355,60 @@ class MockServerFramingTests(IntegrationTestCase):
         payload = json.dumps(self.envelope()).encode("utf-8")
         raw = self._raw_request([], payload)
         response = raw_http_exchange(server.port, raw)
-        if response:
-            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        head, _, body = response.partition(b"\r\n\r\n")
+        self.assertIn(b" 408 ", head.split(b"\r\n", 1)[0])
+        self.assertEqual(json.loads(body), {"ok": False, "reason": BrokerReason.TIMEOUT.value})
         self.assertEqual(self.broker.events(), ())
         self.assertEqual(self.provider.requests(), ())
 
     def test_slow_incremental_headers_cut_by_absolute_deadline(self) -> None:
-        import socket
-        import time as time_module
+        clock = _StepClock(step=0.0)
+        request_line = b"POST /broker/request HTTP/1.1\r\n"
+        first_header = b"Host: 127.0.0.1\r\n"
+        progress = request_line + first_header + b"Co"
+        read = bytearray()
+        used_timeouts: list[float] = []
+        written = bytearray()
+        assert_equal = self.assertEqual
 
-        original_timeout = server_module.INBOUND_TIMEOUT_S
-        original_class_timeout = server_module._BrokerHandler.timeout
-        server_module.INBOUND_TIMEOUT_S = 0.25
-        server_module._BrokerHandler.timeout = 0.25
-        server = MockBrokerServer(self.broker, clock=self.clock).start()
-        self.addCleanup(server.stop)
-        payload = json.dumps(self.envelope()).encode("utf-8")
-        request = (
-            b"POST /broker/request HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Content-Type: application/json\r\n"
-            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
-            + payload
+        class _ScriptedSocket:
+            def makefile(self, *args: object) -> io.BytesIO:
+                return io.BytesIO()
+
+            def settimeout(self, timeout: float) -> None:
+                self.timeout = timeout
+
+            def recv(self, size: int) -> bytes:
+                assert_equal(size, 1)
+                index = len(read)
+                used_timeouts.append(self.timeout)
+                delays = {0: 4.0, len(request_line): 2.5, len(progress) - 1: 2.75}
+                clock.advance(delays.get(index, 0.0))
+                chunk = progress[index : index + 1]
+                if not chunk:
+                    raise AssertionError("request read past its deadline")
+                read.extend(chunk)
+                return chunk
+
+            def sendall(self, data: bytes) -> None:
+                written.extend(data)
+
+        broker = mock.Mock(wraps=self.broker)
+        trusted_clock = mock.Mock(wraps=self.clock)
+        server = SimpleNamespace(
+            broker=broker, clock=trusted_clock, monotonic=clock, endpoint="/broker/request"
         )
-        try:
-            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as connection:
-                # Each gap is below the inactivity timeout, but the total header
-                # phase exceeds the absolute deadline.  The body is sent in one
-                # write after the headers so a reverted implementation (idle
-                # timeout only) can still authenticate and reach egress.
-                split = request.index(b"\r\n\r\n") + 4
-                header_bytes, body_bytes = request[:split], request[split:]
-                try:
-                    for index in range(0, len(header_bytes), 2):
-                        connection.sendall(header_bytes[index : index + 2])
-                        time_module.sleep(0.03)
-                    connection.sendall(body_bytes)
-                except (ConnectionError, OSError):
-                    pass
-                try:
-                    response = connection.recv(65536)
-                except (ConnectionError, OSError):
-                    response = b""
-        finally:
-            server_module.INBOUND_TIMEOUT_S = original_timeout
-            server_module._BrokerHandler.timeout = original_class_timeout
-        if response:
-            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        server_module._BrokerHandler(_ScriptedSocket(), ("127.0.0.1", 12345), server)
+        self.assertEqual(read, progress)
+        self.assertEqual(used_timeouts[0], 5.0)
+        self.assertEqual(used_timeouts[len(request_line)], 5.0)
+        self.assertEqual(used_timeouts[len(request_line) + 1 :], [2.5] * (len(first_header) + 1))
+        head, body = written.split(b"\r\n\r\n", 1)
+        self.assertIn(b" 408 ", head.split(b"\r\n", 1)[0])
+        self.assertIn(b"Connection: close", head)
+        self.assertEqual(json.loads(body), {"ok": False, "reason": BrokerReason.TIMEOUT.value})
+        trusted_clock.assert_not_called()
+        self.assertEqual(broker.mock_calls, [])
         self.assertEqual(self.broker.events(), ())
         self.assertEqual(self.provider.requests(), ())
 
@@ -1393,8 +1436,9 @@ class MockServerFramingTests(IntegrationTestCase):
         payload = json.dumps(self.envelope()).encode("utf-8")
         raw = self._raw_request([], payload)
         response = raw_http_exchange(server.port, raw)
-        if response:
-            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        head, _, body = response.partition(b"\r\n\r\n")
+        self.assertIn(b" 408 ", head.split(b"\r\n", 1)[0])
+        self.assertEqual(json.loads(body), {"ok": False, "reason": BrokerReason.TIMEOUT.value})
         self.assertEqual(self.broker.events(), ())
         self.assertEqual(self.provider.requests(), ())
 
@@ -1539,18 +1583,37 @@ class MockHeaderLimitTests(unittest.TestCase):
         self.assertEqual(len(self.egress.calls), 1)
         self.assertIs(self.issuer.is_revoked(self.capability.capability_id), False)
 
-    def test_value_above_shared_limit_revokes_and_audits(self) -> None:
-        status, payload = self._post(
-            {"content-type": "application/json", "accept": "a" * 1100}
-        )
+    def _assert_overflow_revokes_and_audits(self, headers: dict[str, str]) -> None:
+        status, payload = self._post(headers)
         self.assertEqual(status, 403)
         self.assertEqual(payload["reason"], BrokerReason.HEADER_TOO_LARGE.value)
         self.assertTrue(self.issuer.is_revoked(self.capability.capability_id))
         self.assertEqual(self.egress.calls, [])
+        self.assertEqual(len(self.broker.events()), 1)
         event = self.broker.events()[-1]
         self.assertEqual(event.reason, BrokerReason.HEADER_TOO_LARGE)
         status, payload = self._post({"content-type": "application/json"})
+        self.assertEqual(status, 403)
         self.assertEqual(payload["reason"], BrokerReason.CAPABILITY_REVOKED.value)
+
+    def test_value_above_shared_limit_revokes_and_audits(self) -> None:
+        self._assert_overflow_revokes_and_audits(
+            {"content-type": "application/json", "accept": "a" * 1100}
+        )
+
+    def test_name_above_shared_limit_revokes_and_audits(self) -> None:
+        self._assert_overflow_revokes_and_audits({"a" * 65: "value"})
+
+    def test_name_above_generic_json_key_limit_revokes_and_audits(self) -> None:
+        self._assert_overflow_revokes_and_audits({"a" * 257: "value"})
+
+    def test_count_above_shared_limit_revokes_and_audits(self) -> None:
+        self._assert_overflow_revokes_and_audits({f"x-test-{index}": "value" for index in range(17)})
+
+    def test_aggregate_above_shared_limit_revokes_and_audits(self) -> None:
+        self._assert_overflow_revokes_and_audits({
+            name: "a" * 1024 for name in ("accept", "content-type", "user-agent", "x-opencode-session")
+        })
 
 
 class SanitisedRefusalTests(unittest.TestCase):

@@ -23,10 +23,10 @@ Transport guarantees:
   ``ssl.create_default_context`` (which honours ``SSLKEYLOGFILE`` and would write
   TLS session keys while certificate checks still pass); key logging is forced
   off at construction and rejected again at every open;
-* cancellation is **per send**: the client gives each transport call its own
-  :class:`_Cancellation`, so overlapping requests never share ownership.  A
-  timed-out phase cancels only that request's registered connection; a value
-  published after cancellation is disposed by the worker instead of being used;
+* cancellation is **per send**: overlapping requests never share ownership.
+  A timed-out phase closes its registered connection and any unclaimed result.
+  Workers dispose of results returned after cancellation, and established HTTP
+  connections have implicit reconnect disabled;
 * one absolute monotonic deadline is enforced *inside* each blocking phase:
   connection establishment (including DNS and TLS handshake), the request write
   and response-header parsing run under a deadline watchdog that cancels the
@@ -39,9 +39,9 @@ Transport guarantees:
   compared byte-for-byte, chunked bodies are parsed by this module with strict
   chunk-size, chunk-data and trailer grammar (no delegating to the stdlib trailer
   reader, no unsupported extensions, no forbidden trailer fields);
-* provider header parser defects are rejected before framing classification, so
-  a malformed header cannot hide later framing fields from the singleton and
-  conflict checks;
+* provider informational responses are rejected before the stdlib can skip
+  their headers. Final header parser defects are rejected before framing
+  classification;
 * refusals are sanitised: parser/transport failures are mapped to stable reasons
   without keeping raw provider text in the exception chain;
 * the whole 300-399 redirect class is refused, bodies respect the byte ceiling,
@@ -179,12 +179,13 @@ def _close_quietly(target: object | None) -> None:
 class _Cancellation:
     """Per-send cancellation state: the only owner of one request's I/O."""
 
-    __slots__ = ("_event", "_lock", "_resources")
+    __slots__ = ("_event", "_lock", "_resources", "_outcome")
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._resources: list[object] = []
+        self._outcome: tuple[bool, object] | None = None
 
     def register(self, resource: object) -> None:
         """Register a resource; close it immediately if already cancelled."""
@@ -203,11 +204,48 @@ class _Cancellation:
             self._event.set()
             resources = self._resources
             self._resources = []
+            outcome = self._outcome
+            self._outcome = None
+        if outcome is not None:
+            failed, value = outcome
+            if not failed and all(resource is not value for resource in resources):
+                resources.append(value)
         for resource in resources:
             _close_quietly(resource)
 
     def is_cancelled(self) -> bool:
         return self._event.is_set()
+
+    def publish(self, value: object, *, failed: bool = False) -> None:
+        with self._lock:
+            if not self._event.is_set():
+                self._outcome = (failed, value)
+                return
+        if not failed:
+            _close_quietly(value)
+
+    def take_outcome(self) -> tuple[bool, object] | None:
+        with self._lock:
+            outcome = self._outcome
+            self._outcome = None
+            return outcome
+
+
+class _FinalHTTPResponse(http.client.HTTPResponse):
+    """Refuse informational responses before HTTPResponse.begin skips them."""
+
+    def _read_status(self) -> tuple[str, int, str]:
+        version, status, reason = super()._read_status()
+        if 100 <= status < 200:
+            raise Refused(BrokerReason.RESPONSE_INVALID, "provider sent an informational response")
+        return version, status, reason
+
+
+def _configure_connection(connection: http.client.HTTPConnection) -> None:
+    # Our watchdog can clear sock while the write worker is being scheduled.
+    # HTTPConnection.send must never open another socket in that case.
+    connection.auto_open = False
+    connection.response_class = _FinalHTTPResponse
 
 
 def _new_client_context() -> ssl.SSLContext:
@@ -279,6 +317,7 @@ class TLSConnectionTransport:
         connection = http.client.HTTPSConnection(
             host, port=port, timeout=timeout, context=context
         )
+        _configure_connection(connection)
         # Register before connect so a deadline can cancel this request's I/O
         # even while DNS or the handshake is still pending.  Cancellation state
         # is per call; there is no transport-wide pending slot.
@@ -334,9 +373,12 @@ class LoopbackMockTransport:
             connection = self._connection_factory(host, port, timeout, cancellation)
             if connection is None:  # pragma: no cover - defensive
                 raise Refused(BrokerReason.TRANSPORT_ERROR, "connection factory returned nothing")
+            if isinstance(connection, http.client.HTTPConnection):
+                _configure_connection(connection)
             cancellation.register(connection)
             return connection
         connection = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        _configure_connection(connection)
         cancellation.register(connection)
         connection.connect()
         return connection
@@ -384,10 +426,11 @@ class _Deadline:
     def arm(self, sock: object | None) -> None:
         """Set the socket timeout to the remaining budget before one read."""
 
+        left = self.remaining()
         if sock is None or not hasattr(sock, "settimeout"):
             return
         try:
-            sock.settimeout(max(self.remaining(), 0.001))
+            sock.settimeout(left)
         except OSError:  # pragma: no cover - closed socket race
             pass
 
@@ -402,24 +445,20 @@ def _call_with_deadline(
     DNS resolution, TCP connect, the TLS handshake and response-header parsing
     can stay inside one C call that no socket timeout is guaranteed to
     interrupt.  The phase runs in a daemon worker; on expiry only this request's
-    cancellation handle is fired (closing its registered connection), and a
-    value published after cancellation is closed by the worker rather than
-    handed to a caller that has already unwound.
+    cancellation handle closes the registered connection and any result the
+    caller has yet to claim. Late results are closed by the worker.
     """
-
-    outcome: dict[str, object] = {}
 
     def run() -> None:
         try:
+            deadline.check()
+            if cancellation.is_cancelled():
+                return
             value = operation()
         except BaseException as exc:  # noqa: BLE001 - re-raised in caller thread
-            outcome["error"] = exc
-            return
-        if cancellation.is_cancelled():
-            _close_quietly(value)
-            outcome["late"] = True
-            return
-        outcome["value"] = value
+            cancellation.publish(exc, failed=True)
+        else:
+            cancellation.publish(value)
 
     worker = threading.Thread(target=run, daemon=True, name="a04-egress-phase")
     try:
@@ -434,13 +473,16 @@ def _call_with_deadline(
         raise Refused(
             BrokerReason.TIMEOUT, "provider phase exceeded the monotonic deadline"
         )
-    if "error" in outcome:
-        raise outcome["error"]  # type: ignore[misc]
-    if "late" in outcome:  # pragma: no cover - late value after cancellation
+    outcome = cancellation.take_outcome()
+    if outcome is None:
         raise Refused(
-            BrokerReason.TIMEOUT, "provider phase completed after cancellation"
+            BrokerReason.TIMEOUT, "provider phase was cancelled"
         )
-    return outcome["value"]
+    failed, value = outcome
+    if failed:
+        assert isinstance(value, BaseException)
+        raise value
+    return value
 
 
 def validate_target(policy: BrokerPolicy, origin: object, method: object, path: object) -> ValidatedTarget:
@@ -767,7 +809,7 @@ class HttpEgressClient:
             )
             deadline.check()
             status = getattr(response, "status", None)
-            if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+            if isinstance(status, bool) or not isinstance(status, int) or not 200 <= status <= 599:
                 raise Refused(BrokerReason.RESPONSE_INVALID, "provider status is invalid")
             if is_redirect(status):
                 raise Refused(BrokerReason.REDIRECT_NOT_ALLOWED, "provider returned a redirect")

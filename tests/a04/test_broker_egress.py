@@ -7,6 +7,7 @@ import ssl
 import threading
 import time
 import unittest
+from unittest import mock
 
 import http.client
 
@@ -121,6 +122,31 @@ class _FakeConnection:
         self.closed = True
 
 
+class _OfflineHTTPConnection(http.client.HTTPConnection):
+    """Exercise stdlib request and auto-open behavior with an in-memory socket."""
+
+    def __init__(self, *, close_before_request: bool = False) -> None:
+        super().__init__("provider.invalid")
+        self.close_before_request = close_before_request
+        self.connect_attempts = 0
+        self.request_attempts = 0
+        self.sent: list[bytes] = []
+
+    def connect(self) -> None:
+        self.connect_attempts += 1
+        self.sock = mock.Mock()
+        self.sock.sendall.side_effect = self.sent.append
+
+    def request(self, *args, **kwargs) -> None:
+        self.request_attempts += 1
+        if self.close_before_request:
+            self.close()
+        super().request(*args, **kwargs)
+
+    def getresponse(self) -> _FakeResponse:
+        return _FakeResponse()
+
+
 class _FakeFactory:
     """Connection factory that records opens (never touches a socket)."""
 
@@ -227,27 +253,22 @@ class TransportConfigurationTests(unittest.TestCase):
     def test_key_logging_change_after_construction_is_refused(self) -> None:
         import os
         import tempfile
-        import uuid
 
         transport = TLSConnectionTransport()
         snapshot = transport.ssl_snapshot()
         self.assertFalse(snapshot["key_logging"])
-        keylog_path = os.path.join(
-            tempfile.gettempdir(), f"a04-keys-{uuid.uuid4().hex}.log"
-        )
-        transport._context.keylog_filename = keylog_path  # noqa: SLF001
-        try:
-            reason = _refusal(
-                transport.open,
-                "provider.invalid",
-                443,
-                5.0,
-                egress_module._Cancellation(),
-            )
-        finally:
-            transport._context.keylog_filename = None  # noqa: SLF001
-            if os.path.exists(keylog_path):
-                os.unlink(keylog_path)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
+            transport._context.keylog_filename = os.path.join(directory, "keys.log")  # noqa: SLF001
+            try:
+                with mock.patch.object(
+                    http.client, "HTTPSConnection", side_effect=AssertionError("TLS connection attempted")
+                ) as constructor:
+                    reason = _refusal(
+                        transport.open, "provider.invalid", 443, 5.0, egress_module._Cancellation()
+                    )
+                    constructor.assert_not_called()
+            finally:
+                transport._context.keylog_filename = None  # noqa: SLF001
         self.assertEqual(reason, BrokerReason.POLICY_INVALID)
 
     def test_tls_context_verification_is_forced(self) -> None:
@@ -339,7 +360,10 @@ class TransportConfigurationTests(unittest.TestCase):
         assert context is not None
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
-        self.assertTrue(_SpyHTTPSConnection.instances[0].connected)
+        connection = _SpyHTTPSConnection.instances[0]
+        self.assertTrue(connection.connected)
+        self.assertFalse(connection.auto_open)
+        self.assertIs(connection.response_class, egress_module._FinalHTTPResponse)
 
     def test_open_rechecks_verification(self) -> None:
         transport = TLSConnectionTransport()
@@ -483,61 +507,52 @@ class ChunkedSingleReadTests(unittest.TestCase):
         response.fp = stream
         return response
 
-    def test_incremental_chunk_data_cannot_outlive_the_deadline(self) -> None:
+    def _assert_deadline_in_phase(self, prefix: bytes, final_read: bytes, read_size: int) -> None:
         clock = _StepClock()
+        timeouts: list[float] = []
+        reads: list[tuple[int, bytes]] = []
+        remaining_before_read: list[float] = []
+        parts = iter([bytes((byte,)) for byte in prefix] + [final_read])
+        assert_equal = self.assertEqual
+
+        class _Socket:
+            def settimeout(self, timeout: float) -> None:
+                timeouts.append(timeout)
 
         class _Stream:
-            def __init__(self) -> None:
-                self.steps = [b"5", b"\r", b"\n", b"hello", b"\r", b"\n"]
-                self.calls = 0
-
             def read1(self, size: int) -> bytes:
-                self.calls += 1
-                clock.advance(2.0)
-                return self.steps.pop(0) if self.steps else b""
-
-        stream = _Stream()
-        connection = _FakeConnection(self._response_with_stream(stream))
-        client = _mock_client(
-            make_policy(request_timeout_s=5), _FakeFactory(connection), clock
-        )
-        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
-        self.assertEqual(reason, BrokerReason.TIMEOUT)
-        self.assertGreater(stream.calls, 1)
-
-    def test_incremental_trailer_cannot_outlive_the_deadline(self) -> None:
-        clock = _StepClock()
-
-        class _Stream:
-            def __init__(self) -> None:
-                # Small chunks complete quickly; the trailer read then consumes
-                # the rest of the budget one single read at a time.
-                self.steps = [
-                    (b"2", 0.1),
-                    (b"\r", 0.1),
-                    (b"\n", 0.1),
-                    (b"{}", 0.1),
-                    (b"\r", 0.1),
-                    (b"\n", 0.1),
-                    (b"0", 0.1),
-                    (b"\r", 0.1),
-                    (b"\n", 0.1),
-                    (b"X", 10.0),
-                ]
-
-            def read1(self, size: int) -> bytes:
-                if not self.steps:
-                    return b""
-                data, advance = self.steps.pop(0)
-                clock.advance(advance)
+                assert_equal(len(timeouts), len(reads) + 1)
+                remaining_before_read.append(105.0 - clock())
+                data = next(parts)
+                reads.append((size, data))
+                if len(reads) == len(prefix):
+                    clock.now = 104.9995
+                else:
+                    clock.advance(0.25)
                 return data
 
         connection = _FakeConnection(self._response_with_stream(_Stream()))
+        connection.sock = _Socket()
         client = _mock_client(
             make_policy(request_timeout_s=5), _FakeFactory(connection), clock
         )
         reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
         self.assertEqual(reason, BrokerReason.TIMEOUT)
+        self.assertEqual(b"".join(data for _, data in reads), prefix + final_read)
+        self.assertEqual(reads[-1], (read_size, final_read))
+        self.assertEqual(timeouts, remaining_before_read)
+
+    def test_incremental_chunk_size_cannot_outlive_the_deadline(self) -> None:
+        self._assert_deadline_in_phase(b"2\r", b"\n", 1)
+
+    def test_incremental_chunk_data_cannot_outlive_the_deadline(self) -> None:
+        self._assert_deadline_in_phase(b"3\r\n{", b"}", 2)
+
+    def test_incremental_chunk_terminator_cannot_outlive_the_deadline(self) -> None:
+        self._assert_deadline_in_phase(b"2\r\n{}\r", b"\n", 1)
+
+    def test_incremental_trailer_cannot_outlive_the_deadline(self) -> None:
+        self._assert_deadline_in_phase(b"2\r\n{}\r\n0\r\nX-", b"A", 1)
 
 
 class RedirectClassTests(unittest.TestCase):
@@ -657,6 +672,16 @@ class ProviderFramingTests(unittest.TestCase):
     def test_missing_framing_refused(self) -> None:
         reason = self._exchange(self._raw([("Content-Type", "application/json")], b'{"ok":true}'))
         self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_informational_response_cannot_hide_malformed_headers(self) -> None:
+        final = self._raw([("Content-Length", "2")], b"{}")
+        for interim in (
+            b"HTTP/1.1 100 Continue\r\nMalformed header line\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n",
+        ):
+            with self.subTest(interim=interim):
+                self.assertEqual(self._exchange(interim + final), BrokerReason.RESPONSE_INVALID)
 
     def test_malformed_provider_header_line_refused(self) -> None:
         body = b'{"ok":true}'
@@ -915,6 +940,107 @@ class DeadlineTests(unittest.TestCase):
         while not connection.closed and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(connection.closed, "late unregistered connection was not disposed")
+
+    def test_watchdog_disposes_results_published_before_cancellation(self) -> None:
+        for phase in ("open", "getresponse"):
+            with self.subTest(phase=phase):
+                entered = threading.Event()
+                release = threading.Event()
+                result = mock.Mock()
+                cancellation = egress_module._Cancellation()
+                if phase == "getresponse":
+                    cancellation.register(_FakeConnection())
+
+                def operation() -> object:
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("watchdog did not release the operation")
+                    return result
+
+                class _PhaseThread(threading.Thread):
+                    def join(self, timeout: float | None = None) -> None:
+                        if not entered.wait(5):
+                            raise AssertionError("worker never entered the operation")
+
+                    def is_alive(self) -> bool:
+                        # The watchdog sees a pending worker, then the worker
+                        # publishes before the watchdog runs its timeout branch.
+                        pending = super().is_alive()
+                        release.set()
+                        super().join(5)
+                        if super().is_alive():
+                            raise AssertionError("worker never finished publishing")
+                        return pending
+
+                with mock.patch.object(egress_module.threading, "Thread", _PhaseThread):
+                    self.assertEqual(
+                        _refusal(
+                            egress_module._call_with_deadline,
+                            operation,
+                            egress_module._Deadline(_StepClock(), 5),
+                            cancellation,
+                        ),
+                        BrokerReason.TIMEOUT,
+                    )
+                result.close.assert_called_once_with()
+
+    def test_write_worker_released_after_cancellation_cannot_request(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        phases: list[threading.Thread] = []
+        connection = _OfflineHTTPConnection()
+        connection.connect()
+
+        class _PhaseThread(threading.Thread):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.is_write_phase = len(phases) == 1
+                phases.append(self)
+
+            def run(self) -> None:
+                if self.is_write_phase:
+                    entered.set()
+                    if not release.wait(5):
+                        return
+                super().run()
+
+            def join(self, timeout: float | None = None) -> None:
+                if self.is_write_phase and not release.is_set():
+                    if not entered.wait(5):
+                        raise AssertionError("write worker never reached its gate")
+                    return  # Model the watchdog's join expiring.
+                super().join(timeout)
+
+        client = _mock_client(self.policy, _FakeFactory(connection), _StepClock())
+        try:
+            with mock.patch.object(egress_module.threading, "Thread", _PhaseThread):
+                reason = _refusal(
+                    client.send, "https://provider.invalid", "GET", "/v1/models",
+                    {"authorization": "Bearer synthetic"}, b"",
+                )
+            self.assertEqual(reason, BrokerReason.TIMEOUT)
+            self.assertIsNone(connection.sock)
+        finally:
+            release.set()
+            for worker in phases:
+                worker.join(5)
+        self.assertFalse(phases[1].is_alive())
+        self.assertEqual(connection.request_attempts, 0)
+        self.assertEqual(connection.connect_attempts, 1)
+        self.assertEqual(connection.sent, [])
+
+    def test_cleared_socket_cannot_implicitly_reconnect_during_request(self) -> None:
+        connection = _OfflineHTTPConnection(close_before_request=True)
+        connection.connect()
+        client = _mock_client(self.policy, _FakeFactory(connection))
+        reason = _refusal(
+            client.send, "https://provider.invalid", "GET", "/v1/models",
+            {"authorization": "Bearer synthetic"}, b"",
+        )
+        self.assertEqual(reason, BrokerReason.TRANSPORT_ERROR)
+        self.assertEqual(connection.request_attempts, 1)
+        self.assertEqual(connection.connect_attempts, 1)
+        self.assertEqual(connection.sent, [])
 
     def test_pending_connect_phase_times_out_and_cleans_up(self) -> None:
         release = threading.Event()

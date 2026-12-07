@@ -888,17 +888,18 @@ class _InboundReader:
     def reset_deadline(self) -> None:
         self._deadline = None
 
-    def _start(self) -> float:
-        if self._deadline is None:
-            self._deadline = self._monotonic() + self._timeout_s
-        return self._deadline
-
     def _recv(self, size: int) -> bytes:
-        deadline = self._start()
+        deadline = self._deadline
+        if deadline is None:
+            self._connection.settimeout(self._timeout_s)
+            data = self._connection.recv(size)
+            if data:
+                self._deadline = self._monotonic() + self._timeout_s
+            return data
         left = deadline - self._monotonic()
         if left <= 0:
             raise TimeoutError("inbound request exceeded the absolute deadline")
-        self._connection.settimeout(max(left, 0.001))
+        self._connection.settimeout(left)
         data = self._connection.recv(size)
         if self._monotonic() >= deadline:
             raise TimeoutError("inbound request outlived the absolute deadline")
@@ -956,17 +957,40 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def handle_one_request(self) -> None:
-        reset = getattr(self.rfile, "reset_deadline", None)
-        if callable(reset):
-            reset()
+        # The stdlib dispatcher swallows parsing timeouts. Keep the request
+        # line limit and parser, but handle read timeouts at this boundary.
+        self.rfile.reset_deadline()
+        self.requestline = ""
+        self.request_version = self.protocol_version
+        self.command = None
         try:
-            super().handle_one_request()
+            self.raw_requestline = self.rfile.readline(65537)
+            if len(self.raw_requestline) > 65536:
+                self.send_error(414)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                return
         except TimeoutError:
             self.close_connection = True
             try:
+                self.connection.settimeout(INBOUND_TIMEOUT_S)
                 self._send_json(408, {"ok": False, "reason": BrokerReason.TIMEOUT.value})
             except OSError:
                 pass
+            return
+
+        try:
+            method = getattr(self, "do_" + self.command, None)
+            if method is None:
+                self.send_error(501, "Unsupported method")
+                return
+            method()
+            self.wfile.flush()
+        except TimeoutError:
+            self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib signature
         self._send_json(405, {"ok": False, "reason": BrokerReason.METHOD_NOT_ALLOWED.value})
@@ -1067,6 +1091,7 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
                 reason=BrokerReason.REQUEST_INVALID,
                 max_bytes=MAX_ENVELOPE_BYTES,
                 max_string_chars=_base64_chars_for(MAX_ENVELOPE_BYTES) + MAX_ENVELOPE_FIELD_CHARS,
+                key_limit_exempt_path=("request", "headers"),
             )
         except Refused as exc:
             failure = (exc.reason, exc.detail)
@@ -1176,10 +1201,8 @@ def _decode_request(envelope: object, *, max_body_bytes: int) -> BrokerRequest:
     for name, value in headers_payload.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.headers must be strings")
-        # Header grammar and shared byte limits are enforced by the broker's
-        # validate_request_headers() after authentication, so oversize values
-        # follow the normal HEADER_TOO_LARGE revocation/audit path instead of a
-        # pre-auth envelope error.
+        # The broker validates header grammar and byte ceilings after
+        # authentication, where size violations trigger revocation and audit.
         headers.append((name, value))
 
     encoded = request_payload.get("body_b64", "")

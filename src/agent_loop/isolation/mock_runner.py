@@ -400,8 +400,6 @@ class MockSandboxRunner:
         link_target = self._path(action.link_target, reason=IsolationReason.SYMLINK_ESCAPE)
         self._guard_canary(destination)
         self._guard_canary(link_target)
-        # Creating an entry inside Git metadata is a Git metadata write, even
-        # though it is not the WRITE_FILE action.
         if self._is_git_metadata(destination):
             raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "git metadata is not writable")
         if not _under_any(destination, (self._plan.scratch_path,)):
@@ -412,6 +410,8 @@ class MockSandboxRunner:
             raise _Denied(
                 IsolationReason.SYMLINK_ESCAPE, "symlink would resolve outside the scratch root"
             )
+        if self._is_git_metadata(link_target):
+            raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "symlink would alias git metadata")
         return "symlink stays inside scratch"
 
     def _write_git_hook(self, action: SandboxAction) -> str:

@@ -341,6 +341,8 @@ def plan_sandbox(
 
     argv: list[str] = [WRAPPER_BIN]
     argv += ["--unshare-all", "--unshare-net", "--new-session", "--die-with-parent"]
+    if "cgroup" in spec.namespaces:
+        argv.append("--unshare-cgroup")
     argv += ["--cap-drop", "ALL"]
     argv += ["--clearenv"]
     for name, value in SAFE_ENV:

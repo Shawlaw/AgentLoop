@@ -100,6 +100,15 @@ class WrapperArgumentTests(unittest.TestCase):
     def test_wrapper_binary_is_first(self) -> None:
         self.assertEqual(self.argv[0], WRAPPER_BIN)
 
+    def test_cgroup_namespace_is_mandatory_only_when_declared(self) -> None:
+        spec = make_spec()
+        optional = plan_sandbox(spec).argv
+        required = plan_sandbox(dataclasses.replace(spec, namespaces=spec.namespaces | {"cgroup"})).argv
+        self.assertIn("--unshare-all", optional)
+        self.assertNotIn("--unshare-cgroup", optional)
+        self.assertEqual(required.count("--unshare-cgroup"), 1)
+        self.assertLess(required.index("--unshare-all"), required.index("--unshare-cgroup"))
+
     def test_all_required_wrapper_flags_present(self) -> None:
         for flag in (
             "--unshare-all",

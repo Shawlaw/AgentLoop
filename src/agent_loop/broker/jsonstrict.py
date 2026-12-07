@@ -62,13 +62,19 @@ def _finite_float(token: str) -> float:
     return value
 
 
-def _walk_bounded(value: object, *, reason: BrokerReason, max_string_chars: int) -> None:
+def _walk_bounded(
+    value: object,
+    *,
+    reason: BrokerReason,
+    max_string_chars: int,
+    key_limit_exempt_path: tuple[str, ...] | None,
+) -> None:
     """Iteratively bound depth, nodes, keys and strings (no recursion)."""
 
-    stack: list[tuple[object, int]] = [(value, 1)]
+    stack = [(value, 1, key_limit_exempt_path)]
     nodes = 0
     while stack:
-        current, depth = stack.pop()
+        current, depth, path_remaining = stack.pop()
         nodes += 1
         if nodes > MAX_JSON_NODES:
             raise Refused(reason, "JSON document exceeds the node budget")
@@ -78,12 +84,15 @@ def _walk_bounded(value: object, *, reason: BrokerReason, max_string_chars: int)
             for key, child in current.items():
                 if not isinstance(key, str):  # pragma: no cover - json guarantees str keys
                     raise Refused(reason, "JSON object key is not a string")
-                if len(key) > MAX_JSON_KEY_CHARS:
+                if path_remaining != () and len(key) > MAX_JSON_KEY_CHARS:
                     raise Refused(reason, "JSON object key is too long")
-                stack.append((child, depth + 1))
+                child_path = (
+                    path_remaining[1:] if path_remaining and key == path_remaining[0] else None
+                )
+                stack.append((child, depth + 1, child_path))
         elif isinstance(current, list):
             for child in current:
-                stack.append((child, depth + 1))
+                stack.append((child, depth + 1, None))
         elif isinstance(current, str):
             if len(current) > max_string_chars:
                 raise Refused(reason, "JSON string value is too long")
@@ -98,12 +107,14 @@ def parse_json(
     reason: BrokerReason,
     max_bytes: int,
     max_string_chars: int = MAX_JSON_STRING_CHARS,
+    key_limit_exempt_path: tuple[str, ...] | None = None,
 ) -> object:
     """Parse ``data`` strictly and return the single validated representation.
 
-    ``max_string_chars`` lets a caller grant a larger budget to one specific
-    field (an envelope's base64 body) while every other string keeps the generic
-    ceiling; the caller must bound that field explicitly after decoding.
+    ``max_string_chars`` bounds string values. A caller may defer the key-size
+    check for the direct members of one object using ``key_limit_exempt_path``.
+    The caller must validate those keys after decoding. The byte, node and
+    depth ceilings still apply to the entire document.
     """
 
     if not isinstance(data, bytes):
@@ -142,7 +153,12 @@ def parse_json(
         # Raised after the except blocks: the parser exception (whose attributes
         # can contain the raw provider text) is not retained in the chain.
         raise Refused(reason, failure)
-    _walk_bounded(parsed, reason=reason, max_string_chars=max_string_chars)
+    _walk_bounded(
+        parsed,
+        reason=reason,
+        max_string_chars=max_string_chars,
+        key_limit_exempt_path=key_limit_exempt_path,
+    )
     return parsed
 
 
