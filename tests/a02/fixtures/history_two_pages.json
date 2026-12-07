@@ -1,0 +1,13 @@
+{
+  "node_id": "I_kwDOExampleNode",
+  "repo_id": 4242,
+  "issue_number": 7,
+  "body": "Synthetic maintainer request body\n",
+  "created_at": "2026-12-01T10:00:00Z",
+  "edits": [
+    {"edit_id": "edit-1", "edited_at": "2026-12-01T10:00:00Z"},
+    {"edit_id": "edit-2", "edited_at": "2026-12-02T11:30:00Z"},
+    {"edit_id": "edit-3", "edited_at": "2026-12-03T09:15:00Z"}
+  ],
+  "page_count": 2
+}

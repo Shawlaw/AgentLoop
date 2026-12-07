@@ -1,0 +1,10 @@
+# Two fenced blocks inside one envelope
+
+<!-- issue-task:v1 -->
+```json
+{"schema_version": "1.0.0", "source": "maintainer"}
+```
+```json
+{"schema_version": "1.0.0", "source": "maintainer", "second": true}
+```
+<!-- /issue-task -->

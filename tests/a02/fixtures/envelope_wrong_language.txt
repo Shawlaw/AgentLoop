@@ -1,0 +1,7 @@
+# A fenced block that is not JSON
+
+<!-- issue-task:v1 -->
+```python
+{"schema_version": "1.0.0"}
+```
+<!-- /issue-task -->

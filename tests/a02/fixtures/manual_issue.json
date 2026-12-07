@@ -1,0 +1,15 @@
+{
+  "issue": {
+    "repo_full_name": "Example/Camera",
+    "repo_id": 4242,
+    "issue_id": 880001,
+    "issue_number": 7,
+    "state": "open",
+    "labels": []
+  },
+  "author": {
+    "actor_id": 9001,
+    "login": "maintainer-alice"
+  },
+  "body": "Please add a synthetic endpoint with tests.\n"
+}
