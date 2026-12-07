@@ -1,0 +1,516 @@
+"""Trust anchors, actor identity and scanner provenance (A02).
+
+Threat boundary
+---------------
+Trust comes **only** from protected configuration (:class:`TrustedConfig`) and
+from the protected scan ledger.  Issue authors, labels, logins, workflow
+display names, self-claimed links and artefacts are untrusted data:
+
+* an author is trusted because of its immutable numeric actor ID, never because
+  its login looks like a bot or a maintainer;
+* ``github-actions[bot]`` alone authorizes nothing;
+* a scanner-created task additionally requires a full provenance match against
+  the protected ledger (source repo/workflow/run/attempt/SHA/event/actor/app and
+  task ID / target repo / body digest);
+* labels are filtering hints only and are never consulted here.
+
+Every mismatch raises :class:`IntakeError` with a stable reason code
+(``AUTHOR_NOT_TRUSTED``, ``REPOSITORY_MISMATCH``, ``UPSTREAM_NOT_ALLOWED``,
+``SCANNER_PROVENANCE_MISMATCH``, ...).  There is no "trust on first use".
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Final, Mapping
+
+from .errors import IntakeError, IntakeReason
+from .taskid import (
+    UPSTREAM_SOURCE,
+    is_task_id,
+    validate_ref,
+    validate_repository,
+)
+
+__all__ = [
+    "ActorIdentity",
+    "AuthorKind",
+    "AuthorizedAuthor",
+    "IssueMetadata",
+    "ScanLedgerEntry",
+    "ScanRunEvidence",
+    "ScannerIdentity",
+    "ScannerProvenance",
+    "ScannerTaskRecord",
+    "TrustedConfig",
+    "UpstreamAllowance",
+    "authorize_scanner_issue",
+    "validate_issue_author",
+    "validate_scanner_provenance",
+    "validate_task_repository",
+    "validate_upstream",
+]
+
+_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$")
+_EVENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_UPSTREAM_TYPES: Final[frozenset[str]] = frozenset(
+    {"upstream.port", "upstream.security", "upstream.history-reset"}
+)
+_ISSUE_STATES: Final[frozenset[str]] = frozenset({"open", "closed"})
+
+
+def _require_positive_int(value: object, *, field_name: str, reason: IntakeReason) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise IntakeError(reason, f"invalid_{field_name}")
+    return value
+
+
+def _is_positive_int(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 1
+
+
+@dataclass(frozen=True)
+class ActorIdentity:
+    """GitHub actor identity.
+
+    ``actor_id`` is the only authorization input; ``login`` is display-only and
+    is validated to a GitHub-compatible shape so it cannot forge log lines.
+    """
+
+    actor_id: int
+    login: str
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.actor_id, field_name="actor_id", reason=IntakeReason.AUTHOR_NOT_TRUSTED)
+        if not isinstance(self.login, str) or not _LOGIN_RE.match(self.login):
+            raise IntakeError(IntakeReason.AUTHOR_NOT_TRUSTED, "invalid_login")
+
+
+@dataclass(frozen=True)
+class UpstreamAllowance:
+    """One allowlisted upstream: repository, complete ref prefix, allowed SHAs."""
+
+    repository: str
+    ref_prefix: str
+    shas: frozenset[str]
+
+    def __post_init__(self) -> None:
+        reason = IntakeReason.CONFIG_INVALID
+        try:
+            validate_repository(self.repository)
+            if not isinstance(self.ref_prefix, str) or not self.ref_prefix.startswith("refs/"):
+                raise IntakeError(reason, "upstream_ref_prefix")
+            validate_ref(self.ref_prefix + "x")
+            shas = frozenset(self.shas)
+        except IntakeError as exc:
+            if exc.reason is reason:
+                raise
+            raise IntakeError(reason, "upstream_allowance") from None
+        if not shas:
+            raise IntakeError(reason, "upstream_sha_set_empty")
+        for sha in shas:
+            if not isinstance(sha, str) or not _SHA_RE.match(sha):
+                raise IntakeError(reason, "upstream_sha_invalid")
+        object.__setattr__(self, "shas", shas)
+
+    def allows_ref(self, ref: str) -> bool:
+        return isinstance(ref, str) and ref.startswith(self.ref_prefix)
+
+    def allows_sha(self, sha: str | None) -> bool:
+        """``None`` is the protocol's explicit null baseline and is always valid."""
+
+        if sha is None:
+            return True
+        return isinstance(sha, str) and sha in self.shas
+
+
+@dataclass(frozen=True)
+class ScannerIdentity:
+    """Trusted scanner machine identity (the source repo's audit workflow)."""
+
+    repo_id: int
+    workflow_id: int
+    workflow_path: str
+    workflow_ref: str
+    app_id: int
+    runner_actor_id: int
+    allowed_events: frozenset[str] = field(
+        default_factory=lambda: frozenset({"workflow_dispatch", "schedule", "repository_dispatch"})
+    )
+
+    def __post_init__(self) -> None:
+        reason = IntakeReason.CONFIG_INVALID
+        for name in ("repo_id", "workflow_id", "app_id", "runner_actor_id"):
+            _require_positive_int(getattr(self, name), field_name=name, reason=reason)
+        if not isinstance(self.workflow_path, str) or not _WORKFLOW_PATH_RE.match(self.workflow_path):
+            raise IntakeError(reason, "workflow_path")
+        try:
+            validate_ref(self.workflow_ref)
+        except IntakeError:
+            raise IntakeError(reason, "workflow_ref") from None
+        events = frozenset(self.allowed_events)
+        if not events:
+            raise IntakeError(reason, "allowed_events_empty")
+        for event in events:
+            if not isinstance(event, str) or not _EVENT_RE.match(event):
+                raise IntakeError(reason, "allowed_event_invalid")
+        object.__setattr__(self, "allowed_events", events)
+
+
+@dataclass(frozen=True)
+class TrustedConfig:
+    """Protected control-plane configuration for one repository.
+
+    Only this object may declare who is trusted.  It is never built from Issue
+    content, labels, environment variables or model output.
+    """
+
+    repo_full_name: str
+    repo_id: int
+    upstreams: tuple[UpstreamAllowance, ...]
+    maintainer_actor_ids: frozenset[int]
+    scanner: ScannerIdentity
+    policy_revision: int
+
+    def __post_init__(self) -> None:
+        reason = IntakeReason.CONFIG_INVALID
+        try:
+            validate_repository(self.repo_full_name)
+        except IntakeError:
+            raise IntakeError(reason, "repo_full_name") from None
+        _require_positive_int(self.repo_id, field_name="repo_id", reason=reason)
+        _require_positive_int(self.policy_revision, field_name="policy_revision", reason=reason)
+        upstreams = tuple(self.upstreams)
+        for allowance in upstreams:
+            if not isinstance(allowance, UpstreamAllowance):
+                raise IntakeError(reason, "upstreams_type")
+        maintainers = frozenset(self.maintainer_actor_ids)
+        for actor_id in maintainers:
+            _require_positive_int(actor_id, field_name="maintainer_actor_id", reason=reason)
+        if not isinstance(self.scanner, ScannerIdentity):
+            raise IntakeError(reason, "scanner_type")
+        object.__setattr__(self, "upstreams", upstreams)
+        object.__setattr__(self, "maintainer_actor_ids", maintainers)
+
+
+@dataclass(frozen=True)
+class IssueMetadata:
+    """API-returned identity of the Issue being consumed (untrusted values)."""
+
+    repo_full_name: str
+    repo_id: int
+    issue_id: int
+    issue_number: int
+    author: ActorIdentity
+    state: str = "open"
+    labels: tuple[str, ...] = ()
+
+
+class AuthorKind(str, Enum):
+    """Why an author passed :func:`validate_issue_author`."""
+
+    MAINTAINER = "maintainer"
+    SCANNER = "scanner"
+
+
+@dataclass(frozen=True)
+class AuthorizedAuthor:
+    """Result of author trust validation.
+
+    ``kind is SCANNER`` is **not** authorization on its own: the caller must
+    additionally pass ``validate_scanner_provenance`` (or use
+    :func:`authorize_scanner_issue`), which checks the protected scan ledger.
+    """
+
+    kind: AuthorKind
+    actor: ActorIdentity
+
+    @property
+    def requires_scanner_provenance(self) -> bool:
+        return self.kind is AuthorKind.SCANNER
+
+
+def validate_task_repository(task: Mapping[str, Any], cfg: TrustedConfig) -> str:
+    """Require the task's target repository to equal the trusted repository."""
+
+    if not isinstance(task, Mapping):
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "task_not_object")
+    repository = task.get("repository")
+    if not isinstance(repository, str) or not repository:
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "repository_missing")
+    if repository != cfg.repo_full_name:
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "target_repository")
+    return repository
+
+
+def validate_upstream(task: Mapping[str, Any], cfg: TrustedConfig) -> UpstreamAllowance:
+    """Match an untrusted upstream section against the protected allowlist.
+
+    The comparison URL and the commit list are display-only: the authoritative
+    fetch target is the allowlisted repository/ref/SHA triple returned here.
+    """
+
+    if not isinstance(task, Mapping):
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "task_not_object")
+    source = task.get("source")
+    task_type = task.get("type")
+    if source != UPSTREAM_SOURCE:
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "source_not_upstream")
+    if not isinstance(task_type, str) or task_type not in _UPSTREAM_TYPES:
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "type_not_upstream")
+
+    upstream = task.get("upstream")
+    if not isinstance(upstream, Mapping):
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "upstream_missing")
+    for name in ("repository", "ref", "to_sha"):
+        if name not in upstream:
+            raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, f"upstream_missing_{name}")
+
+    repository = upstream.get("repository")
+    candidates = [
+        allowance for allowance in cfg.upstreams if allowance.repository == repository
+    ]
+    if not candidates:
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "upstream_repository")
+
+    ref = validate_ref(upstream.get("ref"))
+    matched = [allowance for allowance in candidates if allowance.allows_ref(ref)]
+    if not matched:
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "upstream_ref")
+
+    from_sha = upstream.get("from_sha")
+    to_sha = upstream.get("to_sha")
+    if to_sha is None or not isinstance(to_sha, str) or not _SHA_RE.match(to_sha):
+        raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "upstream_to_sha")
+    for allowance in matched:
+        if allowance.allows_sha(from_sha) and allowance.allows_sha(to_sha):
+            return allowance
+    raise IntakeError(IntakeReason.UPSTREAM_NOT_ALLOWED, "upstream_sha")
+
+
+def validate_issue_author(meta: IssueMetadata, cfg: TrustedConfig) -> AuthorizedAuthor:
+    """Classify the Issue author using immutable IDs only.
+
+    Labels are intentionally ignored: ``trusted`` / ``bot`` labels are attacker
+    controlled.  A scanner actor classification still requires ledger-backed
+    provenance before the task may proceed.
+    """
+
+    if not isinstance(meta, IssueMetadata):
+        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "meta_type")
+    if not isinstance(cfg, TrustedConfig):
+        raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
+    if meta.repo_id != cfg.repo_id:
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "repo_id")
+    if meta.repo_full_name != cfg.repo_full_name:
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "repo_full_name")
+    if not _is_positive_int(meta.issue_id):
+        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "issue_id")
+    if not _is_positive_int(meta.issue_number):
+        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "issue_number")
+    if meta.state not in _ISSUE_STATES:
+        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "issue_state")
+    if not isinstance(meta.author, ActorIdentity):
+        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "author_type")
+
+    actor_id = meta.author.actor_id
+    if actor_id in cfg.maintainer_actor_ids:
+        return AuthorizedAuthor(kind=AuthorKind.MAINTAINER, actor=meta.author)
+    if actor_id == cfg.scanner.runner_actor_id:
+        return AuthorizedAuthor(kind=AuthorKind.SCANNER, actor=meta.author)
+    raise IntakeError(IntakeReason.AUTHOR_NOT_TRUSTED, "actor_id")
+
+
+@dataclass(frozen=True)
+class ScanRunEvidence:
+    """API-returned evidence about the workflow run that created the task.
+
+    Every field is untrusted until it matches the protected scan ledger.
+    ``display_title`` is display-only and never compared.
+    """
+
+    source_repo_id: int
+    workflow_id: int
+    workflow_path: str
+    workflow_ref: str
+    run_id: int
+    run_attempt: int
+    head_sha: str
+    event: str
+    actor: ActorIdentity
+    app_id: int
+    conclusion: str
+    display_title: str = ""
+
+
+@dataclass(frozen=True)
+class ScanLedgerEntry:
+    """Protected scan-ledger record written by the trusted scanner itself."""
+
+    task_id: str
+    source_repo_id: int
+    workflow_id: int
+    source_sha: str
+    run_id: int
+    run_attempt: int
+    event: str
+    target_repo_id: int
+    target_repository: str
+    body_sha256: str
+    recorded_at: str = ""
+
+
+@dataclass(frozen=True)
+class ScannerTaskRecord:
+    """The task as reconstructed from the Issue body (untrusted)."""
+
+    task_id: str
+    target_repository: str
+    body_sha256: str
+    source_sha: str
+
+
+@dataclass(frozen=True)
+class ScannerProvenance:
+    """Verified scanner provenance, rebuilt from ledger fields only."""
+
+    task_id: str
+    target_repo_id: int
+    target_repository: str
+    body_sha256: str
+    source_repo_id: int
+    source_sha: str
+    workflow_id: int
+    workflow_path: str
+    workflow_ref: str
+    run_id: int
+    run_attempt: int
+    actor_id: int
+    app_id: int
+    event: str
+
+
+def _provenance_mismatch(detail: str) -> IntakeError:
+    return IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, detail)
+
+
+def validate_scanner_provenance(
+    record: ScannerTaskRecord,
+    run_evidence: ScanRunEvidence,
+    ledger_entry: ScanLedgerEntry,
+    cfg: TrustedConfig,
+) -> ScannerProvenance:
+    """Require a complete, ledger-backed scanner provenance match.
+
+    Checks source repository, workflow id/path/ref, run id/attempt, head SHA,
+    event, actor id, app id, conclusion, task ID, target repository and body
+    digest.  Any single divergence is ``SCANNER_PROVENANCE_MISMATCH``; the
+    ``github-actions[bot]`` login is never sufficient on its own.
+    """
+
+    if not isinstance(cfg, TrustedConfig):
+        raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
+    if not isinstance(run_evidence, ScanRunEvidence):
+        raise _provenance_mismatch("run_evidence_type")
+    if not isinstance(ledger_entry, ScanLedgerEntry):
+        raise _provenance_mismatch("ledger_entry_type")
+    if not isinstance(record, ScannerTaskRecord):
+        raise _provenance_mismatch("record_type")
+    scanner = cfg.scanner
+
+    if run_evidence.source_repo_id != scanner.repo_id:
+        raise _provenance_mismatch("source_repo_id")
+    if run_evidence.workflow_id != scanner.workflow_id:
+        raise _provenance_mismatch("workflow_id")
+    if run_evidence.workflow_path != scanner.workflow_path:
+        raise _provenance_mismatch("workflow_path")
+    if run_evidence.workflow_ref != scanner.workflow_ref:
+        raise _provenance_mismatch("workflow_ref")
+    if not _is_positive_int(run_evidence.run_id):
+        raise _provenance_mismatch("run_id")
+    if not _is_positive_int(run_evidence.run_attempt):
+        raise _provenance_mismatch("run_attempt")
+    if run_evidence.run_id != ledger_entry.run_id:
+        raise _provenance_mismatch("ledger_run_id")
+    if run_evidence.run_attempt != ledger_entry.run_attempt:
+        raise _provenance_mismatch("ledger_run_attempt")
+    if not isinstance(run_evidence.head_sha, str) or not _SHA_RE.match(run_evidence.head_sha):
+        raise _provenance_mismatch("head_sha")
+    if run_evidence.head_sha != ledger_entry.source_sha:
+        raise _provenance_mismatch("ledger_source_sha")
+    if run_evidence.actor is None or not isinstance(run_evidence.actor, ActorIdentity):
+        raise _provenance_mismatch("actor")
+    if run_evidence.actor.actor_id != scanner.runner_actor_id:
+        raise _provenance_mismatch("actor_id")
+    if run_evidence.app_id != scanner.app_id:
+        raise _provenance_mismatch("app_id")
+    if run_evidence.event != ledger_entry.event:
+        raise _provenance_mismatch("ledger_event")
+    if run_evidence.event not in scanner.allowed_events:
+        raise _provenance_mismatch("event")
+    if run_evidence.conclusion != "success":
+        raise _provenance_mismatch("conclusion")
+    if ledger_entry.source_repo_id != scanner.repo_id:
+        raise _provenance_mismatch("ledger_source_repo_id")
+    if ledger_entry.workflow_id != scanner.workflow_id:
+        raise _provenance_mismatch("ledger_workflow_id")
+    if not is_task_id(ledger_entry.task_id):
+        raise _provenance_mismatch("ledger_task_id")
+    if record.task_id != ledger_entry.task_id:
+        raise _provenance_mismatch("task_id")
+    if record.target_repository != ledger_entry.target_repository:
+        raise _provenance_mismatch("target_repository")
+    if record.target_repository != cfg.repo_full_name:
+        raise _provenance_mismatch("target_repository_trusted")
+    if ledger_entry.target_repo_id != cfg.repo_id:
+        raise _provenance_mismatch("target_repo_id")
+    if not isinstance(record.body_sha256, str) or not _DIGEST_RE.match(record.body_sha256):
+        raise _provenance_mismatch("body_digest")
+    if record.body_sha256 != ledger_entry.body_sha256:
+        raise _provenance_mismatch("ledger_body_digest")
+    if not isinstance(record.source_sha, str) or record.source_sha != ledger_entry.source_sha:
+        raise _provenance_mismatch("source_sha")
+    if not isinstance(ledger_entry.body_sha256, str) or not _DIGEST_RE.match(ledger_entry.body_sha256):
+        raise _provenance_mismatch("ledger_body_digest_format")
+
+    return ScannerProvenance(
+        task_id=ledger_entry.task_id,
+        target_repo_id=ledger_entry.target_repo_id,
+        target_repository=ledger_entry.target_repository,
+        body_sha256=ledger_entry.body_sha256,
+        source_repo_id=ledger_entry.source_repo_id,
+        source_sha=ledger_entry.source_sha,
+        workflow_id=ledger_entry.workflow_id,
+        workflow_path=scanner.workflow_path,
+        workflow_ref=scanner.workflow_ref,
+        run_id=ledger_entry.run_id,
+        run_attempt=ledger_entry.run_attempt,
+        actor_id=scanner.runner_actor_id,
+        app_id=scanner.app_id,
+        event=ledger_entry.event,
+    )
+
+
+def authorize_scanner_issue(
+    meta: IssueMetadata,
+    record: ScannerTaskRecord,
+    run_evidence: ScanRunEvidence,
+    ledger_entry: ScanLedgerEntry,
+    cfg: TrustedConfig,
+) -> ScannerProvenance:
+    """Composite gate for scanner-created Issues.
+
+    The author must be the trusted machine actor *and* the full provenance must
+    match the protected ledger.  A maintainer-authored Issue cannot use this
+    path, and an Issue merely authored by a bot-like account is rejected.
+    """
+
+    author = validate_issue_author(meta, cfg)
+    if author.kind is not AuthorKind.SCANNER:
+        raise IntakeError(IntakeReason.AUTHOR_NOT_TRUSTED, "author_not_scanner")
+    return validate_scanner_provenance(record, run_evidence, ledger_entry, cfg)
