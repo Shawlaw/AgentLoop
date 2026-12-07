@@ -1,0 +1,22 @@
+# Synthetic maintainer request
+
+The machine-readable envelope is below. Everything outside the two markers is
+display text only.
+
+<!-- issue-task:v1 -->
+```json
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-0000000000000000000000000000000000000000000000000000000000000000",
+  "source": "maintainer",
+  "type": "feature",
+  "repository": "Example/Camera",
+  "priority_hint": "P2",
+  "title": "Synthetic dispatching",
+  "requirements": ["Add a synthetic endpoint"],
+  "acceptance": ["Tests cover the endpoint"]
+}
+```
+<!-- /issue-task -->
+
+Thanks for taking a look.

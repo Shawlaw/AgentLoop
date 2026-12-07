@@ -1,0 +1,402 @@
+"""A02 fingerprint tests: double-read consensus, pagination and edit history."""
+
+from __future__ import annotations
+
+import unittest
+from dataclasses import replace
+
+from agent_loop.intake.errors import IntakeError, IntakeReason
+from agent_loop.intake.fingerprint import (
+    EditRecord,
+    HistoryExpectation,
+    IssueHistoryRead,
+    MAX_EDITS,
+    canonical_timestamp,
+    parse_utc_timestamp,
+    read_consensus,
+)
+
+from .helpers import (
+    DEFAULT_BODY,
+    NODE_ID,
+    REPO_FULL_NAME,
+    ScriptedReader,
+    expect_reason,
+    expectation_for,
+    fingerprint_for,
+    fixture_read,
+    make_edited_read,
+    make_read,
+    timestamp,
+)
+
+
+class ConsensusTest(unittest.TestCase):
+    def test_unedited_read(self) -> None:
+        read = make_read(edits=())
+        fingerprint = fingerprint_for(read)
+        self.assertEqual(fingerprint.total_count, 0)
+        self.assertEqual(fingerprint.edit_ids, ())
+        self.assertEqual(fingerprint.deleted_flags, ())
+        self.assertIsNone(fingerprint.last_edited_at)
+        self.assertFalse(fingerprint.includes_created_edit)
+        self.assertEqual(fingerprint.body_sha256, read.body_sha256)
+        self.assertEqual(fingerprint.node_id, NODE_ID)
+        self.assertEqual(fingerprint.repo_id, read.repo_id)
+        self.assertEqual(fingerprint.issue_number, read.issue_number)
+
+    def test_edited_read_preserves_api_order(self) -> None:
+        read = make_edited_read(3)
+        fingerprint = fingerprint_for(read)
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2", "edit-3"))
+        self.assertEqual(fingerprint.total_count, 3)
+        self.assertEqual(fingerprint.deleted_flags, (False, False, False))
+        self.assertTrue(fingerprint.includes_created_edit)
+        self.assertTrue(fingerprint.has_edits)
+
+    def test_fixture_two_pages(self) -> None:
+        read = fixture_read("history_two_pages.json")
+        self.assertEqual(read.page_count, 2)
+        self.assertEqual([page.edit_count for page in read.pages], [2, 1])
+        fingerprint = fingerprint_for(read)
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2", "edit-3"))
+
+    def test_fixture_single_page(self) -> None:
+        self.assertEqual(fingerprint_for(fixture_read("history_single_page.json")).edit_ids, ("edit-1",))
+
+    def test_fixture_unedited(self) -> None:
+        fingerprint = fingerprint_for(fixture_read("history_unedited.json"))
+        self.assertEqual(fingerprint.total_count, 0)
+
+    def test_fingerprint_stable(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        self.assertEqual(fingerprint_for(read).fingerprint_sha256, fingerprint_for(read).fingerprint_sha256)
+
+    def test_fingerprint_sensitive_to_body(self) -> None:
+        first = fingerprint_for(make_edited_read(2, body=b"alpha"))
+        second = fingerprint_for(make_edited_read(2, body=b"beta"))
+        self.assertNotEqual(first.body_sha256, second.body_sha256)
+        self.assertNotEqual(first.fingerprint_sha256, second.fingerprint_sha256)
+
+    def test_fingerprint_sensitive_to_edit_history(self) -> None:
+        two_edits = fingerprint_for(make_edited_read(2))
+        three_edits = fingerprint_for(make_edited_read(3))
+        self.assertNotEqual(two_edits.edit_ids, three_edits.edit_ids)
+        self.assertNotEqual(two_edits.fingerprint_sha256, three_edits.fingerprint_sha256)
+
+    def test_edit_and_revert_keeps_body_but_changes_version(self) -> None:
+        before = fingerprint_for(make_edited_read(2, body=DEFAULT_BODY))
+        # Same body bytes, one more edit: the classic edit-then-revert attack
+        # leaves the body digest identical but moves the edit history.
+        after = fingerprint_for(make_edited_read(3, body=DEFAULT_BODY))
+        self.assertEqual(before.body_sha256, after.body_sha256)
+        self.assertNotEqual(before.edit_ids, after.edit_ids)
+        self.assertNotEqual(before.fingerprint_sha256, after.fingerprint_sha256)
+
+    def test_canonical_timestamp_normalization(self) -> None:
+        utc_read = make_read(
+            created_at="2026-12-01T10:00:00Z",
+            edits=[("edit-1", "2026-12-01T10:00:00Z"), ("edit-2", "2026-12-02T11:30:00Z")],
+        )
+        offset_read = make_read(
+            created_at="2026-12-01T18:00:00+08:00",
+            edits=[("edit-1", "2026-12-01T18:00:00+08:00"), ("edit-2", "2026-12-02T19:30:00+08:00")],
+        )
+        self.assertEqual(fingerprint_for(utc_read).fingerprint_sha256, fingerprint_for(offset_read).fingerprint_sha256)
+
+    def test_reader_receives_repo_and_issue(self) -> None:
+        read = make_edited_read(1)
+        reader = RecordingReader(read)
+        fingerprint = read_consensus(reader, expectation_for(read))
+        self.assertEqual(fingerprint.edit_ids, ("edit-1",))
+        self.assertEqual(reader.args, [(REPO_FULL_NAME, read.issue_number)] * 2)
+
+    def test_drift_retried_then_rejected(self) -> None:
+        first = make_edited_read(1)
+        second = make_edited_read(1, body=b"changed body")
+        reader = ScriptedReader([first, second, first, second])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(first), max_attempts=2)
+        self.assertEqual(reader.calls, 4)
+
+    def test_drift_then_stable_within_attempts(self) -> None:
+        first = make_edited_read(1)
+        changed = make_edited_read(1, body=b"changed body")
+        stable = make_edited_read(2)
+        reader = ScriptedReader([first, changed, stable, stable])
+        fingerprint = read_consensus(reader, expectation_for(stable), max_attempts=2)
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2"))
+        self.assertEqual(reader.calls, 4)
+
+    def test_unavailable_retried_then_rejected(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader([PermissionError("denied"), PermissionError("denied")])
+        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+            read_consensus(reader, expectation_for(read), max_attempts=2)
+        self.assertEqual(reader.calls, 2)
+
+    def test_unavailable_then_ok(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader([RuntimeError("rate limited"), read, read])
+        fingerprint = read_consensus(reader, expectation_for(read), max_attempts=2)
+        self.assertEqual(fingerprint.total_count, 1)
+        self.assertEqual(reader.calls, 3)
+
+    def test_reader_raises_intake_error_passthrough(self) -> None:
+        read = make_edited_read(1)
+        error = IntakeError(IntakeReason.EDIT_HISTORY_UNAVAILABLE, "graphql_forbidden")
+        reader = ScriptedReader([error, error])
+        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+            read_consensus(reader, expectation_for(read), max_attempts=2)
+
+    def test_invalid_max_attempts(self) -> None:
+        read = make_edited_read(1)
+        for value in (0, -1, True, 1.5, "2"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    read_consensus(ScriptedReader([read, read]), expectation_for(read), max_attempts=value)  # type: ignore[arg-type]
+
+    def test_reader_wrong_type(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader(["not a read", "not a read"])  # type: ignore[list-item]
+        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+            read_consensus(reader, expectation_for(read), max_attempts=1)
+
+
+class ReadValidationTest(unittest.TestCase):
+    def _validate(self, read: IssueHistoryRead, expected_reason: IntakeReason = IntakeReason.EDIT_HISTORY_INCONSISTENT) -> None:
+        reader = ScriptedReader([read, read])
+        with expect_reason(expected_reason):
+            read_consensus(reader, expectation_for(read))
+
+    def test_duplicate_edit_id(self) -> None:
+        read = make_read(edits=[("edit-1", timestamp(0.0)), ("edit-1", timestamp(1.0))])
+        self._validate(read)
+
+    def test_missing_edit_vs_total_count(self) -> None:
+        read = make_edited_read(2)
+        self._validate(replace(read, total_count=3))
+
+    def test_zero_total_with_edits(self) -> None:
+        read = make_edited_read(1)
+        self._validate(replace(read, total_count=0))
+
+    def test_deleted_edit(self) -> None:
+        read = make_read(edits=[("edit-1", timestamp(0.0)), ("edit-2", timestamp(1.0), True)])
+        self.assertEqual(read.deleted_edit_ids, ("edit-2",))
+        self._validate(read)
+
+    def test_body_changed_mid_read(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[1] = replace(pages[1], body_sha256="0" * 64)
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_truncated_history(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        truncated = replace(
+            read,
+            page_count=1,
+            pages=(replace(read.pages[0], has_next_page=True, end_cursor="cursor-1"),),
+        )
+        self._validate(truncated)
+
+    def test_cursor_gap_between_pages(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[1] = replace(pages[1], start_cursor="unexpected")
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_missing_middle_page(self) -> None:
+        read = make_edited_read(3, page_count=3)
+        pages = (read.pages[0], read.pages[2])
+        self._validate(replace(read, page_count=2, pages=pages))
+
+    def test_page_index_mismatch(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[1] = replace(pages[1], page_index=0)
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_page_identity_mismatch(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[0] = replace(pages[0], repo_id=1)
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_page_last_edited_mismatch(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[0] = replace(pages[0], last_edited_at=None)
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_page_edit_count_total_mismatch(self) -> None:
+        read = make_edited_read(2, page_count=1)
+        pages = (replace(read.pages[0], edit_count=1),)
+        self._validate(replace(read, pages=pages))
+
+    def test_page_count_mismatch(self) -> None:
+        read = make_edited_read(2)
+        self._validate(replace(read, page_count=2))
+
+    def test_first_page_has_start_cursor(self) -> None:
+        read = make_edited_read(1)
+        self._validate(replace(read, pages=(replace(read.pages[0], start_cursor="cursor-0"),)))
+
+    def test_last_edited_not_aligned_with_last_edit(self) -> None:
+        read = make_edited_read(2)
+        pages = tuple(replace(page, last_edited_at=timestamp(0.5)) for page in read.pages)
+        self._validate(replace(read, last_edited_at=timestamp(0.5), pages=pages))
+
+    def test_includes_created_edit_false_with_edits(self) -> None:
+        self._validate(replace(make_edited_read(2), includes_created_edit=False))
+
+    def test_created_edit_not_at_created_at(self) -> None:
+        read = make_read(edits=[("edit-1", timestamp(5.0))], created_at=timestamp(0.0))
+        self._validate(read)
+
+    def test_empty_history_with_last_edited(self) -> None:
+        read = make_read(edits=())
+        pages = tuple(replace(page, last_edited_at=timestamp(0.0)) for page in read.pages)
+        self._validate(replace(read, last_edited_at=timestamp(0.0), pages=pages))
+
+    def test_empty_history_with_created_edit_flag(self) -> None:
+        self._validate(replace(make_read(edits=()), includes_created_edit=True))
+
+    def test_edit_order_violation(self) -> None:
+        read = make_read(
+            edits=[
+                ("edit-1", timestamp(0.0)),
+                ("edit-2", timestamp(3.0)),
+                ("edit-3", timestamp(1.0)),
+            ]
+        )
+        self._validate(read)
+
+    def test_naive_timestamp(self) -> None:
+        self._validate(replace(make_edited_read(1), created_at="2026-12-01T10:00:00"))
+
+    def test_invalid_body_digest(self) -> None:
+        self._validate(replace(make_edited_read(1), body_sha256="not-a-digest"))
+
+    def test_repository_mismatch(self) -> None:
+        read = make_edited_read(1)
+        expected = replace(expectation_for(read), repo_id=1)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            read_consensus(ScriptedReader([read, read]), expected)
+
+    def test_issue_number_mismatch(self) -> None:
+        read = make_edited_read(1)
+        expected = replace(expectation_for(read), issue_number=99)
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(ScriptedReader([read, read]), expected)
+
+    def test_node_id_mismatch(self) -> None:
+        read = make_edited_read(1)
+        expected = replace(expectation_for(read), node_id="I_other")
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(ScriptedReader([read, read]), expected)
+
+    def test_page_chain_not_final(self) -> None:
+        read = make_edited_read(2)
+        pages = (replace(read.pages[0], has_next_page=True, end_cursor="cursor-1"),)
+        self._validate(replace(read, pages=pages))
+
+    def test_cursor_required_when_has_next_page(self) -> None:
+        read = make_edited_read(2, page_count=2)
+        pages = list(read.pages)
+        pages[0] = replace(pages[0], end_cursor=None)
+        self._validate(replace(read, pages=tuple(pages)))
+
+    def test_history_size_bound(self) -> None:
+        read = make_edited_read(1)
+        self._validate(replace(read, total_count=MAX_EDITS + 1))
+
+
+class LargeHistoryTest(unittest.TestCase):
+    def test_maximum_supported_history(self) -> None:
+        read = make_edited_read(MAX_EDITS)
+        fingerprint = fingerprint_for(read)
+        self.assertEqual(len(fingerprint.edit_ids), MAX_EDITS)
+        self.assertEqual(fingerprint.total_count, MAX_EDITS)
+        self.assertEqual(fingerprint.edit_ids[0], "edit-1")
+
+
+class KnownPrefixTest(unittest.TestCase):
+    def test_prefix_extension_accepted(self) -> None:
+        read = make_edited_read(3)
+        expected = expectation_for(read, known_prefix=("edit-1", "edit-2"))
+        fingerprint = read_consensus(ScriptedReader([read, read]), expected)
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2", "edit-3"))
+
+    def test_rewritten_prefix_rejected(self) -> None:
+        read = make_edited_read(3)
+        expected = expectation_for(read, known_prefix=("edit-1", "edit-X"))
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(ScriptedReader([read, read]), expected)
+
+    def test_history_shorter_than_known_rejected(self) -> None:
+        read = make_edited_read(1)
+        expected = expectation_for(read, known_prefix=("edit-1", "edit-2"))
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(ScriptedReader([read, read]), expected)
+
+    def test_history_rewritten_same_length_rejected(self) -> None:
+        read = make_edited_read(2)
+        rewritten = replace(
+            read,
+            edits=(
+                read.edits[0],
+                EditRecord(edit_id="edit-forged", edited_at=read.edits[1].edited_at),
+            ),
+        )
+        expected = expectation_for(rewritten, known_prefix=("edit-1", "edit-2"))
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(ScriptedReader([rewritten, rewritten]), expected)
+
+
+class TimestampHelperTest(unittest.TestCase):
+    def test_parse_utc(self) -> None:
+        parsed = parse_utc_timestamp("2026-12-01T18:00:00+08:00")
+        self.assertEqual(canonical_timestamp(parsed), "2026-12-01T10:00:00Z")
+
+    def test_parse_with_microseconds_and_z(self) -> None:
+        parsed = parse_utc_timestamp("2026-12-01T10:00:00.250000Z")
+        self.assertEqual(canonical_timestamp(parsed), "2026-12-01T10:00:00.250000Z")
+
+    def test_naive_and_invalid_rejected(self) -> None:
+        for value in ("2026-12-01T10:00:00", "2026-12-01", "2026-13-01T10:00:00Z", "", None, 1):
+            with self.subTest(value=value):
+                with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+                    parse_utc_timestamp(value)
+
+    def test_canonical_requires_aware_datetime(self) -> None:
+        with self.assertRaises(TypeError):
+            canonical_timestamp("2026-12-01T10:00:00Z")  # type: ignore[arg-type]
+
+
+class RecordingReader:
+    """Reader that records call arguments and always returns the same read."""
+
+    def __init__(self, read: IssueHistoryRead) -> None:
+        self._read = read
+        self.args: list[tuple[str, int]] = []
+
+    def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead:
+        self.args.append((repo_full_name, issue_number))
+        return self._read
+
+
+class ExpectationHelperTest(unittest.TestCase):
+    def test_expectation_carries_read_identity(self) -> None:
+        read = make_edited_read(1)
+        expected = expectation_for(read, known_prefix=("edit-1",), node_id=NODE_ID)
+        self.assertEqual(expected.repo_id, read.repo_id)
+        self.assertEqual(expected.issue_number, read.issue_number)
+        self.assertEqual(expected.known_prefix_edit_ids, ("edit-1",))
+        self.assertEqual(expected.repo_full_name, REPO_FULL_NAME)
+        self.assertIsInstance(expected, HistoryExpectation)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

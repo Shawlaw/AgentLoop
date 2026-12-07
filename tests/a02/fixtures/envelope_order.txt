@@ -1,0 +1,7 @@
+# Closing marker before the opening marker
+
+<!-- /issue-task -->
+```json
+{"schema_version": "1.0.0"}
+```
+<!-- issue-task:v1 -->

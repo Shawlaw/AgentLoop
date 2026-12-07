@@ -1,0 +1,25 @@
+{
+  "repo_full_name": "Example/Camera",
+  "repo_id": 4242,
+  "policy_revision": 3,
+  "upstreams": [
+    {
+      "repository": "Example/Upstream",
+      "ref_prefix": "refs/heads/",
+      "shas": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ]
+    }
+  ],
+  "maintainer_actor_ids": [9001, 9002],
+  "scanner": {
+    "repo_id": 5555,
+    "workflow_id": 101,
+    "workflow_path": ".github/workflows/scan.yml",
+    "workflow_ref": "refs/heads/main",
+    "app_id": 202,
+    "runner_actor_id": 7777,
+    "allowed_events": ["workflow_dispatch"]
+  }
+}

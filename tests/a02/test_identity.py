@@ -1,0 +1,401 @@
+"""A02 identity tests: actor IDs, upstream allowlist, scanner provenance."""
+
+from __future__ import annotations
+
+import unittest
+
+from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.identity import (
+    ActorIdentity,
+    AuthorKind,
+    ScanRunEvidence,
+    ScannerIdentity,
+    ScannerTaskRecord,
+    TrustedConfig,
+    UpstreamAllowance,
+    authorize_scanner_issue,
+    validate_issue_author,
+    validate_scanner_provenance,
+    validate_task_repository,
+    validate_upstream,
+)
+
+from .helpers import (
+    MAINTAINER_ACTOR_ID,
+    REPO_FULL_NAME,
+    SCANNER_REPO_ID,
+    SCANNER_RUNNER_ACTOR_ID,
+    SECOND_MAINTAINER_ACTOR_ID,
+    TO_SHA,
+    expect_reason,
+    make_issue_metadata,
+    make_ledger_entry,
+    make_run_evidence,
+    make_scanner_record,
+    make_task,
+    make_trusted_config,
+)
+
+FORGED_BOT = "github-actions[bot]"
+
+
+class TrustedConfigValidationTest(unittest.TestCase):
+    def test_fixture_config_builds(self) -> None:
+        config = make_trusted_config()
+        self.assertEqual(config.repo_id, 4242)
+        self.assertIn(MAINTAINER_ACTOR_ID, config.maintainer_actor_ids)
+        self.assertEqual(config.scanner.repo_id, SCANNER_REPO_ID)
+
+    def test_invalid_repo_name(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(repo_full_name="Example")
+
+    def test_invalid_repo_id(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(repo_id=0)
+
+    def test_invalid_policy_revision(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(policy_revision=0)
+
+    def test_invalid_maintainer_actor_id(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(maintainer_actor_ids=(MAINTAINER_ACTOR_ID, 0))
+
+    def test_invalid_upstream_allowance(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(upstreams=[{"repository": "Example/Upstream", "ref_prefix": "main", "shas": ["a" * 40]}])
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(upstreams=[{"repository": "Example/Upstream", "ref_prefix": "refs/heads/", "shas": []}])
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(upstreams=[{"repository": "Example/Upstream", "ref_prefix": "refs/heads/", "shas": ["not-a-sha"]}])
+
+    def test_non_allowance_upstream(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            TrustedConfig(
+                repo_full_name=REPO_FULL_NAME,
+                repo_id=4242,
+                upstreams=({"repository": "Example/Upstream"},),  # type: ignore[arg-type]
+                maintainer_actor_ids=frozenset({MAINTAINER_ACTOR_ID}),
+                scanner=make_trusted_config().scanner,
+                policy_revision=3,
+            )
+
+    def test_invalid_scanner_workflow_path(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(scanner={"workflow_path": "scan.yml"})
+
+    def test_invalid_scanner_workflow_ref(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(scanner={"workflow_ref": "main"})
+
+    def test_empty_allowed_events(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(scanner={"allowed_events": []})
+
+    def test_invalid_scanner_ids(self) -> None:
+        for field in ("repo_id", "workflow_id", "app_id", "runner_actor_id"):
+            with self.subTest(field=field):
+                with expect_reason(IntakeReason.CONFIG_INVALID):
+                    make_trusted_config(scanner={field: 0})
+
+    def test_non_allowance_sha_membership(self) -> None:
+        allowance = UpstreamAllowance(
+            repository="Example/Upstream", ref_prefix="refs/heads/", shas=frozenset({"a" * 40})
+        )
+        self.assertTrue(allowance.allows_sha("a" * 40))
+        self.assertTrue(allowance.allows_sha(None))
+        self.assertFalse(allowance.allows_sha("b" * 40))
+        self.assertTrue(allowance.allows_ref("refs/heads/main"))
+        self.assertFalse(allowance.allows_ref("refs/tags/v1"))
+
+
+class ActorIdentityTest(unittest.TestCase):
+    def test_valid_actor(self) -> None:
+        actor = ActorIdentity(actor_id=1, login="someone")
+        self.assertEqual(actor.login, "someone")
+
+    def test_bot_login_shape_accepted_as_display(self) -> None:
+        self.assertEqual(ActorIdentity(actor_id=41898282, login=FORGED_BOT).login, FORGED_BOT)
+
+    def test_invalid_actor_id(self) -> None:
+        for actor_id in (0, -1, True, "1", None):
+            with self.subTest(actor_id=actor_id):
+                with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+                    ActorIdentity(actor_id=actor_id, login="someone")  # type: ignore[arg-type]
+
+    def test_invalid_login(self) -> None:
+        for login in ("", "with space", "line\nbreak", "x" * 60, "<script>", "na\u202eme"):
+            with self.subTest(login=login):
+                with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+                    ActorIdentity(actor_id=1, login=login)
+
+
+class IssueAuthorTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+
+    def test_maintainer_actor_id_trusted(self) -> None:
+        author = validate_issue_author(make_issue_metadata(actor_id=MAINTAINER_ACTOR_ID), self.config)
+        self.assertIs(author.kind, AuthorKind.MAINTAINER)
+        self.assertFalse(author.requires_scanner_provenance)
+
+    def test_second_maintainer_id_trusted(self) -> None:
+        author = validate_issue_author(make_issue_metadata(actor_id=SECOND_MAINTAINER_ACTOR_ID), self.config)
+        self.assertIs(author.kind, AuthorKind.MAINTAINER)
+
+    def test_contributor_rejected(self) -> None:
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            validate_issue_author(make_issue_metadata(actor_id=12345, login="random-user"), self.config)
+
+    def test_forged_bot_login_rejected(self) -> None:
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            validate_issue_author(make_issue_metadata(actor_id=1, login=FORGED_BOT), self.config)
+
+    def test_forged_labels_do_not_authorize(self) -> None:
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            validate_issue_author(
+                make_issue_metadata(actor_id=12345, login="random-user", labels=("trusted", "maintainer", "bot")),
+                self.config,
+            )
+
+    def test_maintainer_trusted_regardless_of_login(self) -> None:
+        author = validate_issue_author(
+            make_issue_metadata(actor_id=MAINTAINER_ACTOR_ID, login=FORGED_BOT), self.config
+        )
+        self.assertIs(author.kind, AuthorKind.MAINTAINER)
+
+    def test_scanner_actor_needs_provenance(self) -> None:
+        author = validate_issue_author(
+            make_issue_metadata(actor_id=SCANNER_RUNNER_ACTOR_ID, login=FORGED_BOT), self.config
+        )
+        self.assertIs(author.kind, AuthorKind.SCANNER)
+        self.assertTrue(author.requires_scanner_provenance)
+
+    def test_repository_id_mismatch(self) -> None:
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            validate_issue_author(make_issue_metadata(repo_id=1), self.config)
+
+    def test_repository_name_mismatch(self) -> None:
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            validate_issue_author(make_issue_metadata(repo_full_name="Example/Other"), self.config)
+
+    def test_invalid_issue_identity(self) -> None:
+        for overrides in ({"issue_id": 0}, {"issue_number": 0}, {"state": "archived"}):
+            with self.subTest(**overrides):
+                with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+                    validate_issue_author(make_issue_metadata(**overrides), self.config)
+
+    def test_meta_type(self) -> None:
+        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+            validate_issue_author({"repo_id": 4242}, self.config)  # type: ignore[arg-type]
+
+    def test_config_type(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            validate_issue_author(make_issue_metadata(), {"repo_id": 4242})  # type: ignore[arg-type]
+
+
+class TaskRepositoryAndUpstreamTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+
+    def test_target_repository_matches(self) -> None:
+        self.assertEqual(validate_task_repository(make_task(), self.config), REPO_FULL_NAME)
+
+    def test_target_repository_mismatch(self) -> None:
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            validate_task_repository(make_task(target_repo="Example/Other"), self.config)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            validate_task_repository({"repository": ""}, self.config)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            validate_task_repository({}, self.config)
+
+    def test_allowed_upstream_returned(self) -> None:
+        allowance = validate_upstream(make_task(), self.config)
+        self.assertEqual(allowance, self.config.upstreams[0])
+
+    def test_null_baseline_allowed(self) -> None:
+        task = make_task(from_sha=None, compare_url="https://github.com/Example/Upstream/compare/main")
+        validate_upstream(task, self.config)
+
+    def test_unknown_upstream_repository(self) -> None:
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(upstream_repo="Example/OtherUpstream"), self.config)
+
+    def test_unknown_upstream_ref(self) -> None:
+        config = make_trusted_config(
+            upstreams=[{"repository": "Example/Upstream", "ref_prefix": "refs/tags/", "shas": ["a" * 40, "b" * 40]}]
+        )
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(), config)
+
+    def test_unknown_upstream_sha(self) -> None:
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(from_sha="d" * 40), self.config)
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(to_sha="e" * 40, commits=("e" * 40,)), self.config)
+
+    def test_source_not_upstream(self) -> None:
+        task = make_task()
+        task["source"] = "maintainer"
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(task, self.config)
+
+    def test_type_not_upstream(self) -> None:
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(task_type="feature"), self.config)
+
+    def test_missing_upstream_section(self) -> None:
+        task = make_task()
+        task.pop("upstream")
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(task, self.config)
+
+    def test_malformed_ref(self) -> None:
+        with expect_reason(IntakeReason.REF_INVALID):
+            validate_upstream(make_task(ref="main"), self.config)
+
+    def test_no_allowlist(self) -> None:
+        with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+            validate_upstream(make_task(), make_trusted_config(upstreams=[]))
+
+
+class ScannerProvenanceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+
+    def _expect_mismatch(
+        self,
+        *,
+        run: dict | None = None,
+        ledger: dict | None = None,
+        record: dict | None = None,
+        config: TrustedConfig | None = None,
+    ) -> None:
+        ledger_entry = make_ledger_entry(**(ledger or {}))
+        record_obj = make_scanner_record(ledger=ledger_entry, **(record or {}))
+        run_obj = make_run_evidence(**(run or {}))
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance(record_obj, run_obj, ledger_entry, config or self.config)
+
+    def test_full_match_returns_ledger_bundle(self) -> None:
+        ledger_entry = make_ledger_entry()
+        provenance = validate_scanner_provenance(
+            make_scanner_record(ledger=ledger_entry), make_run_evidence(), ledger_entry, self.config
+        )
+        self.assertEqual(provenance.task_id, ledger_entry.task_id)
+        self.assertEqual(provenance.run_id, ledger_entry.run_id)
+        self.assertEqual(provenance.run_attempt, ledger_entry.run_attempt)
+        self.assertEqual(provenance.body_sha256, ledger_entry.body_sha256)
+        self.assertEqual(provenance.target_repo_id, ledger_entry.target_repo_id)
+        self.assertEqual(provenance.actor_id, SCANNER_RUNNER_ACTOR_ID)
+        self.assertEqual(provenance.event, ledger_entry.event)
+
+    def test_run_field_mismatches(self) -> None:
+        cases = {
+            "source_repo_id": {"source_repo_id": 1},
+            "workflow_id": {"workflow_id": 1},
+            "workflow_path": {"workflow_path": ".github/workflows/other.yml"},
+            "workflow_ref": {"workflow_ref": "refs/heads/other"},
+            "run_id": {"run_id": 1},
+            "run_attempt": {"run_attempt": 1},
+            "head_sha": {"head_sha": "d" * 40},
+            "actor": {"actor_actor_id": 1},
+            "app_id": {"app_id": 1},
+            "event": {"event": "push"},
+            "conclusion": {"conclusion": "failure"},
+        }
+        for name, overrides in cases.items():
+            with self.subTest(field=name):
+                self._expect_mismatch(run=overrides)
+
+    def test_ledger_field_mismatches(self) -> None:
+        cases = {
+            "source_repo_id": {"source_repo_id": 1},
+            "workflow_id": {"workflow_id": 1},
+            "run_id": {"run_id": 1},
+            "run_attempt": {"run_attempt": 1},
+            "source_sha": {"source_sha": "d" * 40},
+            "target_repository": {"target_repository": "Example/Other"},
+            "target_repo_id": {"target_repo_id": 1},
+            "body_sha256_format": {"body_sha256": "not-a-digest"},
+            "task_id_format": {"task_id": "task-not-hex"},
+        }
+        for name, overrides in cases.items():
+            with self.subTest(field=name):
+                self._expect_mismatch(ledger=overrides)
+
+    def test_record_field_mismatches(self) -> None:
+        cases = {
+            "task_id": {"task_id": "task-" + "2" * 64},
+            "target_repository": {"target_repository": "Example/Other"},
+            "body_sha256": {"body_sha256": "e" * 64},
+            "source_sha": {"source_sha": "d" * 40},
+        }
+        for name, overrides in cases.items():
+            with self.subTest(field=name):
+                self._expect_mismatch(record=overrides)
+
+    def test_trusted_config_difference(self) -> None:
+        self._expect_mismatch(config=make_trusted_config(scanner={"repo_id": 9999}))
+        self._expect_mismatch(config=make_trusted_config(scanner={"app_id": 9999}))
+        self._expect_mismatch(config=make_trusted_config(scanner={"workflow_id": 9999}))
+
+    def test_disallowed_event(self) -> None:
+        ledger_entry = make_ledger_entry(event="push")
+        run = make_run_evidence(event="push")
+        record = make_scanner_record(ledger=ledger_entry)
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance(record, run, ledger_entry, self.config)
+
+    def test_type_failures(self) -> None:
+        ledger_entry = make_ledger_entry()
+        record = make_scanner_record(ledger=ledger_entry)
+        run = make_run_evidence()
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance(record, "run", ledger_entry, self.config)  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance(record, run, "ledger", self.config)  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance("record", run, ledger_entry, self.config)  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            validate_scanner_provenance(record, run, ledger_entry, "config")  # type: ignore[arg-type]
+
+    def test_dataclass_types_are_distinct(self) -> None:
+        run: ScanRunEvidence = make_run_evidence()
+        self.assertIsInstance(make_scanner_record(), ScannerTaskRecord)
+        self.assertIsInstance(run.actor, ActorIdentity)
+        self.assertIsInstance(self.config.scanner, ScannerIdentity)
+
+
+class ScannerCompositeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.ledger_entry = make_ledger_entry()
+        self.record = make_scanner_record(ledger=self.ledger_entry)
+        self.run = make_run_evidence()
+
+    def test_scanner_issue_with_full_provenance_passes(self) -> None:
+        meta = make_issue_metadata(actor_id=SCANNER_RUNNER_ACTOR_ID, login=FORGED_BOT)
+        provenance = authorize_scanner_issue(meta, self.record, self.run, self.ledger_entry, self.config)
+        self.assertEqual(provenance.task_id, self.ledger_entry.task_id)
+
+    def test_maintainer_issue_cannot_use_scanner_path(self) -> None:
+        meta = make_issue_metadata(actor_id=MAINTAINER_ACTOR_ID)
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            authorize_scanner_issue(meta, self.record, self.run, self.ledger_entry, self.config)
+
+    def test_bot_name_with_untrusted_id_rejected(self) -> None:
+        meta = make_issue_metadata(actor_id=1, login=FORGED_BOT)
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            authorize_scanner_issue(meta, self.record, self.run, self.ledger_entry, self.config)
+
+    def test_trusted_machine_actor_without_matching_ledger_rejected(self) -> None:
+        meta = make_issue_metadata(actor_id=SCANNER_RUNNER_ACTOR_ID, login=FORGED_BOT)
+        broken_run = make_run_evidence(run_attempt=9)
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            authorize_scanner_issue(meta, self.record, broken_run, self.ledger_entry, self.config)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

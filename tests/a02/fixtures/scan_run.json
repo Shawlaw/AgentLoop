@@ -1,0 +1,15 @@
+{
+  "source_repo_id": 5555,
+  "workflow_id": 101,
+  "workflow_path": ".github/workflows/scan.yml",
+  "workflow_ref": "refs/heads/main",
+  "run_id": 314159,
+  "run_attempt": 2,
+  "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+  "event": "workflow_dispatch",
+  "actor_actor_id": 7777,
+  "actor_login": "github-actions[bot]",
+  "app_id": 202,
+  "conclusion": "success",
+  "display_title": "synthetic scan run"
+}
