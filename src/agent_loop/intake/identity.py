@@ -273,10 +273,25 @@ class IssueMetadata:
     labels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.node_id, str) or not _ISSUE_NODE_RE.match(self.node_id):
+        if not isinstance(self.node_id, str) or not _ISSUE_NODE_RE.fullmatch(self.node_id):
             raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "node_id")
-        if self.state not in {"open", "closed"}:
+        if not isinstance(self.repo_full_name, str) or not self.repo_full_name:
+            raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "repo_full_name")
+        for name in ("repo_id", "issue_id", "issue_number"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                # ``bool``/``float`` must never coerce to the trusted integer.
+                raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, name)
+        if type(self.author) is not ActorIdentity:
+            raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "author")
+        if type(self.state) is not str or self.state not in {"open", "closed"}:
             raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "state")
+        if not isinstance(self.labels, (tuple, list)):
+            raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "labels")
+        for label in self.labels:
+            if type(label) is not str or not label:
+                raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "labels")
+        object.__setattr__(self, "labels", tuple(self.labels))
 
 
 @runtime_checkable
@@ -468,6 +483,46 @@ class ScannerTaskRecord:
     source_sha: str
 
 
+_RUN_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
+    "actor",
+    "source_repo_id",
+    "workflow_id",
+    "workflow_path",
+    "workflow_ref",
+    "run_id",
+    "run_attempt",
+    "head_sha",
+    "app_id",
+    "event",
+    "conclusion",
+    "issue_number",
+)
+
+_LEDGER_ENTRY_FIELDS: Final[tuple[str, ...]] = (
+    "task_id",
+    "target_repository",
+    "target_repo_id",
+    "target_issue_number",
+    "body_sha256",
+    "source_repo_id",
+    "source_sha",
+    "workflow_id",
+    "workflow_path",
+    "workflow_ref",
+    "run_id",
+    "run_attempt",
+    "actor_id",
+    "app_id",
+    "event",
+)
+
+_RECORD_FIELDS: Final[tuple[str, ...]] = (
+    "task_id",
+    "target_repository",
+    "body_sha256",
+    "source_sha",
+)
+
 _SCANNER_PROVENANCE_KEY: Final[bytes] = secrets.token_bytes(32)
 
 _PROVENANCE_FIELDS: Final[tuple[str, ...]] = (
@@ -584,14 +639,14 @@ def require_scanner_provenance_fields(provenance: object) -> Mapping[str, Any]:
         ) from None
     if not isinstance(fields, Mapping) or not isinstance(signature, str):
         raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt")
-    if not _SIGNATURE_RE.match(signature):
+    if not _SIGNATURE_RE.fullmatch(signature):
         # A malformed signature must be rejected before ``compare_digest``
         # (which raises on non-ASCII input) and with a fixed diagnostic.
         raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt")
     try:
         expected = _provenance_signature(fields)
         matched = hmac.compare_digest(signature, expected)
-    except (IntakeError, TypeError, UnicodeError, ValueError):
+    except (IntakeError, KeyError, TypeError, UnicodeError, ValueError):
         raise IntakeError(
             IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt"
         ) from None
@@ -631,6 +686,33 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("record_type")
     scanner = cfg.scanner
 
+    if (
+        type(record) is not ScannerTaskRecord
+        or type(run_evidence) is not ScanRunEvidence
+        or type(ledger_entry) is not ScanLedgerEntry
+    ):
+        raise _provenance_mismatch("input_type")
+    try:
+        for name in _RUN_EVIDENCE_FIELDS:
+            object.__getattribute__(run_evidence, name)
+        for name in _LEDGER_ENTRY_FIELDS:
+            object.__getattribute__(ledger_entry, name)
+        for name in _RECORD_FIELDS:
+            object.__getattribute__(record, name)
+    except AttributeError:
+        raise _provenance_mismatch("incomplete_input") from None
+    for value, detail in (
+        (run_evidence.source_repo_id, "run_source_repo_id"),
+        (ledger_entry.source_repo_id, "ledger_source_repo_id"),
+        (run_evidence.workflow_id, "run_workflow_id"),
+        (ledger_entry.workflow_id, "ledger_workflow_id"),
+        (run_evidence.app_id, "run_app_id"),
+        (ledger_entry.app_id, "ledger_app_id"),
+        (ledger_entry.actor_id, "ledger_actor_id"),
+        (ledger_entry.target_repo_id, "ledger_target_repo_id"),
+    ):
+        if not _is_positive_int(value):
+            raise _provenance_mismatch(detail)
     if run_evidence.source_repo_id != scanner.repo_id:
         raise _provenance_mismatch("source_repo_id")
     if ledger_entry.source_repo_id != scanner.repo_id:
@@ -659,7 +741,7 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("head_sha")
     if run_evidence.head_sha != ledger_entry.source_sha:
         raise _provenance_mismatch("ledger_source_sha")
-    if run_evidence.actor is None or not isinstance(run_evidence.actor, ActorIdentity):
+    if run_evidence.actor is None or type(run_evidence.actor) is not ActorIdentity:
         raise _provenance_mismatch("actor")
     if run_evidence.actor.actor_id != scanner.runner_actor_id:
         raise _provenance_mismatch("actor_id")

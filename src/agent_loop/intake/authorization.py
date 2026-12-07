@@ -606,14 +606,14 @@ def _require_verified_task(verified: object) -> dict[str, Any]:
         ) from None
     if not isinstance(fields, Mapping) or not isinstance(signature, str):
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt")
-    if not _SIGNATURE_RE.match(signature):
+    if not _SIGNATURE_RE.fullmatch(signature):
         # A malformed signature is rejected before compare_digest (which raises
         # on non-ASCII input) with a fixed diagnostic.
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt")
     try:
         expected = _verified_task_signature(fields)
         matched = hmac.compare_digest(signature, expected)
-    except (IntakeError, TypeError, UnicodeError, ValueError):
+    except (IntakeError, KeyError, TypeError, UnicodeError, ValueError):
         raise IntakeError(
             IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt"
         ) from None
@@ -733,21 +733,45 @@ def _validated_record(head: object) -> AuthorizationRecord:
         values = {name: object.__getattribute__(head, name) for name in _RECORD_FIELDS}
     except (AttributeError, TypeError, KeyError):
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid") from None
+    # Validate the *raw* collection shapes before any conversion: a mapping or
+    # scalar must never become a tuple of prefixes/edit ids.
+    raw_edit_ids = values["edit_ids"]
+    raw_scope = values["scope"]
+    if not isinstance(raw_edit_ids, (list, tuple)) or any(
+        type(edit_id) is not str for edit_id in raw_edit_ids
+    ):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
+    if not isinstance(raw_scope, (list, tuple)) or any(
+        type(prefix) is not str for prefix in raw_scope
+    ):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
+    for name in (
+        "repo_id",
+        "issue_number",
+        "actor_id",
+        "policy_revision",
+        "authorization_revision",
+    ):
+        value = values[name]
+        if type(value) is not int or value < 1:
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
+    if type(values["task_id"]) is not str or type(values["body_sha256"]) is not str:
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
     try:
         return AuthorizationRecord(
             repo_id=values["repo_id"],
             issue_number=values["issue_number"],
             task_id=values["task_id"],
             body_sha256=values["body_sha256"],
-            edit_ids=tuple(values["edit_ids"]),
+            edit_ids=tuple(raw_edit_ids),
             actor_id=values["actor_id"],
             policy_revision=values["policy_revision"],
             authorization_revision=values["authorization_revision"],
-            scope=tuple(values["scope"]),
+            scope=tuple(raw_scope),
             issued_at=values["issued_at"],
             revoked_at=values["revoked_at"],
         )
-    except (IntakeError, TypeError, ValueError, KeyError):
+    except (IntakeError, KeyError, OverflowError, TypeError, ValueError):
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid") from None
 
 

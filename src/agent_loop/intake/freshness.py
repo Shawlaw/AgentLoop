@@ -64,6 +64,7 @@ from .fingerprint import (
     read_consensus,
 )
 from .identity import (
+    ActorIdentity,
     IssueMetadata,
     IssueMetadataReader,
     ScannerProvenance,
@@ -224,7 +225,11 @@ class AuthorizationWindow:
         valid_until = _finite(self.valid_until, IntakeReason.FRESHNESS_UNVERIFIED, "window_valid_until")
         if valid_until <= started:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_inverted")
-        if valid_until - started > MAX_VALIDITY_S:
+        # Compare the represented deadline with the same ``start + ceiling``
+        # expression the tracker uses to construct it.  Subtracting first can
+        # round to just above the ceiling (e.g. 4.4 + 60.0 -> 60.00000000000001)
+        # and wrongly reject a tracker-generated window.
+        if valid_until > started + MAX_VALIDITY_S:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_ceiling")
         object.__setattr__(self, "started_at", started)
         object.__setattr__(self, "valid_until", valid_until)
@@ -426,6 +431,49 @@ def remaining_from_receiver_start(
     return max(0.0, valid_until - started_at)
 
 
+def _capability_shape(evidence: object) -> tuple[Any, ...] | None:
+    """Validate the complete capability shape and exact field types.
+
+    A numerically equal ``bool``/``float`` must never substitute for an integer
+    registry field, and an incomplete exact-type instance (missing slots) must
+    be rejected rather than raising.  Returns the registry-comparable tuple, or
+    ``None`` when the evidence is not a well-formed capability.
+    """
+
+    if type(evidence) is not Capability:  # noqa: E721 - exact type required
+        return None
+    try:
+        role = evidence.role
+        revision = evidence.authorization_revision
+        round_id = evidence.round_id
+        fingerprint = evidence.fingerprint_sha256
+        issued_at = evidence.issued_at
+        expires_at = evidence.expires_at
+        capability_id = evidence.capability_id
+    except (AttributeError, TypeError):
+        return None
+    if type(role) is not str or not _ROLE_RE.fullmatch(role):
+        return None
+    if type(capability_id) is not str or not _CAPABILITY_ID_RE.fullmatch(capability_id):
+        return None
+    if type(revision) is not int or revision < 1:
+        return None
+    if type(round_id) is not int or round_id < 1:
+        return None
+    if type(fingerprint) is not str or not _DIGEST_RE.fullmatch(fingerprint):
+        return None
+    for moment in (issued_at, expires_at):
+        # Tracker-minted capabilities always store binary64 floats; an int or
+        # bool must not substitute for an equal numeric value.
+        if type(moment) is not float:
+            return None
+        if not math.isfinite(moment):
+            return None
+    if float(expires_at) <= float(issued_at):
+        return None
+    return (role, revision, round_id, fingerprint, issued_at, expires_at)
+
+
 def _mint_capability(
     role: str,
     revision: int,
@@ -501,6 +549,13 @@ def _snapshot_issue_metadata(meta: object) -> IssueMetadata:
         values = {
             name: object.__getattribute__(meta, name) for name in _ISSUE_METADATA_FIELDS
         }
+        author = values["author"]
+        # Rebuild the nested actor so its own validators (positive integer ID,
+        # login shape) run inside the boundary instead of trusting the object.
+        values["author"] = ActorIdentity(
+            actor_id=object.__getattribute__(author, "actor_id"),
+            login=object.__getattribute__(author, "login"),
+        )
     except (AttributeError, TypeError):
         raise TypeError("issue_metadata_incomplete") from None
     return IssueMetadata(**values)
@@ -611,26 +666,24 @@ class FreshnessTracker:
         while the window is still valid.
         """
 
-        if type(evidence) is not Capability:  # noqa: E721 - exact type required
+        binding = _capability_shape(evidence)
+        if binding is None:
             return False
         window = self._window
         if window is None:
             return False
-        if not isinstance(evidence.capability_id, str) or not _CAPABILITY_ID_RE.match(
-            evidence.capability_id
-        ):
+        registry = self._issued.get(evidence.capability_id)
+        if registry is None or registry != binding:
             return False
-        binding = self._issued.get(evidence.capability_id)
-        if binding is None or binding != _capability_binding(evidence):
+        role, revision, round_id, fingerprint, issued_at, expires_at = binding
+        if round_id != window.round_id:
             return False
-        if evidence.round_id != window.round_id:
+        if fingerprint != window.fingerprint_sha256:
             return False
-        if evidence.fingerprint_sha256 != window.fingerprint_sha256:
-            return False
-        if evidence.authorization_revision != window.authorization_revision:
+        if revision != window.authorization_revision:
             return False
         check_time = self.now()
-        if not (evidence.issued_at <= check_time < evidence.expires_at):
+        if not (issued_at <= check_time < expires_at):
             return False
         return window_is_valid(window, check_time)
 
@@ -647,23 +700,25 @@ class FreshnessTracker:
         self._pending = token
         return token
 
-    def _claim_completion(self, token: RoundToken) -> bool:
-        """Consume the token iff it is still this tracker's pending round.
+    def _commit(self, token: RoundToken, window: AuthorizationWindow | None) -> bool:
+        """Atomic completion transition: verify, consume and publish in one block.
 
-        Any restart (generation bump) or competing round invalidates the token;
-        a canceled round can then neither install nor clear a window.
+        The pending-token/generation check, token consumption and the window
+        update are adjacent statements with no injected callback (clock, reader,
+        window constructor) in between.  A restart or newer round therefore
+        either happens before the whole transition (which then fails the check)
+        or after it (which observes the committed state), never in the middle.
         """
 
         pending = self._pending
         if pending is None:
             return False
-        if token.tracker_nonce != self._nonce:
-            return False
-        if token.generation != self._generation:
+        if token.tracker_nonce != self._nonce or token.generation != self._generation:
             return False
         if token.round_id != pending.round_id or token.started_at != pending.started_at:
             return False
         self._pending = None
+        self._window = window
         return True
 
     def _cancelled(self, token: RoundToken) -> RoundOutcome:
@@ -679,12 +734,14 @@ class FreshnessTracker:
         )
 
     def _finish_transient(self, token: RoundToken) -> RoundOutcome:
-        if not self._claim_completion(token):
+        completed_at = _clock_now(self._clock)
+        current = self._window
+        if not self._commit(token, current):
             return self._cancelled(token)
         return RoundOutcome(
             round_id=token.round_id,
-            completed_at=_clock_now(self._clock),
-            window=self._window,
+            completed_at=completed_at,
+            window=current,
             extended=False,
             fingerprint_changed=False,
             invalidated=False,
@@ -693,12 +750,12 @@ class FreshnessTracker:
         )
 
     def _finish_invalid(self, token: RoundToken, reason: IntakeReason) -> RoundOutcome:
-        if not self._claim_completion(token):
+        completed_at = _clock_now(self._clock)
+        if not self._commit(token, None):
             return self._cancelled(token)
-        self._window = None
         return RoundOutcome(
             round_id=token.round_id,
-            completed_at=_clock_now(self._clock),
+            completed_at=completed_at,
             window=None,
             extended=False,
             fingerprint_changed=True,
@@ -708,12 +765,12 @@ class FreshnessTracker:
         )
 
     def _finish_metadata_invalid(self, token: RoundToken) -> RoundOutcome:
-        if not self._claim_completion(token):
+        completed_at = _clock_now(self._clock)
+        if not self._commit(token, None):
             return self._cancelled(token)
-        self._window = None
         return RoundOutcome(
             round_id=token.round_id,
-            completed_at=_clock_now(self._clock),
+            completed_at=completed_at,
             window=None,
             extended=False,
             fingerprint_changed=True,
@@ -729,13 +786,12 @@ class FreshnessTracker:
         decision: AuthorizationDecision,
         trusted: TrustedConfig,
     ) -> RoundOutcome:
-        if not self._claim_completion(token):
-            return self._cancelled(token)
         completed_at = _clock_now(self._clock)
         deadline = token.started_at + self._max_validity_s
         if not (token.started_at <= completed_at < deadline):
             # Measured on the injected clock, exclusive at the deadline.
-            self._window = None
+            if not self._commit(token, None):
+                return self._cancelled(token)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -757,7 +813,8 @@ class FreshnessTracker:
             or record.issue_number != fingerprint.issue_number
             or record.repo_id != fingerprint.repo_id
         ):
-            self._window = None
+            if not self._commit(token, None):
+                return self._cancelled(token)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -772,7 +829,8 @@ class FreshnessTracker:
         policy_fingerprint = trusted_config_fingerprint(trusted)
         previous = self._window
         if previous is not None and previous.fingerprint_sha256 != fingerprint.fingerprint_sha256:
-            self._window = None
+            if not self._commit(token, None):
+                return self._cancelled(token)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -784,19 +842,35 @@ class FreshnessTracker:
                 detail=_DETAIL_DRIFT,
             )
 
-        window = AuthorizationWindow(
-            round_id=token.round_id,
-            started_at=token.started_at,
-            valid_until=token.started_at + self._max_validity_s,
-            fingerprint_sha256=fingerprint.fingerprint_sha256,
-            node_id=fingerprint.node_id,
-            repo_id=fingerprint.repo_id,
-            issue_number=fingerprint.issue_number,
-            body_sha256=fingerprint.body_sha256,
-            edit_ids=tuple(fingerprint.edit_ids),
-            authorization_revision=decision.authorization_revision,
-            policy_fingerprint=policy_fingerprint,
-        )
+        try:
+            window = AuthorizationWindow(
+                round_id=token.round_id,
+                started_at=token.started_at,
+                valid_until=token.started_at + self._max_validity_s,
+                fingerprint_sha256=fingerprint.fingerprint_sha256,
+                node_id=fingerprint.node_id,
+                repo_id=fingerprint.repo_id,
+                issue_number=fingerprint.issue_number,
+                body_sha256=fingerprint.body_sha256,
+                edit_ids=tuple(fingerprint.edit_ids),
+                authorization_revision=decision.authorization_revision,
+                policy_fingerprint=policy_fingerprint,
+            )
+        except IntakeError:
+            # Translate a construction failure before committing any state.
+            if not self._commit(token, None):
+                return self._cancelled(token)
+            return RoundOutcome(
+                round_id=token.round_id,
+                completed_at=completed_at,
+                window=None,
+                extended=False,
+                fingerprint_changed=False,
+                invalidated=True,
+                reason=IntakeReason.FRESHNESS_UNVERIFIED,
+                detail="window_construction",
+            )
+
         evidence = RoundVerification._issue(
             {
                 "tracker_nonce": self._nonce,
@@ -812,7 +886,8 @@ class FreshnessTracker:
                 "decision_ok": True,
             }
         )
-        self._window = window
+        if not self._commit(token, window):
+            return self._cancelled(token)
         return RoundOutcome(
             round_id=token.round_id,
             completed_at=completed_at,
@@ -850,10 +925,6 @@ class FreshnessTracker:
             raise TypeError("expected must be a HistoryExpectation")
         if not isinstance(trusted, TrustedConfig):
             raise TypeError("trusted must be a TrustedConfig")
-        if not hasattr(ledger, "latest"):
-            raise TypeError("ledger must provide latest()")
-        if not hasattr(issue_reader, "read_issue"):
-            raise TypeError("issue_reader must provide read_issue()")
         if self._pending is not None:
             raise IntakeError(IntakeReason.FRESHNESS_ROUND_INVALID, _DETAIL_ROUND_BUSY)
 
@@ -878,12 +949,16 @@ class FreshnessTracker:
             return self._finish_invalid(token, IntakeReason.EDIT_HISTORY_INCONSISTENT)
 
         try:
+            read_issue = getattr(issue_reader, "read_issue")
+            if not callable(read_issue):
+                raise TypeError("issue_reader.read_issue is not callable")
             issue_meta = _snapshot_issue_metadata(
-                issue_reader.read_issue(expected.repo_full_name, expected.issue_number)
+                read_issue(expected.repo_full_name, expected.issue_number)
             )
         except Exception:
-            # Covers backend failures *and* incomplete/malformed metadata: the
-            # extraction and validation happen inside the reader boundary.
+            # Covers method lookup failures, backend failures and incomplete or
+            # malformed metadata: extraction and validation happen inside the
+            # reader boundary and the active window is invalidated.
             return self._finish_metadata_invalid(token)
         if (
             issue_meta.node_id != fingerprint.node_id

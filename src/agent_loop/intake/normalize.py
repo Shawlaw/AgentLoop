@@ -180,7 +180,12 @@ def render_manual_issue_body(task: Mapping[str, Any]) -> bytes:
 
     if not isinstance(task, Mapping):
         raise IntakeError(IntakeReason.FIELD_INVALID, "task_type")
-    plain = dict(task)
+    try:
+        plain = dict(task)
+    except Exception:
+        # A mapping that fails to materialize is a malformed request: its raw
+        # exception text must not escape the renderer.
+        raise IntakeError(IntakeReason.FIELD_INVALID, "task_conversion") from None
     validate_task(plain)
     try:
         payload = json.dumps(plain, indent=2, ensure_ascii=False, sort_keys=True)

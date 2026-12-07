@@ -36,6 +36,7 @@ from agent_loop.intake.identity import IssueMetadata, trusted_config_fingerprint
 from .helpers import (
     ISSUE_NUMBER,
     NODE_ID,
+    REPO_ID,
     expect_reason,
     expectation_for,
     fingerprint_for,
@@ -60,6 +61,32 @@ class FakeClock:
 
     def set(self, value: float) -> None:
         self._now = value
+
+
+class TriggerClock(FakeClock):
+    """Fake clock that runs an armed callback once, at a chosen ``now()`` call."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        super().__init__(now)
+        self._callback = None
+        self._fire_at: int | None = None
+        self.calls = 0
+        self.fired = 0
+
+    def arm(self, callback, fire_at: int) -> None:  # noqa: ANN001
+        self._callback = callback
+        self._fire_at = fire_at
+
+    def now(self) -> float:
+        self.calls += 1
+        value = super().now()
+        callback = self._callback
+        if callback is not None and self._fire_at is not None and self.calls >= self._fire_at:
+            self._callback = None
+            self._fire_at = None
+            self.fired += 1
+            callback()
+        return value
 
 
 class StaticReader:
@@ -439,6 +466,148 @@ class RestartDuringRoundTest(unittest.TestCase):
         self.assertIsNone(self.h.tracker.current_window())
 
 
+class RestartDuringCompletionTest(unittest.TestCase):
+    """A02-R5-01: restart/new-round interleaving during completion is atomic."""
+
+    def test_restart_during_completion_cancels_round(self) -> None:
+        # now() calls: begin_round (1), authorize (2), completion (3).  The
+        # restart fires exactly on the completion clock read.
+        clock = TriggerClock()
+        h = Harness(clock=clock)
+        clock.arm(h.tracker.restart, fire_at=3)
+
+        outcome = h.round()
+        self.assertEqual(clock.fired, 1)
+        self.assertFalse(outcome.extended)
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        self.assertEqual(outcome.detail, "round_cancelled")
+        self.assertIsNone(outcome.window)
+        self.assertIsNone(h.tracker.current_window())
+
+    def test_newer_round_during_completion_cannot_be_overwritten(self) -> None:
+        h = Harness()
+        nested: list[RoundOutcome] = []
+
+        class NewRoundIssueReader(StaticIssueReader):
+            def read_issue(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+                h.tracker.restart()
+                nested.append(
+                    run_round(
+                        h.tracker,
+                        reader=StaticReader(h.read),
+                        expected=expectation_for(h.read),
+                        ledger=h.ledger,
+                        verified=h.verified,
+                        trusted=h.config,
+                        issue_reader=h.issue_reader,
+                    )
+                )
+                return super().read_issue(repo_full_name, issue_number)
+
+        outcome = h.round(issue_reader=NewRoundIssueReader(h.meta))
+        self.assertEqual(len(nested), 1)
+        self.assertTrue(nested[0].extended)
+        newer_window = nested[0].window
+        self.assertIsNotNone(newer_window)
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        self.assertEqual(outcome.detail, "round_cancelled")
+        self.assertIs(h.tracker.current_window(), newer_window)
+        self.assertTrue(h.tracker.accept("worker", 1) > 0)
+
+
+class BackendBoundaryTest(unittest.TestCase):
+    """A02-R5-02: backend method lookup happens inside translation boundaries."""
+
+    def setUp(self) -> None:
+        self.h = Harness()
+        self.assertTrue(self.h.round().extended)
+
+    def _assert_invalidated(self, outcome, reason) -> None:  # noqa: ANN001
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, reason)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_missing_ledger_method_invalidates(self) -> None:
+        outcome = self.h.round(ledger=object())
+        self._assert_invalidated(outcome, IntakeReason.AUTHORIZATION_INVALID)
+
+    def test_ledger_lookup_exception_invalidates(self) -> None:
+        canary = "CANARY-LEDGER-R6"
+
+        class BadLedger:
+            def __getattr__(self, name: str):
+                raise RuntimeError(canary)
+
+        outcome = self.h.round(ledger=BadLedger())
+        self._assert_invalidated(outcome, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertNotIn(canary, repr(outcome))
+
+    def test_missing_issue_reader_method_invalidates(self) -> None:
+        outcome = self.h.round(issue_reader=object())
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+
+    def test_issue_reader_lookup_exception_invalidates(self) -> None:
+        canary = "CANARY-ISSUE-R6"
+
+        class BadIssueReader:
+            def __getattr__(self, name: str):
+                raise RuntimeError(canary)
+
+        outcome = self.h.round(issue_reader=BadIssueReader())
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertNotIn(canary, repr(outcome))
+
+    def test_malformed_metadata_numeric_types_invalidates(self) -> None:
+        meta = make_issue_metadata()
+        object.__setattr__(meta, "repo_id", float(REPO_ID))
+        outcome = self.h.round(issue_reader=StaticIssueReader(meta))
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertEqual(outcome.detail, "issue_metadata_mismatch")
+        self.assertTrue(self.h.round().extended)
+
+    def test_malformed_metadata_bool_id_invalidates(self) -> None:
+        meta = make_issue_metadata()
+        object.__setattr__(meta, "issue_id", True)
+        outcome = self.h.round(issue_reader=StaticIssueReader(meta))
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+
+    def test_malformed_metadata_actor_invalidates(self) -> None:
+        meta = make_issue_metadata()
+        object.__setattr__(meta.author, "actor_id", float(meta.author.actor_id))
+        outcome = self.h.round(issue_reader=StaticIssueReader(meta))
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertTrue(self.h.round().extended)
+
+
+class LateResultShapeTest(unittest.TestCase):
+    """A02-R5-04: late-result evidence needs exact field types."""
+
+    def setUp(self) -> None:
+        self.h = Harness()
+        self.assertTrue(self.h.round().extended)
+
+    def test_wrong_type_or_incomplete_evidence_rejected(self) -> None:
+        import dataclasses
+
+        capability = self.h.tracker.issue_capability("worker", 1, 30.0)
+        self.assertTrue(self.h.tracker.should_accept_late_result(capability))
+        altered = (
+            dataclasses.replace(capability, authorization_revision=1.0),
+            dataclasses.replace(capability, authorization_revision=True),
+            dataclasses.replace(capability, round_id=float(capability.round_id)),
+            dataclasses.replace(capability, round_id=True),
+            dataclasses.replace(capability, issued_at=int(capability.issued_at)),
+            dataclasses.replace(
+                capability, capability_id=capability.capability_id + "\n"
+            ),
+        )
+        for evidence in altered:
+            with self.subTest(evidence=evidence):
+                self.assertFalse(self.h.tracker.should_accept_late_result(evidence))
+        incomplete = object.__new__(Capability)
+        self.assertFalse(self.h.tracker.should_accept_late_result(incomplete))
+
+
 class DeadlineTest(unittest.TestCase):
     def test_exact_deadline_rejected(self) -> None:
         h = Harness()
@@ -455,6 +624,18 @@ class DeadlineTest(unittest.TestCase):
         outcome = h.round(reader=reader)
         self.assertTrue(outcome.extended)
         self.assertLess(outcome.completed_at, MAX_VALIDITY_S)
+
+    def test_fractional_start_constructs_window_and_expires_exclusively(self) -> None:
+        h = Harness(clock=FakeClock(4.4))
+        outcome = h.round()
+        self.assertTrue(outcome.extended)
+        window = outcome.window
+        self.assertIsNotNone(window)
+        self.assertEqual(window.started_at, 4.4)
+        # The represented deadline is exactly the same start+ceiling expression.
+        self.assertEqual(window.valid_until, window.started_at + MAX_VALIDITY_S)
+        self.assertFalse(window_is_valid(window, window.valid_until))
+        self.assertTrue(window_is_valid(window, window.valid_until - 0.001))
 
     def test_deadline_is_exclusive_boundary(self) -> None:
         token = RoundToken(round_id=1, started_at=0.0, tracker_nonce="x")
@@ -747,15 +928,23 @@ class DiagnosticsCanaryTest(unittest.TestCase):
         self.assertNotIn(self.CANARY, str(ctx.exception.as_dict()))
 
     def test_raw_ledger_exception_translated(self) -> None:
+        canary = self.CANARY
+
         class ExplodingLedger(MemoryLedger):
             def latest(self, key):  # noqa: ANN001
-                raise RuntimeError(self.CANARY)
+                raise RuntimeError(canary)
 
+        self.assertTrue(self.h.round().extended)
         outcome = self.h.round(ledger=ExplodingLedger())
         self.assertTrue(outcome.invalidated)
         self.assertIs(outcome.reason, IntakeReason.AUTHORIZATION_INVALID)
         self.assertEqual(outcome.detail, "invalidated_authorization_invalid")
-        self.assertNotIn(self.CANARY, repr(outcome))
+        self.assertNotIn(canary, repr(outcome))
+        self.assertIsNone(self.h.tracker.current_window())
+        with self.assertRaises(IntakeError) as ctx:
+            outcome.require_extended()
+        self.assertNotIn(canary, str(ctx.exception))
+        self.assertNotIn(canary, repr(ctx.exception))
 
 
 class WatchdogTest(unittest.TestCase):

@@ -181,7 +181,7 @@ class UnforgeableVerifiedTaskTest(unittest.TestCase):
         self.assertEqual(ctx.exception.detail, "verified_task_uninitialised")
 
     def test_corrupt_initialised_capability_rejected(self) -> None:
-        for bad_signature in ("\u00e9" * 64, b"\xff" * 32, 123):
+        for bad_signature in ("\u00e9" * 64, b"\xff" * 32, 123, "0" * 64 + "\n"):
             with self.subTest(signature=repr(bad_signature)):
                 bad = object.__new__(VerifiedTask)
                 object.__setattr__(bad, "_fields", dict(self.verified.as_mapping()))
@@ -198,6 +198,19 @@ class UnforgeableVerifiedTaskTest(unittest.TestCase):
         with self.assertRaises(IntakeError) as ctx:
             _gate(self.ledger, unserializable, self.fingerprint, trusted=self.config)
         self.assertEqual(ctx.exception.detail, "verified_task_corrupt")
+
+    def test_missing_field_mapping_rejected(self) -> None:
+        for missing in ("task", "policy_fingerprint"):
+            with self.subTest(missing=missing):
+                bad = object.__new__(VerifiedTask)
+                fields = dict(self.verified.as_mapping())
+                fields.pop(missing)
+                object.__setattr__(bad, "_fields", fields)
+                object.__setattr__(bad, "_signature", "0" * 64)
+                with self.assertRaises(IntakeError) as ctx:
+                    _gate(self.ledger, bad, self.fingerprint, trusted=self.config)
+                self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+                self.assertEqual(ctx.exception.detail, "verified_task_corrupt")
 
     def test_verified_task_issue_binding(self) -> None:
         other_read = make_edited_read(2, body=make_body(), issue_number=ISSUE_NUMBER + 1)
@@ -1208,6 +1221,59 @@ class LedgerTranslationTest(unittest.TestCase):
 
         with self.assertRaises(IntakeError) as ctx:
             self._authorize(FakeLedger())
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_mapping_scope_record_cannot_authorize_paths(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        # A mapping-valued scope would previously become a tuple of its keys.
+        object.__setattr__(record, "scope", {"src/agent_loop/intake": True})
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return record
+
+        with self.assertRaises(IntakeError) as ctx:
+            authorize(
+                FakeLedger(),
+                verified=self.verified,
+                fingerprint=self.fingerprint,
+                issue_meta=make_issue_metadata(),
+                trusted=self.config,
+                now=0.0,
+                paths=["src/agent_loop/intake/errors.py"],
+            )
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_scalar_edit_ids_record_rejected(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        object.__setattr__(record, "edit_ids", "edit-1edit-2")
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return record
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(FakeLedger())
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_oversized_timestamp_record_rejected(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        object.__setattr__(record, "issued_at", 10**400)
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return record
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(FakeLedger())
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
         self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
 
     def test_record_subclass_rejected(self) -> None:

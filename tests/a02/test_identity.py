@@ -495,6 +495,49 @@ class ScannerProvenanceCapabilityTest(unittest.TestCase):
         with self.assertRaises(IntakeError):
             require_scanner_provenance_fields(None)
 
+    def test_provenance_rejects_float_numeric_ids(self) -> None:
+        config = make_trusted_config()
+        verified, fingerprint = make_bundle()
+        ledger = make_ledger_entry(
+            task_id=verified.task_id,
+            body_sha256=fingerprint.body_sha256,
+            target_issue_number=fingerprint.issue_number,
+        )
+        run = make_run_evidence(issue_number=fingerprint.issue_number)
+        record = make_scanner_record(ledger=ledger)
+        scanner = config.scanner
+        mutations = (
+            (run, "workflow_id", float(scanner.workflow_id)),
+            (run, "app_id", float(scanner.app_id)),
+            (run, "source_repo_id", float(scanner.repo_id)),
+            (ledger, "workflow_id", float(scanner.workflow_id)),
+            (ledger, "app_id", float(scanner.app_id)),
+            (ledger, "actor_id", float(scanner.runner_actor_id)),
+            (ledger, "target_repo_id", float(config.repo_id)),
+        )
+        for target, field, value in mutations:
+            with self.subTest(field=field):
+                original = getattr(target, field)
+                object.__setattr__(target, field, value)
+                try:
+                    with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+                        validate_scanner_provenance(record, run, ledger, config)
+                finally:
+                    object.__setattr__(target, field, original)
+
+    def test_provenance_rejects_incomplete_exact_type_run(self) -> None:
+        config = make_trusted_config()
+        verified, fingerprint = make_bundle()
+        ledger = make_ledger_entry(
+            task_id=verified.task_id,
+            body_sha256=fingerprint.body_sha256,
+            target_issue_number=fingerprint.issue_number,
+        )
+        run = object.__new__(ScanRunEvidence)
+        record = make_scanner_record(ledger=ledger)
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            validate_scanner_provenance(record, run, ledger, config)
+
     def test_authorize_scanner_issue_returns_attested_capability(self) -> None:
         from .helpers import make_issue_metadata
 

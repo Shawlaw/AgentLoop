@@ -51,11 +51,17 @@ semantics remain BLOCKED (see below).
   `IssueMetadata.state` has no default.
 * `authorize` resolves and calls the protected ledger head itself (method lookup
   and call are both inside the translation boundary), validates the exact-type
-  head's required fields by reconstructing a trusted record, translates backend
-  lookup failures and malformed heads to fixed reasons, validates the candidate
-  path collection type (explicit empty list/tuple is kept; `None`, strings,
-  mappings and other iterables are `SCOPE_DENIED`), and re-checks the
-  verification-time policy fingerprint.
+  head's required fields — including raw scope/edit-ID collection shapes and
+  integer types before conversion — by reconstructing a trusted record
+  (`OverflowError` on oversized timestamps becomes `ledger_record_invalid`),
+  translates backend lookup failures and malformed heads to fixed reasons,
+  validates the candidate path collection type (explicit empty list/tuple is
+  kept; `None`, strings, mappings and other iterables are `SCOPE_DENIED`), and
+  re-checks the verification-time policy fingerprint.
+* `run_round` resolves `ledger.latest`/`issue_reader.read_issue` once inside
+  their translation boundaries: missing methods and attribute-lookup exceptions
+  route to the round's invalidation path (clearing the active window) instead of
+  escaping with backend text.
 * Freshness is established **only inside the tracker's round pipeline**:
   `FreshnessTracker.run_round(reader, expected, ledger, verified, trusted,
   issue_reader, ...)` performs the double read (compared with the active
@@ -65,16 +71,21 @@ semantics remain BLOCKED (see below).
   `RoundVerification` bound to the tracker, round token/generation, fingerprint,
   authorization revision and protected configuration fingerprint. There is no
   public completion API accepting a fingerprint, read count, decision or token.
-  A tracker restart during a read bumps the generation and invalidates the
-  in-flight token: the canceled round can neither install nor clear a window,
-  and cannot overwrite a newer round's state. Only explicitly transient read
+  Completion is a single atomic transition (`_commit`): the pending-token /
+  generation check, token consumption and window publication are adjacent
+  statements with no injected callback in between, and every injected clock /
+  reader / window construction runs *before* it. A restart or newer round can
+  therefore happen only before (transition fails, round cancelled) or after
+  (observes committed state), never between check and publication. Only explicitly transient read
   failures may keep an old window unrenewed; permission loss, malformed history,
   observed drift, closed Issue, missing/inconsistent metadata and authorization
   changes invalidate immediately.
 * Late results are accepted only with the exact `Capability` this tracker
-  issued (registry-checked ID), from the **current** window's round, inside both
-  the capability's own deadline and the current window. After a same-revision
-  renewal, results from the previous window's capability are rejected.
+  issued (registry-checked ID, full shape with exact field types validated first
+  so bool/float never substitute for ints), from the **current** window's round,
+  inside both the capability's own deadline and the current window. After a
+  same-revision renewal, results from the previous window's capability are
+  rejected; incomplete exact-type instances return false.
 * Authority-bearing tracker operations never accept a window or a timestamp
   from the caller. Stateless helpers have distinct names
   (`window_is_valid`, `window_remaining`, `capability_deadline`,
@@ -102,7 +113,7 @@ prepared = prepare_manual_task(...)           # preparation only; no authority
 body     = render_manual_issue_body(task)     # maintainer posts this
 ```
 
-Key invariants enforced by tests (530 cases):
+Key invariants enforced by tests (549 cases):
 
 * `VerifiedTask`/`ScannerProvenance`/`RoundVerification` reject construction,
   subclasses, copying, pickling and replacement; field rewrites fail
@@ -121,8 +132,9 @@ Key invariants enforced by tests (530 cases):
 * URI values are checked as raw strings before `urlsplit` and ports accept ASCII
   digits only.
 * The public renderer validates the plain `dict` it will serialize (mapping
-  proxies are converted first) and proves the output consumable by the intake
-  parser (UTF-8, 64 KiB limit, reserved-marker grammar); every successful manual
+  proxies are converted first, and conversion failures are translated into a
+  fixed intake diagnostic) and proves the output consumable by the intake parser
+  (UTF-8, 64 KiB limit, reserved-marker grammar); every successful manual
   preparation therefore round-trips.
 * `run_tests.py tests/a02` is the acceptance command.
 
@@ -141,8 +153,11 @@ Key invariants enforced by tests (530 cases):
   reads; drift is rejected immediately (never retried); only transient failures
   are retried; `active` binds the comparison to the active window's version and
   Issue identity (node/repository/number).
-* `IssueMetadata.state` and `IssueMetadata.node_id` are required; there is no
-  "open by default".
+* `IssueMetadata.state`/`node_id` are required; repository/issue IDs and the
+  nested author ID must be exact positive integers (no bool/float coercion) and
+  are re-validated inside the reader boundary each round. Window ceilings are
+  compared against the same `start + ceiling` expression used to construct the
+  window, so fractional clock readings are accepted and expire exclusively.
 * `page_boundary.created_at` is required and `edit_record.deleted` is required.
 
 ## BLOCKED (real environment / authorization missing)
@@ -163,7 +178,9 @@ Key invariants enforced by tests (530 cases):
 
 * The exact-type + HMAC capability checks are Python API-level protections (a
   caller that imports private module names could forge values); real isolation
-  belongs to A04/A05.
+  belongs to A04/A05. Signature formats are checked with full-string matching
+  (trailing newline is corrupt, not a mismatch) and missing fields/serialization
+  failures map to the fixed corrupt reasons.
 * `authorize` still takes `now` as a caller-supplied monotonic value; it can only
   make the issued-at check stricter, and round timing is measured by the
   tracker's own clock.

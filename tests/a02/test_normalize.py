@@ -283,6 +283,38 @@ class PrepareManualTaskTest(unittest.TestCase):
             render_manual_issue_body(oversized)
         self.assertEqual(ctx.exception.detail, "body_too_large")
 
+    def test_render_conversion_failure_translated(self) -> None:
+        from collections.abc import Mapping
+
+        canary = "CANARY-CONVERT-R6"
+
+        class ExplodingMapping(Mapping):
+            def __getitem__(self, key):  # noqa: ANN001
+                raise RuntimeError(canary)
+
+            def __iter__(self):  # noqa: ANN204
+                raise RuntimeError(canary)
+
+            def __len__(self) -> int:
+                return 1
+
+            def keys(self):  # noqa: ANN201
+                raise RuntimeError(canary)
+
+        with self.assertRaises(IntakeError) as ctx:
+            render_manual_issue_body(ExplodingMapping())
+        self.assertIs(ctx.exception.reason, IntakeReason.FIELD_INVALID)
+        self.assertEqual(ctx.exception.detail, "task_conversion")
+        self.assertNotIn(canary, str(ctx.exception))
+
+    def test_render_utf8_encoding_failure_translated(self) -> None:
+        task = make_task()
+        task["title"] = "lone surrogate \ud800"
+        with self.assertRaises(IntakeError) as ctx:
+            render_manual_issue_body(task)
+        self.assertIs(ctx.exception.reason, IntakeReason.FIELD_INVALID)
+        self.assertEqual(ctx.exception.detail, "body_encoding")
+
     def test_render_requires_valid_task(self) -> None:
         task = make_task()
         task["allow_merge"] = True
