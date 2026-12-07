@@ -58,7 +58,7 @@ HOST_SOCKET_PATHS: frozenset[str] = frozenset(
 
 _NAMESPACE_FIELDS = ("pid", "mount", "user", "net", "ipc")
 
-_PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "none"})
+_PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "devpts", "none"})
 
 _PRINTABLE_ASCII: frozenset[str] = frozenset(chr(code) for code in range(0x20, 0x7F))
 

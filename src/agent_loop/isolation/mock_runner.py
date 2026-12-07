@@ -261,9 +261,9 @@ class MockSandboxRunner:
         """Validate one action and return redaction-safe field values."""
 
         kind = action.kind if isinstance(action.kind, ActionKind) else None
-        kind_label = (
-            kind.value if kind is not None else (action.kind if isinstance(action.kind, str) else "")
-        )
+        # An unknown kind is caller-controlled text and is never echoed: both the
+        # outcome and the event carry a fixed label for it.
+        kind_label = kind.value if kind is not None else "<invalid>"
         target = action.target if isinstance(action.target, str) else ""
         link_target = action.link_target if isinstance(action.link_target, str) else ""
         size = action.size

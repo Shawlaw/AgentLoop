@@ -31,6 +31,7 @@ from agent_loop.broker import (
     ProviderCredential,
     RouteRule,
     StaticSecretProvider,
+    TransportAttestation,
 )
 from agent_loop.isolation import (
     AllowedEgress,
@@ -309,9 +310,12 @@ def make_egress_response(
 
     pairs: list[tuple[str, str]] = [("content-type", content_type)]
     pairs.extend(headers)
+    names = {name.lower() for name, _value in pairs}
     if chunked:
         pairs.append(("transfer-encoding", "chunked"))
-    else:
+    elif "content-length" not in names and "transfer-encoding" not in names:
+        # Callers that declare their own (possibly mismatched) length keep it;
+        # only add the default framing when none was supplied.
         pairs.append(("content-length", str(len(body))))
     return EgressResponse(status=status, headers=tuple(pairs), body=body)
 
@@ -338,6 +342,13 @@ class FakeEgress:
 
     def mode(self) -> str:
         return self._mode
+
+    def transport_attestation(self) -> TransportAttestation:
+        """Explicit mock attestation; a ``tls`` double attests verified ownership."""
+
+        if self._mode == "tls":
+            return TransportAttestation(mode="tls", tls_verified=True, context_owned=True)
+        return TransportAttestation(mode="mock", tls_verified=False, context_owned=False)
 
     def send(
         self,

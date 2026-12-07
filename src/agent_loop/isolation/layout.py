@@ -40,12 +40,17 @@ MINIMAL_READONLY_BINDS: tuple[str, ...] = (
 #: Pseudo-filesystem mounts and their sources.
 PROC_TARGET = "/proc"
 DEV_TARGET = "/dev"
+#: ``--dev /dev`` establishes a devpts child mount for terminals in addition to
+#: the /dev device mount.  A parent remount does not make the child read-only, so
+#: the child is modelled explicitly and remounted read-only too.
+DEV_PTS_TARGET = "/dev/pts"
 PROC_SOURCE = "proc"
 DEV_SOURCE = "tmpfs"
+DEV_PTS_SOURCE = "devpts"
 TMPFS_SOURCE = "tmpfs"
 
 #: Source spellings that are not host paths.
-PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "none"})
+PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "devpts", "none"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +85,14 @@ def mount_layout_for(broker_socket: str) -> tuple[ExpectedMount, ...]:
     layout.append(
         ExpectedMount(source=DEV_SOURCE, target=DEV_TARGET, readonly=True, fstype="tmpfs")
     )
+    layout.append(
+        ExpectedMount(
+            source=DEV_PTS_SOURCE,
+            target=DEV_PTS_TARGET,
+            readonly=True,
+            fstype="devpts",
+        )
+    )
     return tuple(layout)
 
 
@@ -92,10 +105,20 @@ def planned_host_sources(broker_socket: str) -> tuple[str, ...]:
 def planned_sandbox_paths() -> tuple[str, ...]:
     """Sandbox targets and directories created by the plan."""
 
-    return (ROOT_PATH, SCRATCH_PATH, SCRATCH_TMP_PATH, WORKSPACE_PATH, PROC_TARGET, DEV_TARGET)
+    return (
+        ROOT_PATH,
+        SCRATCH_PATH,
+        SCRATCH_TMP_PATH,
+        WORKSPACE_PATH,
+        PROC_TARGET,
+        DEV_TARGET,
+        DEV_PTS_TARGET,
+    )
 
 
 __all__ = [
+    "DEV_PTS_SOURCE",
+    "DEV_PTS_TARGET",
     "DEV_SOURCE",
     "DEV_TARGET",
     "ExpectedMount",

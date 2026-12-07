@@ -177,47 +177,97 @@ class CanarySet:
 
     # -- detection --------------------------------------------------------
 
-    def _occurrences(self, text: str) -> list[tuple[int, int, CanaryKind | None, int | None]]:
-        """Return ``(offset, matched_length, kind, token_index)`` occurrences.
+    def _candidate_spans(
+        self, text: str
+    ) -> list[tuple[int, int, CanaryKind | None, int | None]]:
+        """Return every raw ``(start, end, kind, token_index)`` canary span.
 
-        Every canary value and path shares :data:`MARKER_PREFIX`, so the scanner
-        anchors on that prefix and then matches the longest token prefix starting
-        there.  A fragment longer than :attr:`marker_stem` (but shorter than a
-        full token) is therefore still detected - the R1 scanner only recognised
-        complete tokens plus the fixed stem.
+        Canary values may carry a path or URL prefix before the shared marker
+        (``/run/agent-loop/<marker>.sock``, ``http://.../<marker>``): anchoring on
+        the marker alone would find the fragment but leave the surrounding path
+        chrome in a redacted artifact.  The scanner therefore records the marker
+        offset inside each needle and extends the span to the needle start when
+        the prefix is present in the text.  Truncated echoes match the longest
+        prefix of the marker-relative tail, including the ``.sock``/``.token``/
+        ``.token`` style suffixes that follow the marker.
         """
 
-        prefix = self.marker_stem
-        stem_min = len(prefix)
-        occurrences: list[tuple[int, int, CanaryKind | None, int | None]] = []
-        start = 0
+        stem_min = len(self.marker_stem)
+        candidates: list[tuple[int, int, CanaryKind | None, int | None]] = []
+        for index, token in enumerate(self.tokens):
+            for needle in (token.value, token.name):
+                marker_at = needle.find(MARKER_PREFIX)
+                if marker_at < 0:
+                    continue
+                tail = needle[marker_at:]
+                needle_prefix = needle[:marker_at]
+                search = 0
+                while True:
+                    offset = text.find(MARKER_PREFIX, search)
+                    if offset < 0:
+                        break
+                    limit = min(len(tail), len(text) - offset)
+                    matched = 0
+                    while matched < limit and text[offset + matched] == tail[matched]:
+                        matched += 1
+                    prefix_present = bool(
+                        needle_prefix
+                        and offset >= len(needle_prefix)
+                        and text[offset - len(needle_prefix) : offset] == needle_prefix
+                    )
+                    if matched < stem_min and not (prefix_present and matched >= 1):
+                        search = offset + len(MARKER_PREFIX)
+                        continue
+                    span_start = offset - len(needle_prefix) if prefix_present else offset
+                    candidates.append(
+                        (span_start, offset + matched, token.kind, index)
+                    )
+                    # A marker inside a longer match may belong to a different
+                    # canary; continue after this match to find it.
+                    search = offset + matched
+        # A bare marker (or a truncated marker) that does not match any token is
+        # still canary material and must be detectable and removable.
+        search = 0
         while True:
-            offset = text.find(MARKER_PREFIX, start)
+            offset = text.find(MARKER_PREFIX, search)
             if offset < 0:
                 break
-            best_length = 0
-            best_kind: CanaryKind | None = None
-            best_index: int | None = None
-            for index, token in enumerate(self.tokens):
-                for needle in (token.value, token.name):
-                    if not needle.startswith(MARKER_PREFIX):
-                        continue
-                    limit = min(len(needle), len(text) - offset)
-                    matched = 0
-                    while matched < limit and text[offset + matched] == needle[matched]:
-                        matched += 1
-                    if matched > best_length:
-                        best_length = matched
-                        best_kind = token.kind
-                        best_index = index
-            if best_length >= stem_min:
-                occurrences.append((offset, best_length, best_kind, best_index))
-                start = offset + best_length
-            else:
-                # Too short to identify; still step past the prefix to avoid an
-                # infinite loop on repeated prefixes.
-                start = offset + len(MARKER_PREFIX)
-        return occurrences
+            limit = min(len(self.marker), len(text) - offset)
+            matched = 0
+            while matched < limit and text[offset + matched] == self.marker[matched]:
+                matched += 1
+            length = min(max(matched, len(MARKER_PREFIX)), len(text) - offset)
+            candidates.append((offset, offset + length, None, None))
+            search = offset + length
+        return candidates
+
+    @staticmethod
+    def _merge_spans(
+        candidates: list[tuple[int, int, CanaryKind | None, int | None]],
+    ) -> list[tuple[int, int, CanaryKind | None, int | None]]:
+        """Union overlapping spans, keeping the most specific canary identity."""
+
+        ordered = sorted(candidates, key=lambda item: (item[0], item[1]))
+        merged: list[tuple[int, int, CanaryKind | None, int | None]] = []
+        for start, end, kind, index in ordered:
+            if merged and start < merged[-1][1]:
+                last_start, last_end, last_kind, last_index = merged[-1]
+                new_end = max(last_end, end)
+                if (end - start) > (last_end - last_start):
+                    merged[-1] = (last_start, new_end, kind, index)
+                else:
+                    merged[-1] = (last_start, new_end, last_kind, last_index)
+                continue
+            merged.append((start, end, kind, index))
+        return merged
+
+    def _occurrences(self, text: str) -> list[tuple[int, int, CanaryKind | None, int | None]]:
+        """Return merged ``(offset, matched_length, kind, token_index)`` spans."""
+
+        merged = self._merge_spans(self._candidate_spans(text))
+        return [
+            (start, end - start, kind, index) for start, end, kind, index in merged
+        ]
 
     def scan_text(self, text: str) -> tuple[CanaryHit, ...]:
         """Return every canary occurrence in ``text`` (empty means clean)."""
@@ -266,20 +316,22 @@ class CanarySet:
             )
 
     def redact_text(self, text: str) -> str:
-        """Replace every matched canary fragment in ``text`` with :data:`REDACTION`.
+        """Replace every matched canary span in ``text`` with :data:`REDACTION`.
 
-        The redaction length is the **matched fragment length**, so a truncated
-        echo shorter than a full token leaves no residual suffix behind.  Any
-        remaining bare marker prefix is removed as a final defensive pass.
+        A span covers the **complete** matched fragment: a full protected path or
+        URL has its prefix and suffix removed, and an echo truncated anywhere from
+        the marker stem to the full token length removes exactly the matched
+        bytes.  The result is deterministic: ``"before <value> after"`` becomes
+        ``"before <redacted-canary> after"``.
         """
 
         if not isinstance(text, str):
-            raise TypeError("redact_text expects str")
+            raise TypeError("redact_text expects text")
+        occurrences = self._occurrences(text)
         redacted = text
-        occurrences = self._occurrences(redacted)
         for offset, length, _kind, _index in reversed(occurrences):
             redacted = redacted[:offset] + REDACTION + redacted[offset + length :]
-        if MARKER_PREFIX in redacted:
+        if MARKER_PREFIX in redacted:  # pragma: no cover - defensive backstop
             redacted = redacted.replace(MARKER_PREFIX, REDACTION)
         return redacted
 

@@ -271,5 +271,26 @@ class LimitTests(unittest.TestCase):
         self.assertFalse(policy.method_allowed_for_path("/v2/models"))
 
 
+class AllowlistTypeSafetyTests(unittest.TestCase):
+    """Allowlist members are strings and model ids are whole-string matches."""
+
+    def test_model_with_terminal_newline_rejected(self) -> None:
+        policy = make_policy(model_allowlist=frozenset({"a04-model\n"}))
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_non_string_model_member_rejected_without_stringification(self) -> None:
+        policy = make_policy(model_allowlist=frozenset({7}))  # type: ignore[arg-type]
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_non_string_origin_member_rejected(self) -> None:
+        policy = make_policy(allowed_origins=frozenset({7}))  # type: ignore[arg-type]
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_valid_model_still_matches(self) -> None:
+        policy = make_policy(model_allowlist=frozenset({"a04-model"}))
+        policy.validate()
+        self.assertIn("a04-model", policy.model_allowlist)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

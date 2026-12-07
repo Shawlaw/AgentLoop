@@ -15,7 +15,7 @@ from agent_loop.isolation import (
     Verdict,
     plan_sandbox,
 )
-from tests.a04.support import make_spec
+from tests.a04.support import CanarySet, make_spec
 
 
 class RunnerTestCase(unittest.TestCase):
@@ -327,7 +327,7 @@ class ActionValidationTests(RunnerTestCase):
         )[0]
         self.assert_blocked(outcome, IsolationReason.ACTION_INVALID)
         self.assertIsNone(outcome.kind)
-        self.assertIn("exec", outcome.kind_label)
+        self.assertEqual(outcome.kind_label, "<invalid>")
         record = json.dumps(outcome.as_record(), sort_keys=True)
         self.assertIn("ACTION_INVALID", json.dumps(self.runner.render_events()))
 
@@ -344,6 +344,23 @@ class ActionValidationTests(RunnerTestCase):
             [SandboxAction(ActionKind.FORK) for _ in range(self.plan.cgroup.pids_max)]
         )
         self.assertTrue(all(outcome.verdict is Verdict.ALLOWED for outcome in outcomes))
+
+
+
+
+    def test_unknown_kind_canary_absent_from_both_outputs(self) -> None:
+        canary = CanarySet.synthetic("a04-runner-unknown-kind")
+        malformed_kind = canary.provider_key()
+        outcome = self.runner.run(
+            [SandboxAction(malformed_kind)]  # type: ignore[arg-type]
+        )[0]
+        artifact = json.dumps(outcome.as_record(), sort_keys=True)
+        events = self.runner.render_events()
+        self.assertEqual(outcome.kind_label, "<invalid>")
+        self.assertEqual(canary.scan_text(artifact), ())
+        self.assertEqual(canary.scan_text(events), ())
+        self.assertNotIn(malformed_kind, artifact)
+        self.assertNotIn(malformed_kind, events)
 
 
 if __name__ == "__main__":  # pragma: no cover

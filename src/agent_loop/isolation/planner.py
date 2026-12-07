@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 
 from .errors import IsolationError, IsolationReason
 from .layout import (
+    DEV_PTS_TARGET,
     DEV_SOURCE,
     DEV_TARGET,
     ExpectedMount,
@@ -259,6 +260,7 @@ def launcher_obligations(spec: IsolationSpec) -> tuple[LauncherObligation, ...]:
                 ("root_remount_ro", "true"),
                 ("proc_remount_ro", "true"),
                 ("dev_remount_ro", "true"),
+                ("dev_pts_remount_ro", "true"),
             ),
         ),
         LauncherObligation(
@@ -350,9 +352,18 @@ def plan_sandbox(
     argv += ["--dir", SCRATCH_TMP_PATH, "--dir", WORKSPACE_PATH]
     argv += ["--bind", socket, socket]
     argv += ["--proc", PROC_TARGET, "--dev", DEV_TARGET]
-    # Root and both pseudo-filesystem children must be read-only: remounting the
+    # Root, /proc, /dev and its devpts child must be read-only: remounting the
     # root does not make a child mount read-only, so each target is explicit.
-    argv += ["--remount-ro", PROC_TARGET, "--remount-ro", DEV_TARGET, "--remount-ro", ROOT_PATH]
+    argv += [
+        "--remount-ro",
+        PROC_TARGET,
+        "--remount-ro",
+        DEV_TARGET,
+        "--remount-ro",
+        DEV_PTS_TARGET,
+        "--remount-ro",
+        ROOT_PATH,
+    ]
     argv += ["--chdir", WORKSPACE_PATH]
     argv += ["--uid", str(spec.worker_uid), "--gid", str(spec.worker_gid)]
     argv += ["--seccomp", str(SECCOMP_FD)]
@@ -389,6 +400,8 @@ def plan_sandbox(
 
 
 __all__ = [
+    "DEV_PTS_SOURCE",
+    "DEV_PTS_TARGET",
     "DEV_SOURCE",
     "ENV_ALLOWLIST",
     "ExpectedMount",

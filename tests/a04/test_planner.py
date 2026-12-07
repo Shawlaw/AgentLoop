@@ -21,6 +21,7 @@ from agent_loop.isolation import (
     WORKSPACE_PATH,
     WRAPPER_BIN,
     expected_mount_layout,
+    mount_layout_for,
     plan_sandbox,
 )
 from tests.a04.support import BROKER_SOCKET, make_spec
@@ -80,6 +81,10 @@ def _argv_mount_layout(argv: tuple[str, ...]) -> tuple[ExpectedMount, ...]:
                 argv[index + 1],
                 "proc" if token == "--proc" else "tmpfs",
             )
+            if token == "--dev":
+                # bubblewrap's --dev establishes a devpts child mount as well;
+                # the read-only requirement is remounted explicitly.
+                record("devpts", "/dev/pts", "devpts")
             index += 2
             continue
         index += 1
@@ -129,7 +134,7 @@ class WrapperArgumentTests(unittest.TestCase):
             for index, token in enumerate(self.argv)
             if token == "--remount-ro"
         }
-        self.assertEqual(remounted, {ROOT_PATH, "/proc", "/dev"})
+        self.assertEqual(remounted, {ROOT_PATH, "/proc", "/dev", "/dev/pts"})
         remount_at = self.argv.index("--remount-ro")
         for mount_flag in ("--ro-bind", "--bind", "--proc", "--dev"):
             if mount_flag in self.argv:
@@ -194,7 +199,15 @@ class MountLayoutTests(unittest.TestCase):
         targets = {mount.target for mount in self.plan.mount_layout}
         self.assertEqual(
             targets,
-            {ROOT_PATH, *MINIMAL_READONLY_BINDS, "/scratch", BROKER_SOCKET, "/proc", "/dev"},
+            {
+                ROOT_PATH,
+                *MINIMAL_READONLY_BINDS,
+                "/scratch",
+                BROKER_SOCKET,
+                "/proc",
+                "/dev",
+                "/dev/pts",
+            },
         )
 
     def test_root_and_runtime_are_read_only(self) -> None:
@@ -212,7 +225,7 @@ class MountLayoutTests(unittest.TestCase):
             for index, token in enumerate(self.plan.argv)
             if token == "--remount-ro"
         ]
-        self.assertEqual(remount_flags, ["/proc", "/dev", ROOT_PATH])
+        self.assertEqual(remount_flags, ["/proc", "/dev", "/dev/pts", ROOT_PATH])
 
     def test_missing_child_remount_breaks_the_derived_layout(self) -> None:
         argv = list(self.plan.argv)
@@ -292,6 +305,8 @@ class LauncherObligationTests(unittest.TestCase):
         for key in ("root_remount_ro", "proc_remount_ro", "dev_remount_ro"):
             self.assertEqual(mounts[key], "true")
         self.assertIn("proc->/proc:ro", mounts["layout"])
+        self.assertIn("devpts->/dev/pts:ro", mounts["layout"])
+        self.assertEqual(mounts["dev_pts_remount_ro"], "true")
 
     def test_cgroup_obligation_matches_the_spec(self) -> None:
         cgroup = {obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations}["cgroup"]
@@ -433,6 +448,40 @@ class PlanIntegrityTests(unittest.TestCase):
         self.assertEqual(again.argv, self.plan.argv)
         self.assertEqual(again.env, self.plan.env)
         self.assertEqual(again.mount_layout, self.plan.mount_layout)
+
+
+
+
+class DevChildLayoutTests(unittest.TestCase):
+    """The /dev child layout is asserted from the shared layout, not the plan."""
+
+    def test_shared_layout_declares_dev_and_devpts(self) -> None:
+        by_target = {mount.target: mount for mount in mount_layout_for(BROKER_SOCKET)}
+        self.assertEqual(
+            by_target["/dev"],
+            ExpectedMount(source="tmpfs", target="/dev", readonly=True, fstype="tmpfs"),
+        )
+        self.assertEqual(
+            by_target["/dev/pts"],
+            ExpectedMount(source="devpts", target="/dev/pts", readonly=True, fstype="devpts"),
+        )
+
+    def test_plan_keeps_only_scratch_and_socket_writable(self) -> None:
+        plan = plan_sandbox(make_spec())
+        writable = {mount.target for mount in plan.mount_layout if not mount.readonly}
+        self.assertEqual(writable, {"/scratch", BROKER_SOCKET})
+
+    def test_dev_children_are_remounted_after_mounting(self) -> None:
+        plan = plan_sandbox(make_spec())
+        argv = plan.argv
+        self.assertLess(argv.index("--dev"), argv.index("--remount-ro"))
+        remounts = [
+            argv[index + 1]
+            for index, token in enumerate(argv)
+            if token == "--remount-ro"
+        ]
+        self.assertIn("/dev", remounts)
+        self.assertIn("/dev/pts", remounts)
 
 
 if __name__ == "__main__":  # pragma: no cover

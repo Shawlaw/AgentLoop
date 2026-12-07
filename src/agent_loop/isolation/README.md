@@ -18,7 +18,7 @@ It provides three testable things:
 |---|---|---|
 | `errors.py` | `IsolationReason`, `IsolationError` | Stable, non-secret reason codes for every refusal. |
 | `spec.py` | `IsolationSpec`, `CgroupLimits`, `AllowedEgress`, `SpecFault`, `find_faults()`, `validate()`, required constants | Frozen policy plus field-by-field fail-closed validation, including malformed-field and layout-conflict checks. |
-| `layout.py` | `mount_layout_for()`, `ExpectedMount`, `MINIMAL_READONLY_BINDS`, `ROOT_PATH`, `SCRATCH_PATH`, `SCRATCH_TMP_PATH`, `WORKSPACE_PATH`, `PROC_TARGET`, `DEV_TARGET`, planned-source/target helpers | The single planned mount layout shared by the planner, spec validation and tests. |
+| `layout.py` | `mount_layout_for()`, `ExpectedMount`, `MINIMAL_READONLY_BINDS`, `ROOT_PATH`, `SCRATCH_PATH`, `SCRATCH_TMP_PATH`, `WORKSPACE_PATH`, `PROC_TARGET`, `DEV_TARGET`, `DEV_PTS_TARGET`, planned-source/target helpers | The single planned mount layout (including the `/dev/pts` child mount) shared by the planner, spec validation and tests. |
 | `planner.py` | `SandboxPlan`, `LauncherObligation`, `expected_mount_layout()`, `launcher_obligations()`, `plan_sandbox(spec, command=None)`, `SECCOMP_FD`, `SAFE_ENV` | Deterministic, shell-free bubblewrap-style argv, the exact mount layout and explicit launcher obligations (including network and remount duties). |
 | `attestor.py` | `EnvironmentAttestor` Protocol, `verify_environment(attestor, spec)`, `IsolationReport`, `Finding`, `UidState`, `NamespaceState`, `CapabilityState`, `SeccompState`, `MountInfo`, `NetworkState`, `ResourceState`, `AttestationIncomplete`, `LiveAttestor` | Diff strictly typed observed facts against the spec. |
 | `canary.py` | `CanarySet`, `CanaryToken`, `CanaryHit`, `CanaryKind`, `scan_text`/`scan_bytes`/`assert_no_canary`/`redact_text`/`protected_paths` | High-entropy synthetic leak detection and artefact redaction. |
@@ -59,15 +59,19 @@ It provides three testable things:
 - argv starts with `bwrap` and contains `--unshare-all`, `--unshare-net`,
   `--new-session`, `--die-with-parent`, `--cap-drop ALL`, `--clearenv`,
   `--ro-bind` for a minimal read-only runtime, **`--tmpfs /` + `--remount-ro /`**
-  for a read-only root, explicit **`--remount-ro /proc` and `--remount-ro /dev`**
-  child remounts (so the read-only guarantee is declared, not assumed), one
+  for a read-only root, explicit **`--remount-ro /proc`, `--remount-ro /dev`
+  and `--remount-ro /dev/pts`** child remounts (the devpts child mount is part of
+  bubblewrap's `--dev` layout and a parent remount does not make it read-only),
+  one
   `--size N --tmpfs /scratch` budget (there is no second unbounded `/tmp`;
   `HOME`/`TMPDIR` live inside scratch), `--proc`, `--dev`, `--chdir` into
   scratch, `--uid`/`--gid` from the spec and `--seccomp 3` (fd 3, documented
   launcher contract);
-- `mount_layout` comes from the shared `layout` module and matches argv
-  one-to-one, with read-only flags derived from the actual `--ro-bind` and
-  `--remount-ro` options;
+- `mount_layout` comes from the shared `layout` module (including
+  `devpts -> /dev/pts:ro`) and matches argv one-to-one, with read-only flags
+  derived from the actual `--ro-bind` and `--remount-ro` options; tests assert the
+  `/dev`/`/dev/pts` entries from the layout module directly, independently of the
+  planner fixture;
 - cgroup, wall-clock timeout, privilege, root/scratch, mounts, **network**
   (`deny_dns`, `deny_ipv6`, `deny_metadata`, `no_default_route`) and broker-socket
   settings are emitted as explicit `LauncherObligation` records; `executable_argv()`
@@ -84,7 +88,8 @@ the checks cover: identity, namespaces, capabilities, `no_new_privs`, seccomp,
 the **complete normalised mount layout derived from the plan's actual mount
 options** (sources/targets, forbidden descendants, unexpected writable mounts,
 duplicate/missing targets, broker socket identity, and the explicit
-`--remount-ro` child mounts), the **kernel resource limits** the launcher must
+`--remount-ro` child mounts including the `/dev/pts` devpts child), the
+**kernel resource limits** the launcher must
 set (each value must be a concrete positive integer within a documented domain —
 negative, zero, boolean, unlimited or absurd values are invalid evidence, not
 safe observations), `ipv6_disabled is True` whenever the spec denies IPv6, and
@@ -96,7 +101,10 @@ self-report cannot prove a boundary.
 The mock runner validates every action before dispatch and before touching the
 budget: a non-integer/bool/negative size, a non-string target or an unknown action
 kind is a stable `ACTION_INVALID` refusal that leaves every budget unchanged and
-still produces a serialisable, redacted event. It blocks canary env reads,
+still produces a serialisable, redacted event. An unknown kind is caller-
+controlled text and is never echoed: both the outcome and the event carry the
+fixed label `<invalid>`, so a synthetic canary hidden in the kind appears in
+neither serialisation. It blocks canary env reads,
 `/proc` and host path reads, writes outside scratch, host runtime socket
 connections, metadata access, DNS lookups, symlinks leaving scratch, git hook
 writes, pid/scratch/action budget overruns, and any access to the protected
@@ -110,18 +118,22 @@ Verified here (deterministic, offline, `tests/a04`):
 - specification validation (positive and per-invariant negative, including
   malformed fields and layout conflicts in both directions against mandatory
   read-only binds, the scratch root and the broker socket);
-- plan derivation, full mount layout, explicit `/proc`//`/dev` remounts, network
-  obligation and launcher obligations; the test derives read-only flags from the
-  actual argv mount options instead of assuming them;
+- plan derivation, full mount layout (including the `/dev/pts` devpts child),
+  explicit `/proc`, `/dev` and `/dev/pts` remounts, network obligation and
+  launcher obligations; the test derives read-only flags from the actual argv
+  mount options instead of assuming them;
 - attestation diffing (complete, each deviation, strict types, resource-limit
   domain, IPv6 restriction, network routes, missing evidence);
 - live attestor refusal (`ENVIRONMENT_UNVERIFIED`, 8/8 reads);
 - canary generation, detection (with positive control), truncated-marker and
-  longer-fragment detection, and redaction of the **entire matched fragment**
-  (including intermediate truncation lengths, verified by residual scan);
+  longer-fragment detection, complete protected path/URL spans (prefix and
+  `.sock`/`.token` suffixes), and redaction of the **entire matched span**
+  (including intermediate truncation lengths, verified by exact-output assertions
+  and residual scans);
 - declarative sandbox denial for every attack class in the test matrix,
   including protected canary-file access and stable `ACTION_INVALID` refusals
-  with unchanged budgets;
+  with unchanged budgets, plus zero canary residue in both serialised outputs for
+  a malformed kind;
 - mutation checks: breaking the detector, the layout-conflict checks, the
   attestor, the plan or the action validator makes the corresponding tests fail;
   the R2 regression tests fail against the R1 head.

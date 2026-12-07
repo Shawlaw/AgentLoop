@@ -43,7 +43,7 @@ MAX_CAPABILITY_TTL_LIMIT_S = 3600
 
 MAX_WILDCARD_SEGMENTS = 2
 
-_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +228,11 @@ class BrokerPolicy:
             raise Refused(BrokerReason.POLICY_INVALID, "allowed_origins must be a frozenset")
         if not self.allowed_origins:
             raise Refused(BrokerReason.POLICY_INVALID, "allowed_origins must not be empty")
-        for origin in sorted(str(item) for item in self.allowed_origins):
+        for origin in self.allowed_origins:
+            if not isinstance(origin, str):
+                raise Refused(
+                    BrokerReason.POLICY_INVALID, "allowed_origins members must be strings"
+                )
             canonical_origin(origin)
 
     def _validate_routes(self) -> None:
@@ -251,10 +255,14 @@ class BrokerPolicy:
             raise Refused(BrokerReason.POLICY_INVALID, "model_allowlist must be a frozenset")
         if not self.model_allowlist:
             raise Refused(BrokerReason.POLICY_INVALID, "model_allowlist must not be empty")
-        for model in sorted(str(item) for item in self.model_allowlist):
+        for model in self.model_allowlist:
+            if not isinstance(model, str):
+                raise Refused(
+                    BrokerReason.POLICY_INVALID, "model_allowlist members must be strings"
+                )
             if "*" in model:
                 raise Refused(BrokerReason.POLICY_INVALID, "wildcard models are not allowed")
-            if not _MODEL_ID.match(model):
+            if _MODEL_ID.fullmatch(model) is None:
                 raise Refused(BrokerReason.POLICY_INVALID, f"model id {model!r} is invalid")
 
     def route_for(self, method: str, path: str) -> RouteRule | None:

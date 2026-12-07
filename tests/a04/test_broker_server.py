@@ -25,8 +25,10 @@ from agent_loop.broker import (
     Refused,
     RouteRule,
     StaticSecretProvider,
+    TransportAttestation,
     read_bounded_body,
 )
+import agent_loop.broker.server as server_module
 from agent_loop.isolation import CanarySet
 from tests.a04.support import (
     BROKER_SOCKET,
@@ -404,6 +406,41 @@ class RefusalTests(BrokerUnitTestCase):
                 )
 
 
+class BrokerFramingBoundaryTests(BrokerUnitTestCase):
+    """The broker compares the declared length with the bytes it received."""
+
+    def _reason_for(self, body: bytes, declared: int) -> BrokerReason:
+        response = make_egress_response(
+            body=body, headers=(("content-length", str(declared)),)
+        )
+        harness = make_harness(response=response)
+        capability = issue_capability(harness)
+        return _refusal(harness.broker.handle, capability, make_request(harness), EPOCH)
+
+    def test_declared_length_shorter_than_body_refused(self) -> None:
+        body = b'{"ok":true}'
+        self.assertEqual(
+            self._reason_for(body, len(body) - 1), BrokerReason.RESPONSE_INVALID
+        )
+
+    def test_declared_length_longer_than_body_refused(self) -> None:
+        body = b'{"ok":true}'
+        self.assertEqual(
+            self._reason_for(body, len(body) + 1), BrokerReason.RESPONSE_INVALID
+        )
+
+    def test_declared_length_equal_to_body_accepted(self) -> None:
+        body = b'{"ok":true}'
+        harness = make_harness(
+            response=make_egress_response(
+                body=body, headers=(("content-length", str(len(body))),)
+            )
+        )
+        capability = issue_capability(harness)
+        response = harness.broker.handle(capability, make_request(harness), EPOCH)
+        self.assertEqual(response.body, body)
+
+
 class CredentialLeakTests(BrokerUnitTestCase):
     def test_raw_key_echo_blocked(self) -> None:
         harness = make_harness(
@@ -455,6 +492,13 @@ class CredentialLeakTests(BrokerUnitTestCase):
                     ProviderCredential("Authorization", secret)
         with self.assertRaises(ValueError):
             ProviderCredential("Authorization", SECRET, scheme="Bearer ")
+
+    def test_credential_header_name_cannot_be_transport_owned(self) -> None:
+        for name in ("Host", "Content-Length", "Transfer-Encoding", "Connection"):
+            with self.subTest(name=name):
+                with self.assertRaises(Refused) as caught:
+                    ProviderCredential(name, SECRET)
+                self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
 
     def test_credential_repr_is_redacted(self) -> None:
         credential = ProviderCredential("Authorization", SECRET)
@@ -757,6 +801,189 @@ class ConstructionTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
 
+    def test_broker_requires_explicit_egress_mode(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _NoMode(FakeEgress):
+            mode = "tls"  # type: ignore[assignment]
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _NoMode(policy),
+                clock=clock,
+                allow_mock_egress=True,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_rejects_egress_without_any_mode(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _NoModeAtAll:
+            def __init__(self, policy: object) -> None:
+                self._policy = policy
+
+            def config(self) -> EgressConfig:
+                return EgressConfig.from_policy(policy)
+
+            def send(self, *args: object, **kwargs: object) -> object:
+                raise AssertionError("must not send")
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _NoModeAtAll(policy),  # type: ignore[arg-type]
+                clock=clock,
+                allow_mock_egress=True,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_rejects_unknown_egress_mode(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _PlaintextEgress(FakeEgress):
+            def mode(self) -> str:
+                return "plaintext"
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _PlaintextEgress(policy),
+                clock=clock,
+                allow_mock_egress=True,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_requires_transport_attestation(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _NoAttestation(FakeEgress):
+            transport_attestation = None  # type: ignore[assignment]
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _NoAttestation(policy),
+                clock=clock,
+                allow_mock_egress=True,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_rejects_tls_mode_without_verified_attestation(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _UnverifiedTls(FakeEgress):
+            def mode(self) -> str:
+                return "tls"
+
+            def transport_attestation(self) -> TransportAttestation:
+                return TransportAttestation(mode="tls", tls_verified=False, context_owned=True)
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _UnverifiedTls(policy),
+                clock=clock,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_rejects_tls_attestation_without_internal_context(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _BorrowedContext(FakeEgress):
+            def mode(self) -> str:
+                return "tls"
+
+            def transport_attestation(self) -> TransportAttestation:
+                return TransportAttestation(mode="tls", tls_verified=True, context_owned=False)
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _BorrowedContext(policy),
+                clock=clock,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_broker_rejects_mock_attestation_that_claims_tls(self) -> None:
+        policy = make_policy()
+        clock = FakeClock()
+        issuer = CapabilityIssuer(
+            policy,
+            clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+
+        class _LyingMock(FakeEgress):
+            def transport_attestation(self) -> TransportAttestation:
+                return TransportAttestation(mode="mock", tls_verified=True, context_owned=True)
+
+        with self.assertRaises(Refused) as caught:
+            Broker(
+                policy,
+                issuer,
+                StaticSecretProvider({}),
+                _LyingMock(policy),
+                clock=clock,
+                allow_mock_egress=True,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
     def test_broker_refuses_mock_egress_without_explicit_opt_in(self) -> None:
         harness = make_harness()
         with self.assertRaises(Refused) as caught:
@@ -878,11 +1105,27 @@ class IntegrationTests(IntegrationTestCase):
         request = self.provider.requests()[0]
         self.assertEqual(request["headers"]["authorization"], "Bearer " + self.key)
         self.assertEqual(request["body"], b'{"messages":[],"model":"a04-model"}')
+        self.assertEqual(
+            request["headers"]["host"], f"127.0.0.1:{self.provider.port}"
+        )
+        self.assertEqual(
+            request["headers"]["content-length"],
+            str(len(b'{"messages":[],"model":"a04-model"}')),
+        )
+        self.assertNotIn("transfer-encoding", request["headers"])
 
     def test_adapter_output_never_contains_the_credential(self) -> None:
         status, body = self.post_request()
         self.assertEqual(status, 200)
         self.assertEqual(self.canary.scan_text(json.dumps(body, sort_keys=True)), ())
+        decoded = base64.b64decode(body["body_b64"])
+        self.assertEqual(self.canary.scan_bytes(decoded), ())
+        parsed = json.loads(decoded)
+        for text in (json.dumps(parsed, sort_keys=True),):
+            self.assertEqual(self.canary.scan_text(text), ())
+        for name, value in body["headers"]:  # type: ignore[misc]
+            self.assertEqual(self.canary.scan_text(name), ())
+            self.assertEqual(self.canary.scan_text(value), ())
         self.assertEqual(self.canary.scan_text(self.broker.render_events()), ())
 
     def test_success_audit_has_no_bearer_id_or_raw_path(self) -> None:
@@ -1033,6 +1276,46 @@ class MockServerFramingTests(IntegrationTestCase):
         self.assertEqual(self.clock.calls, before)
         self.assertEqual(self.broker.events(), ())
 
+    def test_inbound_reader_uses_single_read_operations(self) -> None:
+        observed: list[str] = []
+        original = server_module.read_bounded_body
+
+        def spy(*, length: int, read_once, set_timeout, monotonic, timeout_s, chunk=64 * 1024):
+            observed.append(getattr(read_once, "__name__", ""))
+            return original(
+                length=length,
+                read_once=read_once,
+                set_timeout=set_timeout,
+                monotonic=monotonic,
+                timeout_s=timeout_s,
+                chunk=chunk,
+            )
+
+        server_module.read_bounded_body = spy  # type: ignore[assignment]
+        try:
+            status, _payload = self.post_request()
+        finally:
+            server_module.read_bounded_body = original  # type: ignore[assignment]
+        self.assertEqual(status, 200)
+        self.assertEqual(observed, ["read1"])
+
+    def test_malformed_header_line_refused(self) -> None:
+        payload = json.dumps(self.envelope()).encode("utf-8")
+        raw = (
+            b"POST /broker/request HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+            # The malformed line is after the valid framing headers, so a
+            # parser that only inspects the parsed list still sees valid framing;
+            # only the defect check refuses it.
+            + b"BrokenHeaderWithoutColon\r\n\r\n"
+            + payload
+        )
+        response = self._exchange(raw)
+        self.assertIn(b" 400 ", response.split(b"\r\n", 1)[0])
+        self.assertEqual(self.broker.events(), ())
+        self.assertEqual(self.provider.requests(), ())
+
     def test_inbound_deadline_refused(self) -> None:
         step_clock = _StepClock(step=10.0)
         server = MockBrokerServer(self.broker, clock=self.clock, monotonic=step_clock).start()
@@ -1126,6 +1409,93 @@ class MockServerFramingTests(IntegrationTestCase):
                         opener=_SpyOpener(),  # type: ignore[arg-type]
                     )
         self.assertEqual(calls, [])
+
+
+
+
+class MockEnvelopeAuthorizationTests(unittest.TestCase):
+    """A policy-size 413 authenticates the claim first and revokes it."""
+
+    ROUTES = (RouteRule("POST", "/v1/chat/completions"),)
+
+    def setUp(self) -> None:
+        self.provider = MockProviderServer(max_response_bytes=2048).start()
+        self.addCleanup(self.provider.stop)
+        self.clock = FakeClock()
+        self.policy = make_policy(
+            allowed_origins=frozenset({self.provider.origin}),
+            allowed_routes=self.ROUTES,
+            max_request_bytes=10,
+            max_response_bytes=1024,
+            request_timeout_s=5,
+        )
+        self.issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+        self.secrets = StaticSecretProvider(
+            {self.provider.origin: ProviderCredential("Authorization", SECRET)}
+        )
+        self.egress = FakeEgress(self.policy)
+        self.broker = Broker(
+            self.policy,
+            self.issuer,
+            self.secrets,
+            self.egress,
+            clock=self.clock,
+            allow_mock_egress=True,
+        )
+        self.server = MockBrokerServer(self.broker, clock=self.clock).start()
+        self.addCleanup(self.server.stop)
+        self.capability = self.issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
+
+    def _post(self, body: bytes) -> tuple[int, dict[str, object]]:
+        envelope = make_envelope(
+            self.capability,
+            origin=self.provider.origin,
+            method="POST",
+            path="/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            body=body,
+        )
+        return post_json(self.server.url, envelope, expected_port=self.server.port)
+
+    def test_encoded_length_overflow_revokes_the_capability(self) -> None:
+        body = b"x" * 13  # 20 base64 chars, above the 16-char policy limit
+        status, payload = self._post(body)
+        self.assertEqual(status, 413)
+        self.assertEqual(payload["reason"], BrokerReason.REQUEST_TOO_LARGE.value)
+        self.assertTrue(self.issuer.is_revoked(self.capability.capability_id))
+        self.assertEqual(self.egress.calls, [])
+        status, payload = self._post(b"{}")
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["reason"], BrokerReason.CAPABILITY_REVOKED.value)
+
+    def test_decoded_length_overflow_revokes_the_capability(self) -> None:
+        body = b"x" * 11  # encoded is exactly the limit, decoded exceeds policy
+        status, payload = self._post(body)
+        self.assertEqual(status, 413)
+        self.assertEqual(payload["reason"], BrokerReason.REQUEST_TOO_LARGE.value)
+        self.assertTrue(self.issuer.is_revoked(self.capability.capability_id))
+        status, payload = self._post(b"{}")
+        self.assertEqual(payload["reason"], BrokerReason.CAPABILITY_REVOKED.value)
+
+    def test_overflow_with_unknown_claim_is_auth_refusal_not_413(self) -> None:
+        self.capability = dataclasses.replace(
+            self.capability, capability_id="cap_" + "f" * 32
+        )
+        status, payload = self._post(b"x" * 13)
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["reason"], BrokerReason.CAPABILITY_UNKNOWN.value)
+
+    def test_overflow_refusal_is_audited_without_the_body(self) -> None:
+        self._post(b"x" * 13)
+        event = self.broker.events()[-1]
+        self.assertFalse(event.allowed)
+        self.assertEqual(event.reason, BrokerReason.REQUEST_TOO_LARGE)
+        self.assertNotIn("x" * 13, self.broker.render_events())
 
 
 if __name__ == "__main__":  # pragma: no cover

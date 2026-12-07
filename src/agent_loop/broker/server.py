@@ -61,6 +61,7 @@ from .egress import (
     EgressClient,
     EgressConfig,
     EgressResponse,
+    TransportAttestation,
     is_redirect,
     validate_target,
 )
@@ -412,14 +413,49 @@ class Broker:
         if not hasattr(egress, "send"):
             raise TypeError("egress must implement send(...)")
         mode_fn = getattr(egress, "mode", None)
-        egress_mode = mode_fn() if callable(mode_fn) else "tls"
-        if egress_mode not in {"tls", "mock"}:
-            raise Refused(BrokerReason.POLICY_INVALID, "egress reports an unknown transport mode")
-        if egress_mode != "tls" and not allow_mock_egress:
+        if not callable(mode_fn):
             raise Refused(
                 BrokerReason.POLICY_INVALID,
-                "non-TLS egress requires an explicit test-only opt-in",
+                "egress client must expose an explicit transport mode",
             )
+        egress_mode = mode_fn()
+        if not isinstance(egress_mode, str) or egress_mode not in {"tls", "mock"}:
+            raise Refused(BrokerReason.POLICY_INVALID, "egress reports an unknown transport mode")
+        attestation_fn = getattr(egress, "transport_attestation", None)
+        if not callable(attestation_fn):
+            raise Refused(
+                BrokerReason.POLICY_INVALID,
+                "egress client must expose an explicit transport attestation",
+            )
+        attestation = attestation_fn()
+        if not isinstance(attestation, TransportAttestation):
+            raise Refused(
+                BrokerReason.POLICY_INVALID, "egress transport attestation is malformed"
+            )
+        if attestation.mode != egress_mode:
+            raise Refused(
+                BrokerReason.POLICY_INVALID,
+                "egress transport mode and attestation disagree",
+            )
+        if egress_mode == "tls":
+            # Production TLS must be explicit: verified certificates/hostname on
+            # an internally owned context.  There is no "assume TLS" default.
+            if attestation.tls_verified is not True or attestation.context_owned is not True:
+                raise Refused(
+                    BrokerReason.POLICY_INVALID,
+                    "production egress must attest verified, internally owned TLS context",
+                )
+        else:
+            if attestation.tls_verified is not False or attestation.context_owned is not False:
+                raise Refused(
+                    BrokerReason.POLICY_INVALID,
+                    "mock egress must attest that it is not TLS",
+                )
+            if not allow_mock_egress:
+                raise Refused(
+                    BrokerReason.POLICY_INVALID,
+                    "non-TLS egress requires an explicit test-only opt-in",
+                )
 
         self._policy = policy
         self._issuer = issuer
@@ -537,6 +573,27 @@ class Broker:
             self._record_refusal(capability, exc.reason)
             raise
 
+    def precheck(self, capability: Capability, now: int) -> CapabilityRecord:
+        """Authenticate a claim without consuming budget.
+
+        The mock envelope uses this before decoding a body it may refuse for
+        policy size, so a 413 is only returned for an authenticated claim and
+        the broker's normal revocation rule can still be applied.
+        """
+
+        if isinstance(now, bool) or not isinstance(now, int):
+            raise Refused(BrokerReason.REQUEST_INVALID, "trusted time must be an int")
+        return self._issuer.check(capability, now)
+
+    def note_violation(self, capability: object, reason: BrokerReason) -> None:
+        """Revoke (when policy requires it) and audit a pre-handle violation."""
+
+        if not isinstance(reason, BrokerReason):
+            raise TypeError("reason must be a BrokerReason")
+        if reason in VIOLATION_REASONS:
+            self._revoke_after_violation(capability)
+        self._record_refusal(capability, reason)
+
     # -- validation helpers ----------------------------------------------
 
     @staticmethod
@@ -631,8 +688,14 @@ class Broker:
             raise Refused(BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling")
         headers = validate_response_headers(response.headers)
         # Re-validate framing at the broker boundary as well: the broker never
-        # trusts that an injected transport did it.
-        validate_response_framing(headers)
+        # trusts that an injected transport did it, and it compares the declared
+        # length with the body it actually received.
+        framing = validate_response_framing(headers)
+        if framing.length is not None and len(response.body) != framing.length:
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID,
+                "provider body length disagrees with its declared content-length",
+            )
 
         parsed = parse_json(
             response.body,
@@ -825,13 +888,28 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             envelope = self._read_envelope()
-            capability, request = _decode_envelope(
-                envelope, max_body_bytes=broker.policy.max_request_bytes
-            )
+            capability = _decode_capability(envelope)
             # Trusted time is sampled only after the caller-controlled body has
             # been read and decoded; the issuer samples again inside its lock.
             now = self._trusted_now()
         except _EnvelopeError as exc:
+            self._send_json(exc.status, {"ok": False, "reason": exc.reason.value})
+            return
+        try:
+            broker.precheck(capability, now)
+        except Refused as exc:
+            self._send_json(403, {"ok": False, "reason": exc.reason.value})
+            return
+        try:
+            request = _decode_request(
+                envelope, max_body_bytes=broker.policy.max_request_bytes
+            )
+        except _EnvelopeError as exc:
+            if exc.reason is BrokerReason.REQUEST_TOO_LARGE:
+                # A policy-size violation by an authenticated capability follows
+                # the normal broker revocation rule even though Broker.handle
+                # never sees the oversized body.
+                broker.note_violation(capability, BrokerReason.REQUEST_TOO_LARGE)
             self._send_json(exc.status, {"ok": False, "reason": exc.reason.value})
             return
         try:
@@ -857,6 +935,13 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
         return _EnvelopeError(status, reason, detail)
 
     def _read_envelope(self) -> object:
+        defects = getattr(self.headers, "defects", ()) or ()
+        if defects:
+            # The stdlib parser can omit malformed header lines from the parsed
+            # list; those defects must never influence framing classification.
+            raise self._framing_error(
+                400, BrokerReason.REQUEST_INVALID, "inbound headers are malformed"
+            )
         lengths = self.headers.get_all("Content-Length") or []
         if len(lengths) != 1:
             raise self._framing_error(
@@ -895,10 +980,13 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_bounded(self, length: int) -> bytes:
         monotonic = self.server.monotonic  # type: ignore[attr-defined]
+        reader = getattr(self.rfile, "read1", None)
+        if not callable(reader):
+            reader = self.rfile.read
         try:
             return read_bounded_body(
                 length=length,
-                read_once=self.rfile.read,
+                read_once=reader,
                 set_timeout=lambda seconds: self.connection.settimeout(seconds),
                 monotonic=monotonic,
                 timeout_s=INBOUND_TIMEOUT_S,
@@ -944,24 +1032,33 @@ _ENVELOPE_FIELDS = frozenset({"capability", "request"})
 _REQUEST_FIELDS = frozenset({"origin", "method", "path", "headers", "body_b64"})
 
 
-def _decode_envelope(envelope: object, *, max_body_bytes: int) -> tuple[Capability, BrokerRequest]:
+def _decode_capability(envelope: object) -> Capability:
+    """Decode only the structurally valid capability claim (used before auth)."""
+
     if not isinstance(envelope, dict) or set(envelope) != _ENVELOPE_FIELDS:
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "envelope fields are invalid")
-
     capability_payload = envelope["capability"]
     if not isinstance(capability_payload, dict) or set(capability_payload) != _CAPABILITY_FIELDS:
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "capability fields are invalid")
     for key, value in capability_payload.items():
         if key in {"issued_at", "expires_at", "request_budget"}:
             if isinstance(value, bool) or not isinstance(value, int):
-                raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be an int")
+                raise _EnvelopeError(
+                    400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be an int"
+                )
         else:
             if not isinstance(value, str) or len(value) > MAX_ENVELOPE_FIELD_CHARS:
                 raise _EnvelopeError(
                     400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be a short string"
                 )
-    capability = Capability(**capability_payload)  # type: ignore[arg-type]
+    return Capability(**capability_payload)  # type: ignore[arg-type]
 
+
+def _decode_request(envelope: object, *, max_body_bytes: int) -> BrokerRequest:
+    """Decode the untrusted request after the claim has been authenticated."""
+
+    if not isinstance(envelope, dict) or set(envelope) != _ENVELOPE_FIELDS:
+        raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "envelope fields are invalid")
     request_payload = envelope["request"]
     if not isinstance(request_payload, dict):
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request must be a dict")
@@ -990,6 +1087,7 @@ def _decode_envelope(envelope: object, *, max_body_bytes: int) -> tuple[Capabili
     encoded = request_payload.get("body_b64", "")
     if not isinstance(encoded, str):
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 must be a str")
+    # Encoded allocation ceiling: refuse before decoding anything oversized.
     if len(encoded) > _base64_chars_for(max_body_bytes):
         raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "request body exceeds the policy limit")
     body = b""
@@ -998,17 +1096,18 @@ def _decode_envelope(envelope: object, *, max_body_bytes: int) -> tuple[Capabili
             body = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 is invalid") from exc
+        # Decoded policy ceiling: a padding-identical encoding can still decode
+        # one byte past the policy limit, so both checks are required.
         if len(body) > max_body_bytes:
             raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "request body exceeds the policy limit")
 
-    request = BrokerRequest(
+    return BrokerRequest(
         origin=request_payload["origin"],
         method=request_payload["method"],
         path=request_payload["path"],
         headers=tuple(headers),
         body=body,
     )
-    return capability, request
 
 
 class MockBrokerServer:

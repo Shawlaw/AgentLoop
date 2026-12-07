@@ -20,7 +20,7 @@ from agent_loop.isolation import (
     expected_mount_layout,
     verify_environment,
 )
-from tests.a04.support import BROKER_SOCKET, FakeAttestor, make_spec
+from tests.a04.support import BROKER_SOCKET, FakeAttestor, complete_mounts, make_spec
 
 
 def _mount(spec, target: str) -> MountInfo:
@@ -262,6 +262,25 @@ class MountLayoutTests(unittest.TestCase):
     def test_writable_root_rejected(self) -> None:
         mounts = _replace_mount(self.complete, "/", readonly=False)
         self.assertIn(IsolationReason.ROOT_WRITABLE, self._report(mounts).reasons())
+
+
+    def test_missing_devpts_child_is_incomplete(self) -> None:
+        mounts = tuple(m for m in self.complete if m.target != "/dev/pts")
+        report = self._report(mounts)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_writable_devpts_child_is_rejected(self) -> None:
+        mounts = tuple(
+            dataclasses.replace(m, readonly=False) if m.target == "/dev/pts" else m
+            for m in self.complete
+        )
+        report = self._report(mounts)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.WRITABLE_MOUNT, report.reasons())
+
+    def test_devpts_child_must_exist_before_attestation(self) -> None:
+        self.assertTrue(any(m.target == "/dev/pts" for m in complete_mounts(self.spec)))
 
     def test_writable_scratch_is_expected(self) -> None:
         mounts = _replace_mount(self.complete, "/scratch", readonly=False)

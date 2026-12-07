@@ -205,5 +205,70 @@ class PositiveControlTests(unittest.TestCase):
         self.assertEqual(canary.scan_text(unrelated), ())
 
 
+
+
+class PathAndURLSpanTests(unittest.TestCase):
+    """Complete protected path/URL spans are detected and removed exactly."""
+
+    def setUp(self) -> None:
+        self.canary = CanarySet.synthetic("a04-canary-spans")
+
+    def test_full_path_scan_reports_a_typed_hit(self) -> None:
+        for token in self.canary.tokens:
+            with self.subTest(kind=token.kind):
+                hits = self.canary.scan_text(f"prefix {token.value} suffix")
+                self.assertTrue(hits)
+                self.assertIsNotNone(hits[0].kind)
+
+    def test_full_path_redaction_is_exact_for_every_kind(self) -> None:
+        for token in self.canary.tokens:
+            with self.subTest(kind=token.kind):
+                redacted = self.canary.redact_text(f"before {token.value} after")
+                self.assertEqual(redacted, f"before {REDACTION} after")
+                self.assertEqual(self.canary.scan_text(redacted), ())
+
+    def test_url_prefix_and_suffix_are_removed(self) -> None:
+        url = self.canary.metadata_url()
+        redacted = self.canary.redact_text(f"request to {url} failed")
+        self.assertEqual(redacted, f"request to {REDACTION} failed")
+        self.assertNotIn("169.254", redacted)
+        self.assertNotIn("http", redacted)
+
+    def test_socket_suffixes_are_removed(self) -> None:
+        for path in (self.canary.socket_path(), self.canary.docker_socket_path()):
+            with self.subTest(path_kind=path.split("/")[1]):
+                redacted = self.canary.redact_text(f"connect({path})")
+                self.assertNotIn(".sock", redacted)
+                self.assertEqual(redacted, f"connect({REDACTION})")
+
+    def test_token_file_suffix_is_removed(self) -> None:
+        path = self.canary.token_files()[0][0]
+        redacted = self.canary.redact_text(f"open {path} failed")
+        self.assertNotIn(".token", redacted)
+        self.assertEqual(redacted, f"open {REDACTION} failed")
+
+    def test_recognized_truncations_are_redacted_exactly(self) -> None:
+        marker_prefix_len = len("A04CANARY")
+        for token in self.canary.tokens:
+            marker_at = token.value.find("A04CANARY")
+            start = marker_at + marker_prefix_len
+            lengths = (start, start + 1, start + 10, len(token.value) - 1, len(token.value))
+            for length in lengths:
+                with self.subTest(kind=token.kind, length=length):
+                    fragment = token.value[:length]
+                    redacted = self.canary.redact_text(f"before {fragment} after")
+                    self.assertEqual(redacted, f"before {REDACTION} after")
+                    self.assertEqual(self.canary.scan_text(redacted), ())
+
+    def test_path_truncation_residual_is_clean(self) -> None:
+        path = self.canary.socket_path()
+        fragment = path[: len(path) - len(".sock")]
+        artifact = f"fd={fragment}"
+        redacted = self.canary.redact_text(artifact)
+        self.assertEqual(redacted, f"fd={REDACTION}")
+        self.assertEqual(self.canary.scan_text(redacted), ())
+        self.assertEqual(self.canary.scan_bytes(redacted.encode("latin-1")), ())
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

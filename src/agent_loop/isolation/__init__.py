@@ -51,6 +51,8 @@ from .canary import (
 )
 from .errors import IsolationError, IsolationReason
 from .layout import (
+    DEV_PTS_SOURCE,
+    DEV_PTS_TARGET,
     DEV_SOURCE,
     DEV_TARGET,
     ExpectedMount,
@@ -114,6 +116,8 @@ __all__ = [
     "CanaryToken",
     "CapabilityState",
     "CgroupLimits",
+    "DEV_PTS_SOURCE",
+    "DEV_PTS_TARGET",
     "DEV_SOURCE",
     "DEV_TARGET",
     "ENV_ALLOWLIST",

@@ -35,10 +35,10 @@ real provider with a real key) is BLOCKED; see the section at the end.
 |---|---|
 | `errors.py` | `BrokerReason`, `Refused` |
 | `policy.py` | `BrokerPolicy`, `RouteRule` (`route_id()`), `canonical_origin()`, `caller_origin()`, `ALLOWED_METHODS`, hard ceilings |
-| `wire.py` | the single path/header grammar: `validate_path()`, `validate_route_pattern()`, `validate_request_headers()`, `validate_response_headers()`, `validate_response_framing()` (singleton headers, strict `Content-Length`, transfer codings), `validate_transport_headers()`, byte ceilings |
+| `wire.py` | the single path/header grammar: `validate_path()`, `validate_route_pattern()`, `validate_request_headers()`, `validate_response_headers()`, `ResponseFraming` + `validate_response_framing()` (one authoritative classification: singleton headers, strict `Content-Length`, exact `chunked` coding), `reject_transport_owned_headers()`, `validate_transport_headers()` (case-insensitive duplicate refusal), byte ceilings |
 | `jsonstrict.py` | `parse_json()` (duplicate members, non-finite numbers, depth/node/string budgets, per-field string budget, recursion caught), `canonical_json()`, `iter_strings()` |
 | `capability.py` | `Capability`, `CapabilityRecord`, `CapabilityIssuer` (`issue`/`check`/`consume`/`record_for`/`revoke`/`remaining_requests`/`correlation_for`/`policy`), `ALLOWED_ROLES` |
-| `egress.py` | `EgressClient` Protocol, `EgressConfig`, `EgressResponse`, `ValidatedTarget`, `validate_target()`, `HttpEgressClient` (production TLS-only, `for_mock()` test path), `TLSConnectionTransport` (private verifying context), `LoopbackMockTransport`, `is_redirect()` |
+| `egress.py` | `EgressClient` Protocol, `EgressConfig`, `EgressResponse`, `TransportAttestation`, `ValidatedTarget`, `validate_target()`, `HttpEgressClient` (production TLS-only, `for_mock()` test path), `TLSConnectionTransport` (internal verifying context, no external factory), `LoopbackMockTransport` (cancellable pending connect), authoritative `_ChunkedBodyReader`, `is_redirect()` |
 | `server.py` | `Broker`, `BrokerRequest`, `BrokerResponse`, `BrokerEvent`, `SecretProvider`, `StaticSecretProvider`, `ProviderCredential`, `MockBrokerServer`, `read_bounded_body()`, `InboundTimeout`/`InboundProtocolError`, header/body reserved-key sets, `VIOLATION_REASONS` |
 
 ## Policy invariants
@@ -97,22 +97,32 @@ failure spends the budget because the provider may have billed the request.
 
 Construction-time configuration binding: the broker refuses (with
 `POLICY_INVALID`) an issuer created under a different policy, an egress client
-whose `config()` disagrees with the broker policy, or a non-TLS egress client
-unless the caller explicitly opts into test-only mock egress
-(`allow_mock_egress=True`), so a more permissive issuer or transport cannot widen
-the budget, TTL, timeout or response ceiling and cannot silently downgrade to
+whose `config()` disagrees with the broker policy, an egress client with a
+missing/non-callable/unknown `mode()`, a missing or malformed
+`transport_attestation()`, a TLS mode that does not attest a verified,
+internally owned context, a mock attestation that claims TLS, or a non-TLS
+egress client without the explicit test-only `allow_mock_egress=True` opt-in.
+There is no "assume TLS" default: a client that merely exposes `config()` and
+`send()` is refused, so a more permissive issuer or transport cannot widen the
+budget, TTL, timeout or response ceiling and cannot silently downgrade to
 plaintext in production wiring.
 
 `MockBrokerServer` is a loopback `ThreadingHTTPServer` with one strict JSON
-envelope. Inbound framing is validated before the decoder runs: exactly one
-strict `Content-Length`, exactly one JSON `Content-Type`, and any
-`Transfer-Encoding` is refused; malformed framing answers `400`/`415` and closes
-the connection. The inbound read is bounded by one **absolute monotonic
-deadline** (progress inside one socket read cannot extend it) and an envelope
-byte ceiling; unknown fields (including a caller-supplied `now`) are refused with
-`400`. The envelope's `body_b64` is bounded by the policy's
-`max_request_bytes` (not a generic JSON string ceiling): an oversized decoded body
-answers `413` before the capability is consulted. The trusted clock is sampled
+envelope. Inbound framing is validated before the decoder runs: parser defects are
+refused (the stdlib parser can omit a malformed header line from its parsed
+list), exactly one strict `Content-Length`, exactly one JSON `Content-Type`, and
+any `Transfer-Encoding` is refused; malformed framing answers `400`/`415` and
+closes the connection. The inbound read is bounded by one **absolute monotonic
+deadline** and reads through `read1`, so a single buffered operation returns
+after one underlying socket read and the deadline is re-checked between reads;
+unknown fields (including a caller-supplied `now`) are refused with `400`. The
+envelope's `body_b64` is bounded by the policy's `max_request_bytes` (not a
+generic JSON string ceiling) on both the encoded allocation and the decoded
+length; because a policy-size refusal must still apply the broker's revocation
+rule, the claim is authenticated **before** the size refusal: an
+authenticated capability that overflows by even one byte is revoked and audited,
+then the endpoint answers `413`, and a follow-up request returns
+`CAPABILITY_REVOKED`. The trusted clock is sampled
 only after the body is decoded and re-sampled inside the budget lock. Policy
 refusals answer `403` with the reason code, the endpoint is POST-only, and the
 broker's log stream never prints request data.
@@ -124,23 +134,35 @@ broker's log stream never prints request data.
   connection; it does not rely on the broker having validated first. It derives
   timeout and response ceiling from the policy (`EgressConfig.from_policy`).
 - The production client is TLS-only: `HttpEgressClient(policy)` constructs a
-  `TLSConnectionTransport` and accepts no transport injection. The
-  `SSLContext` is private (`ssl_snapshot()` exposes facts, not the object),
-  verification is asserted at construction and again before every connect, and
-  the connection receives that same verifying context.
+  `TLSConnectionTransport`, accepts no transport injection, and reports an
+  explicit `TransportAttestation(mode="tls", tls_verified=True,
+  context_owned=True)`. The `SSLContext` is created and owned internally (no
+  factory parameter, `ssl_snapshot()` exposes facts, not the object);
+  verification is asserted at construction and again immediately before every
+  connect, and the connection receives exactly that re-validated object. An
+  external alias obtained by replacing the stdlib factory can only weaken
+  itself; the next open refuses `POLICY_INVALID`.
 - Plaintext egress exists only through the explicit mock construction path
   (`HttpEgressClient.for_mock(policy, transport=LoopbackMockTransport(...))`);
   `LoopbackMockTransport` pins the real socket to one `127.0.0.1` host and port
   and refuses every other target.
-- One absolute monotonic deadline covers connection establishment, the request
-  write, response headers and the whole body read (64 KiB chunks), and is checked
-  again after the final empty read, so incremental progress cannot outlive the
-  timeout; open/connect failures are normalised to `TIMEOUT`/`TRANSPORT_ERROR`
-  and the socket is always closed.
-- Provider framing is validated before any body is accepted: duplicate singleton
-  headers, conflicting `Content-Length`/`Transfer-Encoding`, malformed
-  `Content-Length`, unsupported transfer codings, missing framing, premature EOF
-  and declared/received length mismatches are refused.
+- One absolute monotonic deadline is enforced *inside* each blocking phase:
+  connection establishment (DNS, TCP, TLS handshake), the request write and
+  response-header parsing run under a per-phase watchdog that cancels/closes the
+  owned pending connection, while counted bodies read through `read1` with a
+  per-read socket timeout derived from the same deadline and a deadline check
+  between reads. The deadline is checked again after the final empty read, so
+  incremental progress and late completion cannot outlive it;
+  open/connect failures are normalised to `TIMEOUT`/`TRANSPORT_ERROR` and the
+  connection/socket is always closed.
+- Provider framing is classified exactly once (`ResponseFraming`) and enforced by
+  the body reader: duplicate singleton headers, conflicting
+  `Content-Length`/`Transfer-Encoding`, malformed `Content-Length`, any transfer
+  coding that is not exactly `chunked` (accepting a whitespace-padded spelling
+  would disagree with `http.client`'s reader), missing framing, premature EOF,
+  truncated chunk terminators, missing trailer blank lines and
+  declared/received length mismatches are refused. Chunked bodies are parsed by
+  this module, not delegated to the stdlib trailer reader.
 - The entire 300-399 class is refused at both the transport and broker
   boundaries; `content-length` and streamed bytes both respect the ceiling.
 - The broker and transport scan every adapter-visible artefact for the
@@ -176,11 +198,22 @@ Verified here (deterministic, offline, `tests/a04`):
   headers, conflicting/malformed `Content-Length`, unsupported
   `Transfer-Encoding`, missing framing, premature EOF, length mismatch, plus a
   valid chunked response;
-- the client enforces target/route/method/path/request-size/header grammar with
-  zero connection opens on refusal;
-- TLS wiring: permissive contexts refused, context handed to the connection is
-  verifying, verification re-asserted at every open, and mock egress requires an
-  explicit broker opt-in;
+- the client enforces target/route/method/path/request-size/header grammar,
+  rejects `Host`/`Content-Length`/`Transfer-Encoding`/connection-level names and
+  case-insensitive duplicates, and opens zero connections on any refusal;
+- TLS wiring: explicit transport attestation required by the broker, permissive
+  contexts refused, context handed to the connection is verifying, verification
+  re-asserted at every open, a retained context alias cannot weaken a later
+  connect, and mock egress requires an explicit broker opt-in;
+- deadline phases that remain pending at expiry (connect and header parse) time
+  out, cancel the pending connection and close it; a body that completes in time
+  but whose final empty read crosses the deadline is refused;
+- authoritative chunked framing: whitespace-padded `Transfer-Encoding` refused,
+  truncated chunk terminator/trailer refused, trailer headers accepted;
+- broker boundary declared-vs-actual `Content-Length` mismatch refused in both
+  directions;
+- an authenticated capability that overflows the policy body limit by one byte is
+  revoked and audited by the mock endpoint, encoded and decoded checks included;
 - redirect, request-size, response-size and credential-echo refusals;
 - response header sanitisation (`set-cookie`/`server` dropped);
 - monotonic deadline behaviour with an injected clock and incremental chunks,

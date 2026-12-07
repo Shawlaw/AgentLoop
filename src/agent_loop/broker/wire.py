@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 import string
+from dataclasses import dataclass
 
 from .errors import BrokerReason, Refused
 
@@ -143,6 +144,23 @@ SINGLETON_RESPONSE_HEADERS: frozenset[str] = frozenset(
 _CONTENT_LENGTH = re.compile(r"(0|[1-9][0-9]{0,17})")
 _TRANSFER_CODINGS = frozenset({"chunked"})
 
+#: Headers whose value would change the HTTP authority or framing.  They are
+#: derived by the transport from the validated target and request body and may
+#: never be supplied by a caller of the transport, nor selected as the injected
+#: credential header name.
+TRANSPORT_OWNED_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "content-length",
+        "host",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
 _TOKEN = frozenset(string.ascii_lowercase + string.digits + "!#$%&'*+-.^_`|~")
 _PRINTABLE = frozenset(chr(code) for code in range(0x20, 0x7F))
 
@@ -250,6 +268,7 @@ def validate_transport_headers(pairs: object) -> tuple[tuple[str, str], ...]:
     if len(pairs) > MAX_REQUEST_HEADERS:
         raise Refused(BrokerReason.HEADER_TOO_LARGE, "too many headers")
     validated: list[tuple[str, str]] = []
+    seen: set[str] = set()
     total = 0
     for pair in pairs:
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
@@ -260,6 +279,9 @@ def validate_transport_headers(pairs: object) -> tuple[tuple[str, str], ...]:
         lowered = name.lower()
         if not lowered or any(character not in _TOKEN for character in lowered):
             raise _refuse_header("header name is not a valid token")
+        if lowered in seen:
+            raise _refuse_header("duplicate header name")
+        seen.add(lowered)
         if len(lowered) > MAX_REQUEST_HEADER_NAME_BYTES:
             raise Refused(BrokerReason.HEADER_TOO_LARGE, "header name is too long")
         if any(character not in _PRINTABLE for character in value):
@@ -274,14 +296,51 @@ def validate_transport_headers(pairs: object) -> tuple[tuple[str, str], ...]:
     return tuple(validated)
 
 
-def validate_response_framing(headers: tuple[tuple[str, str], ...]) -> int | None:
-    """Validate HTTP response framing and return the declared body length.
+def reject_transport_owned_headers(pairs: tuple[tuple[str, str], ...]) -> None:
+    """Refuse any header whose value belongs to the transport, not the caller.
 
-    Returns ``None`` for a legal chunked response (length is implicit), otherwise
-    the exact number of body bytes the peer declared.  Refuses duplicate
-    singleton headers, conflicting ``Content-Length``/``Transfer-Encoding``,
-    unsupported transfer codings, missing framing and non-strict lengths (sign,
-    whitespace, leading zeros, fractions, hex).
+    ``Host``, ``Content-Length`` and ``Transfer-Encoding`` (and the other
+    connection-level names) determine the HTTP authority or framing.  The
+    transport derives them from the validated target and body alone, so a
+    caller-supplied value is a refusal rather than something to merge.
+    """
+
+    for name, _value in pairs:
+        if name in TRANSPORT_OWNED_HEADERS:
+            raise Refused(
+                BrokerReason.HEADER_INVALID,
+                f"transport-owned header {name} may not be supplied by a caller",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseFraming:
+    """The single authoritative framing classification of a provider response.
+
+    ``kind`` is ``"content-length"`` (``length`` is the exact declared body size)
+    or ``"chunked"`` (length is implicit, a complete chunk terminator and trailer
+    boundary are required).  Both the transport body reader and the broker
+    boundary consume this classification; there is no second interpretation.
+    """
+
+    kind: str
+    length: int | None
+
+    @property
+    def is_chunked(self) -> bool:
+        return self.kind == "chunked"
+
+
+def validate_response_framing(headers: tuple[tuple[str, str], ...]) -> ResponseFraming:
+    """Classify and validate HTTP response framing exactly once.
+
+    Refuses duplicate singleton headers, conflicting
+    ``Content-Length``/``Transfer-Encoding``, any transfer coding that is not
+    exactly ``chunked`` (no whitespace or other spellings: ``http.client``
+    lower-cases the raw value and compares against ``chunked``, so accepting
+    ``" chunked "`` here would disagree with the body reader that HTTP actually
+    attaches), unsupported codings, missing framing and non-strict lengths
+    (sign, whitespace, leading zeros, fractions, hex).
     """
 
     if not isinstance(headers, tuple):
@@ -301,28 +360,38 @@ def validate_response_framing(headers: tuple[tuple[str, str], ...]) -> int | Non
             "response has both content-length and transfer-encoding",
         )
     if transfer_values:
-        coding = transfer_values[0].strip().lower()
-        if coding not in _TRANSFER_CODINGS:
+        raw_coding = transfer_values[0]
+        if raw_coding.lower() not in _TRANSFER_CODINGS:
             raise Refused(
                 BrokerReason.RESPONSE_INVALID, "unsupported response transfer-encoding"
             )
-        return None
+        return ResponseFraming(kind="chunked", length=None)
     if not length_values:
         raise Refused(BrokerReason.RESPONSE_INVALID, "response has no length framing")
     raw = length_values[0]
     if _CONTENT_LENGTH.fullmatch(raw) is None:
         raise Refused(BrokerReason.RESPONSE_INVALID, "content-length is not a strict decimal")
-    return int(raw)
+    return ResponseFraming(kind="content-length", length=int(raw))
 
 
 def validate_secret_header_name(name: object) -> str:
-    """Validate the header name the broker injects (trusted configuration)."""
+    """Validate the header name the broker injects (trusted configuration).
+
+    The injected header may never select a transport-owned name: doing so would
+    let configuration (rather than the validated target and body) determine the
+    HTTP authority or framing.
+    """
 
     if not isinstance(name, str) or not name:
         raise Refused(BrokerReason.POLICY_INVALID, "credential header name must be a string")
     lowered = name.lower()
     if any(character not in _TOKEN for character in lowered):
         raise Refused(BrokerReason.POLICY_INVALID, "credential header name is not a token")
+    if lowered in TRANSPORT_OWNED_HEADERS:
+        raise Refused(
+            BrokerReason.POLICY_INVALID,
+            "credential header name may not be a transport-owned header",
+        )
     return name
 
 
@@ -336,7 +405,10 @@ __all__ = [
     "MAX_RESPONSE_HEADER_TOTAL_BYTES",
     "MAX_SEGMENT_CHARS",
     "SINGLETON_RESPONSE_HEADERS",
+    "TRANSPORT_OWNED_HEADERS",
+    "ResponseFraming",
     "path_segments",
+    "reject_transport_owned_headers",
     "route_matches",
     "validate_path",
     "validate_request_headers",
