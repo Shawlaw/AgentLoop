@@ -30,6 +30,8 @@ GraphQL、账本、时钟全部通过注入的 fake 实现做确定性测试。
    正文摘要/编辑时间/连接计数，游标遍历至末页，edit ID 唯一且数量等于 `totalCount`。
 2. **授权只来自受保护账本。** `AuthorizationRecord` 绑定 repo ID、issue number、task ID、
    正文 digest、`edit_ids`、actor ID、policy revision、authorization revision 与 scope。
+   `evaluate` 还要求批准 actor 仍属当前受信集合（maintainer 或 scanner machine actor——配置/policy
+   变更后旧批准即失效），并对 `source=upstream-sync` 任务按自身字段重算 task ID（防伪造任务体）。
    缺记录 `AUTHORIZATION_MISSING`；撤销 `AUTHORIZATION_REVOKED`；policy/revision 过期
    `AUTHORIZATION_STALE`；scope 越界/`..`/绝对路径/大小写歧义 `SCOPE_DENIED`。
 3. **信任只看不可变 actor ID。** login、标签、workflow 展示名、自称链接一律无权授权；

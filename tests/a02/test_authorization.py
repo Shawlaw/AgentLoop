@@ -23,6 +23,7 @@ from .helpers import (
     DEFAULT_BODY,
     DEFAULT_SCOPE,
     REPO_ID,
+    SCANNER_RUNNER_ACTOR_ID,
     expect_reason,
     fingerprint_for,
     make_authorization_record,
@@ -248,6 +249,34 @@ class DecisionTest(unittest.TestCase):
         decision = evaluate(self.record, self.task, other, 0.0, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.HISTORY_DRIFT)
         self.assertEqual(decision.detail, "issue_number")
+
+    def test_untrusted_record_actor(self) -> None:
+        record = make_authorization_record(fingerprint=self.fingerprint, actor_id=12345)
+        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
+        self.assertEqual(decision.detail, "record_actor")
+
+    def test_scanner_actor_approval_allowed(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, actor_id=SCANNER_RUNNER_ACTOR_ID
+        )
+        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
+        self.assertTrue(decision.ok)
+
+    def test_forged_task_fields_rejected(self) -> None:
+        task = make_task()
+        task["upstream"]["to_sha"] = "d" * 40
+        decision = evaluate(self.record, task, self.fingerprint, 0.0, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
+        self.assertEqual(decision.detail, "task_fields")
+
+    def test_maintainer_task_allowed(self) -> None:
+        manual_task = make_task(source="maintainer", task_type="feature", include_upstream=False)
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=manual_task["task_id"]
+        )
+        decision = evaluate(record, manual_task, self.fingerprint, 0.0, trusted=self.config)
+        self.assertTrue(decision.ok)
 
     def test_invalid_arguments(self) -> None:
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):

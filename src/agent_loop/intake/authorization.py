@@ -42,7 +42,7 @@ from typing import Any, Final, Iterable, Mapping, Protocol, Sequence, runtime_ch
 from .errors import IntakeError, IntakeReason, LedgerConflict
 from .fingerprint import HistoryFingerprint
 from .identity import TrustedConfig
-from .taskid import is_task_id
+from .taskid import UPSTREAM_SOURCE, expected_upstream_task_id, is_task_id
 
 __all__ = [
     "AuthorizationDecision",
@@ -460,6 +460,22 @@ def evaluate(
         return _deny(record, IntakeReason.HISTORY_DRIFT, "issue_number")
     if record.task_id != task.get("task_id"):
         return _deny(record, IntakeReason.TASK_ID_MISMATCH, "record_task_id")
+    if task.get("source") == UPSTREAM_SOURCE:
+        # The protocol ID must still match the task's own fields: a forged or
+        # stale task object cannot be carried by a matching approval ID.
+        try:
+            recomputed = expected_upstream_task_id(task)
+        except IntakeError:
+            return _deny(record, IntakeReason.TASK_ID_INVALID, "task_fields")
+        if task.get("task_id") != recomputed:
+            return _deny(record, IntakeReason.TASK_ID_MISMATCH, "task_fields")
+    if (
+        record.actor_id not in trusted.maintainer_actor_ids
+        and record.actor_id != trusted.scanner.runner_actor_id
+    ):
+        # An approval by an actor that is no longer trusted (policy/config
+        # change) is stale authority, not a valid approval.
+        return _deny(record, IntakeReason.AUTHOR_NOT_TRUSTED, "record_actor")
     if record.is_revoked:
         return _deny(record, IntakeReason.AUTHORIZATION_REVOKED, "revoked")
     if record.policy_revision != trusted.policy_revision:
