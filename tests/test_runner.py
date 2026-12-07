@@ -36,6 +36,8 @@ from tests.fixtures import (  # noqa: E402
 
 SENTINEL_TEST = """import unittest
 
+print("IMPORT-MARKER")
+
 
 class SentinelTest(unittest.TestCase):
     def test_prints_marker(self) -> None:
@@ -205,6 +207,11 @@ class IsolatedCliRejectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("SystemExit", result.stdout)
 
+    def test_all_targets_are_validated_before_discovery(self) -> None:
+        self.assert_rejected_without_running("tests", "tests/.")
+        result = run_temp_repo(self.repo, "tests", "tests/.")
+        self.assertNotIn("IMPORT-MARKER", result.stdout + result.stderr)
+
     def test_symlinked_child_target_is_rejected(self) -> None:
         outside = self.repo / "outside_tests"
         outside.mkdir()
@@ -261,6 +268,17 @@ class ExecutionOutcomeTests(unittest.TestCase):
         self.assertEqual(
             quiet_run_suite(self.loader().loadTestsFromTestCase(system_exit_setup.SystemExitClass))[0], 1
         )
+
+    def test_async_passing_body_counts_once(self) -> None:
+        code, output = quiet_run_suite(self.loader().loadTestsFromTestCase(outcome_cases.AsyncPassing))
+        self.assertEqual(code, 0, output)
+        self.assertIn("executed=1", output)
+
+    def test_per_test_fixture_system_exit_exits_one(self) -> None:
+        code, output = quiet_run_suite(
+            self.loader().loadTestsFromTestCase(bad_repr_system_exit.SetupSystemExitClass)
+        )
+        self.assertEqual(code, 1, output)
 
     def test_system_exit_payload_with_raising_repr_exits_one(self) -> None:
         self.assertEqual(

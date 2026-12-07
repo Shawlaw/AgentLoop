@@ -53,3 +53,7 @@ class SubtestSkipBody(unittest.TestCase):
             with self.subTest(i=i):
                 self.skipTest("synthetic subtest skip")
         self.assertTrue(True)
+
+class AsyncPassing(unittest.IsolatedAsyncioTestCase):
+    async def test_async_passes(self) -> None:
+        self.assertTrue(True)

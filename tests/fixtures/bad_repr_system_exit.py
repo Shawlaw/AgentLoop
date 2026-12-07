@@ -21,3 +21,10 @@ class BadReprSystemExitClass(unittest.TestCase):
 
     def test_body_must_not_pass(self) -> None:
         self.fail("must not run when setUpClass raises SystemExit")
+
+class SetupSystemExitClass(unittest.TestCase):
+    def setUp(self) -> None:
+        raise SystemExit(BadReprPayload())
+
+    def test_body_must_not_pass(self) -> None:
+        self.fail("must not run when setUp raises SystemExit")
