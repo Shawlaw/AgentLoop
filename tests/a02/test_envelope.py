@@ -298,3 +298,55 @@ if __name__ == "__main__":  # pragma: no cover
     import unittest as _unittest
 
     _unittest.main()
+
+
+class ReservedMarkerNameTest(unittest.TestCase):
+    """A02-10: the reserved marker name is detected before spelling/version."""
+
+    def _parse(self, body: str):  # noqa: ANN201
+        from agent_loop.intake.envelope import parse_issue_body
+
+        return parse_issue_body(body.encode("utf-8"))
+
+    def test_marker_without_version_rejected(self) -> None:
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            self._parse("<!-- issue-task -->\n```json\n{}\n```\n<!-- /issue-task -->")
+
+    def test_marker_extra_tokens_rejected(self) -> None:
+        for marker in (
+            "<!-- issue-task:v1 extra -->",
+            "<!--issue-task:v1-->",
+            "<!-- issue-task : v1 -->",
+            "<!--  issue-task:v1  -->",
+            "<!-- issue-task:v1  -->",
+            "<!-- /issue-task extra -->",
+            "<!-- /issue-task:v1 -->",
+        ):
+            with self.subTest(marker=marker):
+                body = f"{marker}\n```json\n{{}}\n```\n<!-- /issue-task -->"
+                with expect_reason(IntakeReason.ENVELOPE_INVALID):
+                    self._parse(body)
+
+    def test_unknown_version_still_reported(self) -> None:
+        with expect_reason(IntakeReason.SCHEMA_UNKNOWN_VERSION):
+            self._parse("<!-- issue-task:v2 -->\n```json\n{}\n```\n<!-- /issue-task -->")
+
+    def test_unterminated_reserved_comment_rejected(self) -> None:
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            self._parse("<!-- issue-task:v1")
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            self._parse("valid text <!-- ISSUE-TASK")
+
+    def test_reserved_name_outside_comment_is_display_text(self) -> None:
+        parsed = self._parse(
+            "issue-task is mentioned here\n<!-- issue-task:v1 -->\n```json\n{\"a\": 1}\n```\n<!-- /issue-task -->"
+        )
+        self.assertIn("issue-task is mentioned", parsed.display_text)
+
+    def test_unterminated_reserved_comment_with_valid_envelope_rejected(self) -> None:
+        body = (
+            "<!-- issue-task:v1 -->\n```json\n{}\n```\n<!-- /issue-task -->\n"
+            "trailing <!-- issue-task"
+        )
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            self._parse(body)

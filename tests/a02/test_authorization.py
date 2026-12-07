@@ -1,9 +1,14 @@
-"""A02 authorization tests: verified-task gate, ledger CAS, scanner provenance, scope."""
+"""A02 authorization tests: unforgeable capabilities, internal ledger head, Issue gate."""
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import inspect
+import pickle
 import unittest
 
+import agent_loop.intake.authorization as authorization_module
 from agent_loop.intake.authorization import (
     AuthorizationLedger,
     AuthorizationRecord,
@@ -12,7 +17,6 @@ from agent_loop.intake.authorization import (
     VerifiedTask,
     authorization_key,
     authorize,
-    evaluate,
     require_scope,
     scope_covers,
     scope_denial,
@@ -20,9 +24,12 @@ from agent_loop.intake.authorization import (
     validate_scope,
     verify_task_from_body,
 )
-from agent_loop.intake.errors import IntakeReason, LedgerConflict
+from agent_loop.intake.errors import IntakeError, IntakeReason, LedgerConflict
+from agent_loop.intake.identity import AuthorKind, ScannerProvenance, ScannerTaskRecord
 
 from .helpers import (
+    ISSUE_NUMBER,
+    MAINTAINER_ACTOR_ID,
     REPO_FULL_NAME,
     REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
@@ -32,33 +39,726 @@ from .helpers import (
     make_body,
     make_bundle,
     make_edited_read,
+    make_envelope_body,
+    make_issue_metadata,
     make_scanner_provenance_for,
     make_task,
     make_trusted_config,
 )
 
 
-def _decide(
-    record,
+def _gate(
+    ledger,
     verified,
     fingerprint,
     *,
-    head=1,
+    meta=None,
     trusted=None,
-    paths=(),
     provenance=None,
+    paths=(),
     now=0.0,
 ):
-    return evaluate(
-        record,
-        verified,
-        fingerprint,
-        now,
+    return authorize(
+        ledger,
+        verified=verified,
+        fingerprint=fingerprint,
+        issue_meta=meta if meta is not None else make_issue_metadata(),
         trusted=trusted if trusted is not None else make_trusted_config(),
-        ledger_head_revision=head,
+        now=now,
         scanner_provenance=provenance,
         paths=paths,
     )
+
+
+class UnforgeableVerifiedTaskTest(unittest.TestCase):
+    """A02-01: the verified task is an opaque, policy-bound capability."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def test_direct_construction_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            VerifiedTask(task=make_task(), body_sha256=self.fingerprint.body_sha256)  # type: ignore[call-arg]
+
+    def test_dataclass_replace_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            dataclasses.replace(self.verified, task_id="task-" + "0" * 64)
+
+    def test_copy_and_pickle_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            copy.copy(self.verified)
+        with self.assertRaises(TypeError):
+            copy.deepcopy(self.verified)
+        with self.assertRaises(TypeError):
+            pickle.dumps(self.verified)
+
+    def test_attribute_assignment_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            self.verified.task_id = "task-" + "0" * 64  # type: ignore[misc]
+
+    def test_payload_tampering_rejected(self) -> None:
+        # Even a low-level field rewrite is caught: the HMAC covers the task.
+        forged_task = dict(self.verified.task)
+        forged_task["title"] = "forged title"
+        forged_map = dict(self.verified.as_mapping())
+        forged_map["task"] = forged_task
+        object.__setattr__(self.verified, "_fields", forged_map)
+        error = None
+        try:
+            _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config)
+        except IntakeError as exc:
+            error = exc
+        self.assertIsNotNone(error)
+        self.assertIs(error.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(error.detail, "verified_task_signature")
+
+    def test_allowlist_change_after_verification_rejected(self) -> None:
+        widened = make_trusted_config(
+            upstreams=[
+                {
+                    "repository": "Example/Upstream",
+                    "ref_prefix": "refs/heads/",
+                    "shas": ["a" * 40, "b" * 40, "c" * 40],
+                }
+            ]
+        )
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=widened)
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+        self.assertEqual(decision.detail, "policy_changed")
+
+    def test_maintainer_set_change_after_verification_rejected(self) -> None:
+        narrowed = make_trusted_config(maintainer_actor_ids=(MAINTAINER_ACTOR_ID,))
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=narrowed)
+        self.assertFalse(decision.ok)
+        self.assertEqual(decision.detail, "policy_changed")
+
+    def test_scanner_identity_change_after_verification_rejected(self) -> None:
+        changed = make_trusted_config(scanner={"workflow_id": 999})
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=changed)
+        self.assertFalse(decision.ok)
+        self.assertEqual(decision.detail, "policy_changed")
+
+    def test_verified_task_issue_binding(self) -> None:
+        other_read = make_edited_read(2, body=make_body(), issue_number=ISSUE_NUMBER + 1)
+        other_fingerprint = fingerprint_for(other_read)
+        other_verified = verify_task_from_body(make_body(), other_fingerprint, self.config)
+        with expect_reason(IntakeReason.AUTHORIZATION_MISSING):
+            # The ledger key is the fingerprint's Issue: no record there.
+            _gate(
+                self.ledger,
+                other_verified,
+                other_fingerprint,
+                trusted=self.config,
+                meta=make_issue_metadata(issue_number=ISSUE_NUMBER + 1),
+            )
+
+
+class InternalLedgerHeadTest(unittest.TestCase):
+    """A02-02: the gate reads the protected ledger head itself."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def test_no_public_evaluator_with_caller_revision(self) -> None:
+        self.assertNotIn("evaluate", authorization_module.__all__)
+        self.assertFalse(hasattr(authorization_module, "evaluate"))
+        parameters = inspect.signature(authorize).parameters
+        self.assertNotIn("ledger_head_revision", parameters)
+        self.assertIn("ledger", parameters)
+
+    def test_cached_record_rejected_after_revoke(self) -> None:
+        first = _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertTrue(first.ok)
+        cached = first.record
+        self.ledger.revoke(self.record.key, 1, 1.0)
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config, now=2.0)
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_REVOKED)
+        self.assertTrue(cached.is_revoked is False)
+
+    def test_head_is_read_from_ledger_each_call(self) -> None:
+        calls = {"latest": 0}
+
+        class CountingLedger(MemoryLedger):
+            def latest(self, key):  # noqa: ANN001
+                calls["latest"] += 1
+                return super().latest(key)
+
+        ledger = CountingLedger()
+        ledger.append(self.record, None)
+        _gate(ledger, self.verified, self.fingerprint, trusted=self.config)
+        _gate(ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertEqual(calls["latest"], 2)
+
+    def test_missing_record(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_MISSING):
+            _gate(MemoryLedger(), self.verified, self.fingerprint, trusted=self.config)
+
+    def test_revocation_forces_reapproval(self) -> None:
+        self.ledger.revoke(self.record.key, 1, 1.0)
+        fresh = make_authorization_record(
+            fingerprint=self.fingerprint,
+            task_id=self.verified.task_id,
+            authorization_revision=3,
+            issued_at=2.0,
+        )
+        self.ledger.append(fresh, 2)
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config, now=3.0)
+        self.assertTrue(decision.ok)
+        self.assertEqual(decision.authorization_revision, 3)
+
+
+class IssueMetadataGateTest(unittest.TestCase):
+    """A02-R2-01: authoritative Issue author/state metadata is part of the gate."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def test_trusted_author_allowed(self) -> None:
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertTrue(decision.ok)
+
+    def test_trusted_approver_with_untrusted_issue_author_rejected(self) -> None:
+        meta = make_issue_metadata(actor_id=12345, login="random-user")
+        decision = _gate(
+            self.ledger, self.verified, self.fingerprint, trusted=self.config, meta=meta
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
+
+    def test_untrusted_approver_with_trusted_author_rejected(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=self.fingerprint,
+                task_id=self.verified.task_id,
+                actor_id=12345,
+            ),
+            None,
+        )
+        decision = _gate(ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
+        self.assertEqual(decision.detail, "record_actor")
+
+    def test_closed_issue_rejected(self) -> None:
+        meta = make_issue_metadata(state="closed")
+        decision = _gate(
+            self.ledger, self.verified, self.fingerprint, trusted=self.config, meta=meta
+        )
+        self.assertIs(decision.reason, IntakeReason.ISSUE_NOT_OPEN)
+
+    def test_issue_repository_mismatch(self) -> None:
+        for meta in (
+            make_issue_metadata(repo_id=1),
+            make_issue_metadata(repo_full_name="Example/Other"),
+        ):
+            with self.subTest(meta=meta):
+                decision = _gate(
+                    self.ledger, self.verified, self.fingerprint, trusted=self.config, meta=meta
+                )
+                self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
+
+    def test_issue_number_mismatch(self) -> None:
+        meta = make_issue_metadata(issue_number=ISSUE_NUMBER + 1)
+        decision = _gate(
+            self.ledger, self.verified, self.fingerprint, trusted=self.config, meta=meta
+        )
+        self.assertIs(decision.reason, IntakeReason.HISTORY_DRIFT)
+
+    def test_meta_type_required(self) -> None:
+        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+            authorize(
+                self.ledger,
+                verified=self.verified,
+                fingerprint=self.fingerprint,
+                issue_meta={"issue_number": ISSUE_NUMBER},  # type: ignore[arg-type]
+                trusted=self.config,
+                now=0.0,
+            )
+
+
+class ScannerGateTest(unittest.TestCase):
+    """A02-03: machine attestations are opaque and Issue/task bound."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint,
+            task_id=self.verified.task_id,
+            actor_id=SCANNER_RUNNER_ACTOR_ID,
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+        self.meta = make_issue_metadata(
+            actor_id=SCANNER_RUNNER_ACTOR_ID, login="github-actions[bot]"
+        )
+        self.provenance = make_scanner_provenance_for(
+            self.verified, self.fingerprint, self.config
+        )
+
+    def test_valid_scanner_flow_allowed(self) -> None:
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=self.provenance,
+        )
+        self.assertTrue(decision.ok)
+
+    def test_direct_provenance_construction_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            ScannerProvenance()  # type: ignore[call-arg]
+
+    def test_provenance_copy_and_replace_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            copy.copy(self.provenance)
+        with self.assertRaises(TypeError):
+            copy.deepcopy(self.provenance)
+        with self.assertRaises(TypeError):
+            dataclasses.replace(self.provenance)
+        with self.assertRaises(TypeError):
+            pickle.dumps(self.provenance)
+
+    def test_provenance_tampering_rejected(self) -> None:
+        forged = dict(self.provenance.as_mapping())
+        forged["target_issue_number"] = ISSUE_NUMBER + 1
+        object.__setattr__(self.provenance, "_fields", forged)
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=self.provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_signature")
+
+    def test_provenance_required(self) -> None:
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_required")
+
+    def test_scanner_provenance_for_another_issue_rejected(self) -> None:
+        other = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            self.config,
+            ledger_overrides={
+                "task_id": self.verified.task_id,
+                "body_sha256": self.fingerprint.body_sha256,
+                "target_issue_number": ISSUE_NUMBER + 1,
+            },
+            run_overrides={"issue_number": ISSUE_NUMBER + 1},
+        )
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=other,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_issue")
+
+    def test_scanner_provenance_for_another_task_rejected(self) -> None:
+        other = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            self.config,
+            ledger_overrides={
+                "task_id": "task-" + "2" * 64,
+                "body_sha256": self.fingerprint.body_sha256,
+                "target_issue_number": ISSUE_NUMBER,
+            },
+        )
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=other,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+
+    def test_scanner_provenance_from_other_config_rejected(self) -> None:
+        # Attestation issued under a *different* scanner identity must not pass
+        # the binding check even when the trusted config used by the gate is
+        # the one the task was verified under.
+        other_config = make_trusted_config(scanner={"app_id": 999})
+        other_provenance = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            other_config,
+            run_overrides={"app_id": 999},
+            ledger_overrides={"app_id": 999},
+        )
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=other_provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_app")
+
+    def test_scanner_config_change_after_verification_rejected(self) -> None:
+        other_config = make_trusted_config(scanner={"app_id": 999})
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=other_config,
+            meta=self.meta,
+            provenance=self.provenance,
+        )
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+
+    def test_maintainer_author_with_scanner_approval_rejected(self) -> None:
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=make_issue_metadata(actor_id=MAINTAINER_ACTOR_ID),
+            provenance=self.provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
+        self.assertEqual(decision.detail, "author_kind_mismatch")
+
+    def test_scanner_author_with_maintainer_approval_rejected(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=self.fingerprint,
+                task_id=self.verified.task_id,
+                actor_id=MAINTAINER_ACTOR_ID,
+            ),
+            None,
+        )
+        decision = _gate(ledger, self.verified, self.fingerprint, trusted=self.config, meta=self.meta)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
+        self.assertEqual(decision.detail, "author_kind_mismatch")
+
+    def test_scanner_actor_cannot_authorize_manual_task(self) -> None:
+        from .helpers import make_prepared_manual, verify_manual_body
+
+        prepared = make_prepared_manual()
+        verified, fingerprint = verify_manual_body(prepared.body, trusted=self.config)
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=fingerprint,
+                task_id=verified.task_id,
+                actor_id=SCANNER_RUNNER_ACTOR_ID,
+            ),
+            None,
+        )
+        provenance = make_scanner_provenance_for(verified, fingerprint, self.config)
+        decision = _gate(
+            ledger,
+            verified,
+            fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=provenance,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_task_source")
+
+    def test_overlapping_scanner_and_maintainer_identity_rejected(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            make_trusted_config(
+                maintainer_actor_ids=(MAINTAINER_ACTOR_ID, SCANNER_RUNNER_ACTOR_ID)
+            )
+
+
+class VersionBindingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def test_allow_verified_task(self) -> None:
+        decision = _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertTrue(decision.ok)
+        self.assertIsNone(decision.reason)
+        self.assertEqual(decision.authorization_revision, 1)
+        self.assertIs(decision.require_ok(), self.record)
+
+    def test_raw_mapping_rejected(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            _gate(self.ledger, dict(make_task()), self.fingerprint, trusted=self.config)
+
+    def test_body_digest_mismatch(self) -> None:
+        other_body = b"different body"
+        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
+        record = make_authorization_record(
+            fingerprint=other_fingerprint, task_id=self.verified.task_id
+        )
+        ledger = MemoryLedger()
+        ledger.append(record, None)
+        decision = _gate(ledger, self.verified, other_fingerprint, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
+
+    def test_edit_and_revert_rejected(self) -> None:
+        reverted = fingerprint_for(make_edited_read(3, body=make_body()))
+        self.assertEqual(reverted.body_sha256, self.fingerprint.body_sha256)
+        decision = _gate(self.ledger, self.verified, reverted, trusted=self.config)
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
+        self.assertEqual(decision.detail, "edit_ids")
+
+    def test_task_id_mismatch(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=self.fingerprint, task_id="task-" + "0" * 64
+            ),
+            None,
+        )
+        decision = _gate(ledger, self.verified, self.fingerprint, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
+
+    def test_policy_revision_mismatch(self) -> None:
+        old_config = make_trusted_config(policy_revision=4)
+        # Verify under the new policy, then authorize with a changed policy but
+        # the same allowlist to isolate the record/policy check.
+        verified, fingerprint = make_bundle(trusted=self.config)
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=fingerprint,
+                task_id=verified.task_id,
+                policy_revision=self.config.policy_revision,
+            ),
+            None,
+        )
+        decision = _gate(ledger, verified, fingerprint, trusted=old_config)
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+
+    def test_issued_in_future(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(
+            make_authorization_record(
+                fingerprint=self.fingerprint,
+                task_id=self.verified.task_id,
+                issued_at=10.0,
+            ),
+            None,
+        )
+        decision = _gate(ledger, self.verified, self.fingerprint, trusted=self.config, now=0.0)
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+        self.assertEqual(decision.detail, "issued_at_in_future")
+
+    def test_fingerprint_repository_mismatch(self) -> None:
+        other = fingerprint_for(make_edited_read(2, body=make_body(), repo_id=1))
+        decision = _gate(self.ledger, self.verified, other, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
+
+    def test_invalid_arguments(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            _gate(self.ledger, self.verified, self.fingerprint, trusted={})
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            _gate(self.ledger, self.verified, "fingerprint")  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config, now=float("nan"))
+        with expect_reason(IntakeReason.LEDGER_INVALID):
+            _gate(object(), self.verified, self.fingerprint, trusted=self.config)
+
+
+class ScopeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(fingerprint=self.fingerprint)
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def test_inside_scope(self) -> None:
+        paths = require_scope(self.record, ["src/agent_loop/intake/errors.py", "tests/a02/test_x.py"])
+        self.assertEqual(paths, ("src/agent_loop/intake/errors.py", "tests/a02/test_x.py"))
+        self.assertTrue(scope_covers(self.record.scope, "src/agent_loop/intake"))
+        self.assertIsNone(scope_denial(self.record.scope, "src/agent_loop/intake/deep/file.py"))
+
+    def test_outside_scope(self) -> None:
+        with expect_reason(IntakeReason.SCOPE_DENIED):
+            require_scope(self.record, ["scripts/run.ps1"])
+        self.assertEqual(scope_denial(self.record.scope, "scripts/run.ps1"), "outside_scope")
+
+    def test_sibling_prefix_not_covered(self) -> None:
+        record = make_authorization_record(scope=("src/foo",))
+        self.assertFalse(scope_covers(record.scope, "src/foobar/file.py"))
+        self.assertTrue(scope_covers(record.scope, "src/foo/file.py"))
+
+    def test_traversal_and_absolute_paths(self) -> None:
+        for path in (
+            "src/../etc/passwd",
+            "/etc/passwd",
+            "C:/Windows/system32",
+            "src\\agent_loop\\x.py",
+            "src//agent_loop",
+            "src/agent_loop/",
+            "",
+            "src/agent_loop/./x.py",
+        ):
+            with self.subTest(path=path):
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    require_scope(self.record, [path])
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    validate_requested_path(path)
+
+    def test_case_ambiguity(self) -> None:
+        record = make_authorization_record(scope=("Src/Agent_Loop",))
+        self.assertIsNone(scope_denial(record.scope, "Src/Agent_Loop/file.py"))
+        with expect_reason(IntakeReason.SCOPE_DENIED):
+            require_scope(record, ["src/agent_loop/file.py"])
+        self.assertEqual(scope_denial(record.scope, "src/agent_loop/file.py"), "case_ambiguity")
+
+    def test_gate_denies_out_of_scope_paths(self) -> None:
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            paths=["scripts/run.ps1"],
+        )
+        self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
+        allowed = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            paths=["src/agent_loop/intake/errors.py"],
+        )
+        self.assertTrue(allowed.ok)
+
+    def test_gate_returns_decision_for_malformed_paths(self) -> None:
+        for path in ("../escape", "/absolute/path", "src/./file.py", "C:/Windows/x"):
+            with self.subTest(path=path):
+                decision = _gate(
+                    self.ledger,
+                    self.verified,
+                    self.fingerprint,
+                    trusted=self.config,
+                    paths=[path],
+                )
+                self.assertFalse(decision.ok)
+                self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
+
+    def test_validate_scope_rejections(self) -> None:
+        for scope in (
+            (),
+            ("/absolute",),
+            ("../escape",),
+            ("trailing/",),
+            ("a//b",),
+            ("",),
+            ("with\x00control",),
+            ("duplicate", "Duplicate"),
+        ):
+            with self.subTest(scope=scope):
+                with expect_reason(IntakeReason.SCOPE_INVALID):
+                    validate_scope(scope)
+
+    def test_scalar_scope_rejected(self) -> None:
+        for scope in ("src", b"src", {"src": True}):
+            with self.subTest(scope=scope):
+                with expect_reason(IntakeReason.SCOPE_INVALID):
+                    validate_scope(scope)
+
+    def test_scope_normalized_to_tuple(self) -> None:
+        self.assertEqual(validate_scope(["src"]), ("src",))
+
+    def test_record_with_invalid_scope(self) -> None:
+        with expect_reason(IntakeReason.SCOPE_INVALID):
+            make_authorization_record(scope=("../etc",))
+        with expect_reason(IntakeReason.SCOPE_INVALID):
+            make_authorization_record(scope=())
+
+
+class RecordValidationTest(unittest.TestCase):
+    def test_invalid_task_id(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(task_id="not-a-task-id")
+
+    def test_invalid_body_digest(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(body_sha256="not-a-digest")
+
+    def test_duplicate_edit_ids(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(edit_ids=("edit-1", "edit-1"))
+
+    def test_invalid_edit_id(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(edit_ids=("edit\n1",))
+
+    def test_revoked_before_issued(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(issued_at=10.0, revoked_at=1.0)
+
+    def test_negative_issued_at(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            make_authorization_record(issued_at=-1.0)
+
+    def test_invalid_revision_and_actor(self) -> None:
+        for kwargs in (
+            {"authorization_revision": 0},
+            {"actor_id": 0},
+            {"repo_id": 0},
+            {"issue_number": 0},
+            {"policy_revision": 0},
+        ):
+            with self.subTest(**kwargs):
+                with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+                    make_authorization_record(**kwargs)
+
+    def test_record_is_immutable(self) -> None:
+        record = make_authorization_record()
+        with self.assertRaises(Exception):
+            record.body_sha256 = "0" * 64  # type: ignore[misc]
+        self.assertIsInstance(record, AuthorizationRecord)
 
 
 class LedgerTest(unittest.TestCase):
@@ -109,9 +809,7 @@ class LedgerTest(unittest.TestCase):
 
     def test_append_duplicate_approval_rejected(self) -> None:
         self.ledger.append(self.record, None)
-        duplicate = make_authorization_record(
-            fingerprint=None, authorization_revision=2, issued_at=1.0
-        )
+        duplicate = make_authorization_record(authorization_revision=2, issued_at=1.0)
         with self.assertRaises(LedgerConflict):
             self.ledger.append(duplicate, 1)
 
@@ -165,41 +863,36 @@ class LedgerTest(unittest.TestCase):
         self.assertIsInstance(self.ledger, AuthorizationLedger)
 
     def test_key_and_authorization_key(self) -> None:
-        self.assertEqual(authorization_key(self.record), LedgerKey(repo_id=REPO_ID, issue_number=7))
+        self.assertEqual(
+            authorization_key(self.record), LedgerKey(repo_id=REPO_ID, issue_number=ISSUE_NUMBER)
+        )
         self.assertEqual(self.record.key, authorization_key(self.record))
 
 
-class VerifiedTaskTest(unittest.TestCase):
-    """A02-01: the authorization gate only consumes tasks derived from the body."""
-
+class VerifiedTaskFactoryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = make_trusted_config()
-        self.task = make_task()
-        self.body = make_body(self.task)
-        self.verified, self.fingerprint = make_bundle(
-            task=self.task, body=self.body, trusted=self.config
-        )
 
     def test_factory_derives_task_from_body(self) -> None:
-        self.assertEqual(self.verified.task_id, self.task["task_id"])
-        self.assertEqual(self.verified.body_sha256, self.fingerprint.body_sha256)
-        self.assertEqual(self.verified.source, "upstream-sync")
-        self.assertEqual(self.verified.repo_full_name, REPO_FULL_NAME)
-        self.assertEqual(self.verified.issue_number, self.fingerprint.issue_number)
-        self.assertIsInstance(self.verified, VerifiedTask)
+        verified, fingerprint = make_bundle(trusted=self.config)
+        self.assertEqual(verified.task_id, make_task()["task_id"])
+        self.assertEqual(verified.body_sha256, fingerprint.body_sha256)
+        self.assertEqual(verified.source, "upstream-sync")
+        self.assertEqual(verified.repo_full_name, REPO_FULL_NAME)
+        self.assertEqual(verified.issue_number, fingerprint.issue_number)
+        self.assertIsInstance(verified, VerifiedTask)
 
     def test_body_digest_must_match_fingerprint(self) -> None:
+        body = make_body()
         other_read = make_edited_read(2, body=b"completely different body")
         with expect_reason(IntakeReason.DIGEST_MISMATCH):
-            verify_task_from_body(self.body, fingerprint_for(other_read), self.config)
+            verify_task_from_body(body, fingerprint_for(other_read), self.config)
 
     def test_repository_mismatch_rejected(self) -> None:
-        other_task = make_task(target_repo="Example/Other")
-        body = make_body(other_task)
+        task = make_task(target_repo="Example/Other")
+        body = make_body(task)
         with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
-            verify_task_from_body(
-                body, fingerprint_for(make_edited_read(2, body=body)), self.config
-            )
+            verify_task_from_body(body, fingerprint_for(make_edited_read(2, body=body)), self.config)
 
     def test_upstream_not_allowlisted(self) -> None:
         for overrides in (
@@ -236,633 +929,48 @@ class VerifiedTaskTest(unittest.TestCase):
         with expect_reason(IntakeReason.TASK_ID_MISMATCH):
             verify_task_from_body(body, fingerprint_for(make_edited_read(2, body=body)), self.config)
 
-    def test_maintainer_task_id_must_match_issue(self) -> None:
-        manual = make_task(source="maintainer", task_type="feature", include_upstream=False)
-        body = make_body(manual)
+    def test_maintainer_task_derives_from_body(self) -> None:
+        from .helpers import make_prepared_manual
+
+        prepared = make_prepared_manual(trusted=self.config)
         verified = verify_task_from_body(
-            body, fingerprint_for(make_edited_read(2, body=body)), self.config
+            prepared.body,
+            fingerprint_for(make_edited_read(2, body=prepared.body)),
+            self.config,
         )
         self.assertEqual(verified.source, "maintainer")
-        self.assertEqual(verified.task_id, manual["task_id"])
-        wrong = dict(manual)
-        wrong["task_id"] = "task-" + "0" * 64
-        bad_body = make_body(wrong)
-        with expect_reason(IntakeReason.TASK_ID_MISMATCH):
-            verify_task_from_body(
-                bad_body, fingerprint_for(make_edited_read(2, body=bad_body)), self.config
-            )
+        self.assertEqual(verified.task_id, prepared.task["task_id"])
 
-    def test_repository_name_mismatch_for_manual_task(self) -> None:
-        manual = make_task(
-            source="maintainer", task_type="feature", include_upstream=False
+    def test_manual_task_body_substitution_detected(self) -> None:
+        from .helpers import make_prepared_manual
+
+        prepared = make_prepared_manual(trusted=self.config)
+        fingerprint = fingerprint_for(make_edited_read(2, body=prepared.body))
+        substituted = make_envelope_body(
+            {**dict(prepared.task), "title": "Substituted title"}
         )
-        # Maintainer IDs are derived from the trusted repo id + Issue number, so
-        # the factory still validates the repository field.
-        tampered = dict(manual)
-        tampered["repository"] = "Example/Other"
-        body = make_body(tampered)
-        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
-            verify_task_from_body(
-                body, fingerprint_for(make_edited_read(2, body=body)), self.config
-            )
-
-    def test_direct_construction_rejected(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            VerifiedTask(
-                task=self.task,
-                body_sha256=self.fingerprint.body_sha256,
-                task_id=self.task["task_id"],
-                source="upstream-sync",
-                repo_full_name=REPO_FULL_NAME,
-                issue_number=7,
-            )
+        with expect_reason(IntakeReason.DIGEST_MISMATCH):
+            verify_task_from_body(substituted, fingerprint, self.config)
 
     def test_bad_inputs(self) -> None:
+        verified, fingerprint = make_bundle()
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            verify_task_from_body("body", self.fingerprint, self.config)  # type: ignore[arg-type]
+            verify_task_from_body("body", fingerprint, self.config)  # type: ignore[arg-type]
         with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
-            verify_task_from_body(self.body, {"fingerprint": 1}, self.config)  # type: ignore[arg-type]
+            verify_task_from_body(make_body(), {"fingerprint": 1}, self.config)  # type: ignore[arg-type]
         with expect_reason(IntakeReason.CONFIG_INVALID):
-            verify_task_from_body(self.body, self.fingerprint, {})  # type: ignore[arg-type]
-
-    def test_fingerprint_repo_must_match_trusted(self) -> None:
-        other_read = make_edited_read(2, body=self.body, repo_id=1)
-        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
-            verify_task_from_body(self.body, fingerprint_for(other_read), self.config)
+            verify_task_from_body(make_body(), fingerprint, {})  # type: ignore[arg-type]
 
 
-class DecisionTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.config = make_trusted_config()
-        self.task = make_task()
-        self.body = make_body(self.task)
-        self.verified, self.fingerprint = make_bundle(
-            task=self.task, body=self.body, trusted=self.config
+class ScannerTaskRecordContractTest(unittest.TestCase):
+    def test_record_is_plain_untrusted_data(self) -> None:
+        record = ScannerTaskRecord(
+            task_id="task-" + "1" * 64,
+            target_repository=REPO_FULL_NAME,
+            body_sha256="0" * 64,
+            source_sha="1" * 40,
         )
-        self.record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id
-        )
-
-    def test_allow_verified_task(self) -> None:
-        decision = _decide(self.record, self.verified, self.fingerprint, trusted=self.config)
-        self.assertTrue(decision.ok)
-        self.assertIsNone(decision.reason)
-        self.assertEqual(decision.authorization_revision, 1)
-        self.assertIs(decision.require_ok(), self.record)
-
-    def test_authorize_reads_ledger_head(self) -> None:
-        ledger = MemoryLedger()
-        ledger.append(self.record, None)
-        decision = authorize(
-            ledger, self.verified, self.fingerprint, 0.0, trusted=self.config
-        )
-        self.assertTrue(decision.ok)
-
-    def test_missing_authorization(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_MISSING):
-            authorize(MemoryLedger(), self.verified, self.fingerprint, 0.0, trusted=self.config)
-
-    def test_raw_mapping_rejected(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            _decide(self.record, dict(self.task), self.fingerprint, trusted=self.config)
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            authorize(
-                MemoryLedger(), dict(self.task), self.fingerprint, 0.0, trusted=self.config  # type: ignore[arg-type]
-            )
-
-    def test_task_substitution_rejected(self) -> None:
-        # Verified task came from body A; the fingerprint attests body B.
-        other_body = make_body(make_task(title="Other task"))
-        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
-        other_record = make_authorization_record(
-            fingerprint=other_fingerprint, task_id=self.verified.task_id
-        )
-        decision = _decide(
-            other_record, self.verified, other_fingerprint, trusted=self.config
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
-        self.assertEqual(decision.detail, "task_body_digest")
-
-    def test_ledger_head_revision_required(self) -> None:
-        with self.assertRaises(TypeError):
-            evaluate(  # type: ignore[call-arg]
-                self.record,
-                self.verified,
-                self.fingerprint,
-                0.0,
-                trusted=self.config,
-            )
-
-    def test_malformed_ledger_head_rejected(self) -> None:
-        for value in (None, "1", 0, -1, True, 1.5):
-            with self.subTest(value=value):
-                with expect_reason(IntakeReason.AUTHORIZATION_STALE):
-                    evaluate(
-                        self.record,
-                        self.verified,
-                        self.fingerprint,
-                        0.0,
-                        trusted=self.config,
-                        ledger_head_revision=value,  # type: ignore[arg-type]
-                    )
-
-    def test_retained_record_after_ledger_revoke_rejected(self) -> None:
-        ledger = MemoryLedger()
-        ledger.append(self.record, None)
-        ledger.revoke(self.record.key, 1, 1.0)
-        # The caller retained the old record object; the ledger head is now 2.
-        decision = evaluate(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            2.0,
-            trusted=self.config,
-            ledger_head_revision=2,
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
-        self.assertEqual(decision.detail, "revision_not_latest")
-
-    def test_digest_mismatch(self) -> None:
-        other_body = b"different body"
-        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
-        record = make_authorization_record(
-            fingerprint=other_fingerprint, task_id=self.verified.task_id
-        )
-        decision = _decide(record, self.verified, other_fingerprint, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
-        self.assertEqual(decision.detail, "task_body_digest")
-
-    def test_edit_and_revert_rejected(self) -> None:
-        reverted = fingerprint_for(make_edited_read(3, body=self.body))
-        self.assertEqual(reverted.body_sha256, self.fingerprint.body_sha256)
-        decision = _decide(self.record, self.verified, reverted, trusted=self.config)
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
-        self.assertEqual(decision.detail, "edit_ids")
-
-    def test_revoked_record(self) -> None:
-        ledger = MemoryLedger()
-        ledger.append(self.record, None)
-        ledger.revoke(self.record.key, 1, 1.0)
-        decision = authorize(
-            ledger, self.verified, self.fingerprint, 2.0, trusted=self.config
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_REVOKED)
-        with expect_reason(IntakeReason.AUTHORIZATION_REVOKED):
-            decision.require_ok()
-
-    def test_revocation_race_old_revision_append_conflicts(self) -> None:
-        ledger = MemoryLedger()
-        ledger.append(self.record, None)
-        ledger.revoke(self.record.key, 1, 1.0)
-        with self.assertRaises(LedgerConflict):
-            ledger.append(make_authorization_record(authorization_revision=2, issued_at=1.0), 1)
-        with self.assertRaises(LedgerConflict):
-            ledger.append(make_authorization_record(authorization_revision=2, issued_at=1.0), None)
-
-    def test_policy_revision_mismatch(self) -> None:
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=make_trusted_config(policy_revision=4),
-        )
-        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
-        self.assertEqual(decision.detail, "policy_revision")
-
-    def test_issued_in_future(self) -> None:
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id, issued_at=10.0
-        )
-        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
-        self.assertEqual(decision.detail, "issued_at_in_future")
-
-    def test_task_id_mismatch(self) -> None:
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id="task-" + "0" * 64
-        )
-        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
-
-    def test_record_repository_mismatch(self) -> None:
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id, repo_id=1
-        )
-        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
-        self.assertEqual(decision.detail, "record_repo_id")
-
-    def test_fingerprint_repository_mismatch(self) -> None:
-        other = fingerprint_for(make_edited_read(2, body=self.body, repo_id=1))
-        decision = _decide(self.record, self.verified, other, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
-        self.assertEqual(decision.detail, "fingerprint_repo_id")
-
-    def test_issue_number_mismatch(self) -> None:
-        other = fingerprint_for(make_edited_read(2, body=self.body, issue_number=99))
-        decision = _decide(self.record, self.verified, other, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.HISTORY_DRIFT)
-
-    def test_untrusted_record_actor(self) -> None:
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id, actor_id=12345
-        )
-        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
-        self.assertEqual(decision.detail, "record_actor")
-
-    def test_invalid_arguments(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            evaluate({"not": "record"}, self.verified, self.fingerprint, 0.0, trusted=self.config, ledger_head_revision=1)  # type: ignore[arg-type]
-        with expect_reason(IntakeReason.CONFIG_INVALID):
-            _decide(self.record, self.verified, self.fingerprint, trusted={})
-        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
-            _decide(self.record, self.verified, "fingerprint")  # type: ignore[arg-type]
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            evaluate(self.record, self.verified, self.fingerprint, float("nan"), trusted=self.config, ledger_head_revision=1)
-
-    def test_authorize_requires_ledger(self) -> None:
-        with expect_reason(IntakeReason.LEDGER_INVALID):
-            authorize(object(), self.verified, self.fingerprint, 0.0, trusted=self.config)  # type: ignore[arg-type]
-
-
-class ScannerGateTest(unittest.TestCase):
-    """A02-03: the scanner actor ID alone never authorizes at the final gate."""
-
-    def setUp(self) -> None:
-        self.config = make_trusted_config()
-        self.verified, self.fingerprint = make_bundle(trusted=self.config)
-        self.record = make_authorization_record(
-            fingerprint=self.fingerprint,
-            task_id=self.verified.task_id,
-            actor_id=SCANNER_RUNNER_ACTOR_ID,
-        )
-
-    def test_scanner_actor_requires_provenance(self) -> None:
-        decision = _decide(
-            self.record, self.verified, self.fingerprint, trusted=self.config
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-        self.assertEqual(decision.detail, "provenance_required")
-
-    def test_scanner_actor_with_bound_provenance_allowed(self) -> None:
-        provenance = make_scanner_provenance_for(
-            self.verified, self.fingerprint, self.config
-        )
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=self.config,
-            provenance=provenance,
-        )
-        self.assertTrue(decision.ok)
-
-    def test_provenance_for_another_issue_rejected(self) -> None:
-        provenance = make_scanner_provenance_for(
-            self.verified,
-            self.fingerprint,
-            self.config,
-            ledger_overrides={
-                "task_id": self.verified.task_id,
-                "body_sha256": self.fingerprint.body_sha256,
-                "target_issue_number": 99,
-            },
-            run_overrides={"issue_number": 99},
-        )
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=self.config,
-            provenance=provenance,
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-        self.assertEqual(decision.detail, "provenance_issue")
-
-    def test_provenance_for_another_task_rejected(self) -> None:
-        other_ledger = {
-            "task_id": "task-" + "2" * 64,
-            "body_sha256": self.fingerprint.body_sha256,
-            "target_issue_number": self.fingerprint.issue_number,
-        }
-        provenance = make_scanner_provenance_for(
-            self.verified,
-            self.fingerprint,
-            self.config,
-            ledger_overrides=other_ledger,
-        )
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=self.config,
-            provenance=provenance,
-        )
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-
-    def test_provenance_digest_mismatch_rejected(self) -> None:
-        provenance = make_scanner_provenance_for(
-            self.verified,
-            self.fingerprint,
-            self.config,
-            ledger_overrides={
-                "task_id": self.verified.task_id,
-                "body_sha256": "e" * 64,
-                "target_issue_number": self.fingerprint.issue_number,
-            },
-        )
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=self.config,
-            provenance=provenance,
-        )
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-
-    def test_provenance_for_other_scanner_config_rejected(self) -> None:
-        provenance = make_scanner_provenance_for(
-            self.verified, self.fingerprint, self.config
-        )
-        other_config = make_trusted_config(scanner={"workflow_id": 999})
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=other_config,
-            provenance=provenance,
-        )
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-
-    def test_scanner_actor_cannot_authorize_manual_task(self) -> None:
-        manual = make_task(source="maintainer", task_type="feature", include_upstream=False)
-        manual_body = make_body(manual)
-        verified, fingerprint = make_bundle(task=manual, body=manual_body, trusted=self.config)
-        record = make_authorization_record(
-            fingerprint=fingerprint,
-            task_id=verified.task_id,
-            actor_id=SCANNER_RUNNER_ACTOR_ID,
-        )
-        provenance = make_scanner_provenance_for(verified, fingerprint, self.config)
-        decision = _decide(
-            record,
-            verified,
-            fingerprint,
-            trusted=self.config,
-            provenance=provenance,
-        )
-        self.assertFalse(decision.ok)
-        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-        self.assertEqual(decision.detail, "provenance_task_source")
-
-    def test_authorize_scanner_path(self) -> None:
-        provenance = make_scanner_provenance_for(
-            self.verified, self.fingerprint, self.config
-        )
-        ledger = MemoryLedger()
-        ledger.append(self.record, None)
-        decision = authorize(
-            ledger,
-            self.verified,
-            self.fingerprint,
-            0.0,
-            trusted=self.config,
-            scanner_provenance=provenance,
-        )
-        self.assertTrue(decision.ok)
-
-
-class ScopeTest(unittest.TestCase):
-    def setUp(self) -> None:
-        bundle = make_bundle()
-        self.verified, self.fingerprint = bundle
-        self.record = make_authorization_record(fingerprint=self.fingerprint)
-
-    def test_inside_scope(self) -> None:
-        paths = require_scope(self.record, ["src/agent_loop/intake/errors.py", "tests/a02/test_x.py"])
-        self.assertEqual(paths, ("src/agent_loop/intake/errors.py", "tests/a02/test_x.py"))
-        self.assertTrue(scope_covers(self.record.scope, "src/agent_loop/intake"))
-        self.assertIsNone(scope_denial(self.record.scope, "src/agent_loop/intake/deep/file.py"))
-
-    def test_outside_scope(self) -> None:
-        with expect_reason(IntakeReason.SCOPE_DENIED):
-            require_scope(self.record, ["scripts/run.ps1"])
-        self.assertEqual(scope_denial(self.record.scope, "scripts/run.ps1"), "outside_scope")
-
-    def test_sibling_prefix_not_covered(self) -> None:
-        record = make_authorization_record(scope=("src/foo",))
-        self.assertFalse(scope_covers(record.scope, "src/foobar/file.py"))
-        self.assertTrue(scope_covers(record.scope, "src/foo/file.py"))
-
-    def test_traversal_and_absolute_paths(self) -> None:
-        for path in (
-            "src/../etc/passwd",
-            "/etc/passwd",
-            "C:/Windows/system32",
-            "src\\agent_loop\\x.py",
-            "src//agent_loop",
-            "src/agent_loop/",
-            "",
-            "src/agent_loop/./x.py",
-        ):
-            with self.subTest(path=path):
-                with expect_reason(IntakeReason.SCOPE_DENIED):
-                    require_scope(self.record, [path])
-                with expect_reason(IntakeReason.SCOPE_DENIED):
-                    validate_requested_path(path)
-
-    def test_case_ambiguity(self) -> None:
-        record = make_authorization_record(scope=("Src/Agent_Loop",))
-        self.assertIsNone(scope_denial(record.scope, "Src/Agent_Loop/file.py"))
-        with expect_reason(IntakeReason.SCOPE_DENIED):
-            require_scope(record, ["src/agent_loop/file.py"])
-        self.assertEqual(scope_denial(record.scope, "src/agent_loop/file.py"), "case_ambiguity")
-
-    def test_evaluate_denies_out_of_scope_paths(self) -> None:
-        config = make_trusted_config()
-        decision = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=config,
-            paths=["scripts/run.ps1"],
-        )
-        self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
-        allowed = _decide(
-            self.record,
-            self.verified,
-            self.fingerprint,
-            trusted=config,
-            paths=["src/agent_loop/intake/errors.py"],
-        )
-        self.assertTrue(allowed.ok)
-
-    def test_evaluate_returns_decision_for_malformed_paths(self) -> None:
-        config = make_trusted_config()
-        for path in ("../escape", "/absolute/path", "src/./file.py", "C:/Windows/x"):
-            with self.subTest(path=path):
-                decision = _decide(
-                    self.record,
-                    self.verified,
-                    self.fingerprint,
-                    trusted=config,
-                    paths=[path],
-                )
-                self.assertFalse(decision.ok)
-                self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
-
-    def test_validate_scope_rejections(self) -> None:
-        for scope in (
-            (),
-            ("/absolute",),
-            ("../escape",),
-            ("trailing/",),
-            ("a//b",),
-            ("",),
-            ("with\x00control",),
-            ("duplicate", "Duplicate"),
-        ):
-            with self.subTest(scope=scope):
-                with expect_reason(IntakeReason.SCOPE_INVALID):
-                    validate_scope(scope)
-
-    def test_scope_normalized_to_tuple(self) -> None:
-        self.assertEqual(validate_scope(["src"]), ("src",))
-
-    def test_record_with_invalid_scope(self) -> None:
-        with expect_reason(IntakeReason.SCOPE_INVALID):
-            make_authorization_record(scope=("../etc",))
-        with expect_reason(IntakeReason.SCOPE_INVALID):
-            make_authorization_record(scope=())
-
-
-class RecordValidationTest(unittest.TestCase):
-    def test_invalid_task_id(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(task_id="not-a-task-id")
-
-    def test_invalid_body_digest(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(body_sha256="not-a-digest")
-
-    def test_duplicate_edit_ids(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(edit_ids=("edit-1", "edit-1"))
-
-    def test_invalid_edit_id(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(edit_ids=("edit\n1",))
-
-    def test_revoked_before_issued(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(issued_at=10.0, revoked_at=1.0)
-
-    def test_negative_issued_at(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(issued_at=-1.0)
-
-    def test_invalid_revision_and_actor(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(authorization_revision=0)
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(actor_id=0)
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(repo_id=0)
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(issue_number=0)
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            make_authorization_record(policy_revision=0)
-
-    def test_record_is_immutable(self) -> None:
-        record = make_authorization_record()
-        with self.assertRaises(Exception):
-            record.body_sha256 = "0" * 64  # type: ignore[misc]
-        self.assertIsInstance(record, AuthorizationRecord)
-
-
-class ReapprovalTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.config = make_trusted_config()
-        self.verified, self.fingerprint = make_bundle(trusted=self.config)
-        self.record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id
-        )
-        self.ledger = MemoryLedger()
-        self.ledger.append(self.record, None)
-
-    def test_reapproval_after_revocation(self) -> None:
-        revoked = self.ledger.revoke(self.record.key, 1, 1.0)
-        self.assertEqual(revoked.authorization_revision, 2)
-        fresh = make_authorization_record(
-            fingerprint=self.fingerprint,
-            task_id=self.verified.task_id,
-            authorization_revision=3,
-            issued_at=2.0,
-        )
-        self.ledger.append(fresh, 2)
-        decision = authorize(
-            self.ledger, self.verified, self.fingerprint, 3.0, trusted=self.config
-        )
-        self.assertTrue(decision.ok)
-        self.assertEqual(decision.authorization_revision, 3)
-
-    def test_reapproval_after_body_change(self) -> None:
-        self.ledger.revoke(self.record.key, 1, 1.0)
-        changed_task = make_task(title="Updated synthetic task")
-        changed_body = make_body(changed_task)
-        changed_verified, changed = make_bundle(
-            task=changed_task, body=changed_body, trusted=self.config
-        )
-        updated = make_authorization_record(
-            fingerprint=changed, task_id=changed_verified.task_id, authorization_revision=3, issued_at=1.0
-        )
-        self.ledger.append(updated, 2)
-        allowed = authorize(
-            self.ledger, changed_verified, changed, 2.0, trusted=self.config
-        )
-        self.assertTrue(allowed.ok)
-        stale = _decide(self.record, changed_verified, changed, trusted=self.config, head=1)
-        self.assertIs(stale.reason, IntakeReason.DIGEST_MISMATCH)
-
-    def test_append_after_revocation_requires_current_revision(self) -> None:
-        self.ledger.revoke(self.record.key, 1, 1.0)
-        with self.assertRaises(LedgerConflict):
-            self.ledger.append(
-                make_authorization_record(
-                    fingerprint=self.fingerprint,
-                    task_id=self.verified.task_id,
-                    authorization_revision=2,
-                    issued_at=2.0,
-                ),
-                1,
-            )
-
-    def test_reapproval_with_same_binding_after_revocation_is_allowed(self) -> None:
-        self.ledger.revoke(self.record.key, 1, 1.0)
-        blocked = authorize(
-            self.ledger, self.verified, self.fingerprint, 2.0, trusted=self.config
-        )
-        self.assertIs(blocked.reason, IntakeReason.AUTHORIZATION_REVOKED)
-        self.ledger.append(
-            make_authorization_record(
-                fingerprint=self.fingerprint,
-                task_id=self.verified.task_id,
-                authorization_revision=3,
-                issued_at=2.0,
-            ),
-            2,
-        )
-        decision = authorize(
-            self.ledger, self.verified, self.fingerprint, 2.5, trusted=self.config
-        )
-        self.assertTrue(decision.ok)
+        self.assertEqual(record.target_repository, REPO_FULL_NAME)
 
 
 if __name__ == "__main__":  # pragma: no cover

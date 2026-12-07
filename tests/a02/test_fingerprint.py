@@ -111,36 +111,62 @@ class ConsensusTest(unittest.TestCase):
         self.assertEqual(fingerprint.edit_ids, ("edit-1",))
         self.assertEqual(reader.args, [(REPO_FULL_NAME, read.issue_number)] * 2)
 
-    def test_drift_retried_then_rejected(self) -> None:
+    def test_drift_rejected_immediately_without_retry(self) -> None:
         first = make_edited_read(1)
         second = make_edited_read(1, body=b"changed body")
         reader = ScriptedReader([first, second, first, second])
         with expect_reason(IntakeReason.HISTORY_DRIFT):
             read_consensus(reader, expectation_for(first), max_attempts=2)
-        self.assertEqual(reader.calls, 4)
+        # The disagreement is authoritative on its own: no retry may hide it.
+        self.assertEqual(reader.calls, 2)
 
-    def test_drift_then_stable_within_attempts(self) -> None:
+    def test_drift_never_hidden_by_later_stable_reads(self) -> None:
         first = make_edited_read(1)
         changed = make_edited_read(1, body=b"changed body")
         stable = make_edited_read(2)
         reader = ScriptedReader([first, changed, stable, stable])
-        fingerprint = read_consensus(reader, expectation_for(stable), max_attempts=2)
-        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2"))
-        self.assertEqual(reader.calls, 4)
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(stable), max_attempts=2)
+        self.assertEqual(reader.calls, 2)
 
-    def test_unavailable_retried_then_rejected(self) -> None:
+    def test_transient_retried_then_exhausted(self) -> None:
         read = make_edited_read(1)
-        reader = ScriptedReader([PermissionError("denied"), PermissionError("denied")])
+        reader = ScriptedReader([TimeoutError("slow"), TimeoutError("slow")])
         with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
             read_consensus(reader, expectation_for(read), max_attempts=2)
         self.assertEqual(reader.calls, 2)
 
-    def test_unavailable_then_ok(self) -> None:
+    def test_transient_then_ok(self) -> None:
         read = make_edited_read(1)
-        reader = ScriptedReader([RuntimeError("rate limited"), read, read])
+        reader = ScriptedReader([TimeoutError("rate limited"), read, read])
         fingerprint = read_consensus(reader, expectation_for(read), max_attempts=2)
         self.assertEqual(fingerprint.total_count, 1)
         self.assertEqual(reader.calls, 3)
+
+    def test_permission_loss_not_retried(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader([PermissionError("denied"), read, read])
+        with expect_reason(IntakeReason.EDIT_HISTORY_FORBIDDEN):
+            read_consensus(reader, expectation_for(read), max_attempts=2)
+        self.assertEqual(reader.calls, 1)
+
+    def test_unknown_reader_exception_not_retried(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader([RuntimeError("boom"), read, read])
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            read_consensus(reader, expectation_for(read), max_attempts=2)
+        self.assertEqual(reader.calls, 1)
+
+    def test_reader_error_detail_is_sanitized(self) -> None:
+        read = make_edited_read(1)
+        reader = ScriptedReader(
+            [IntakeError(IntakeReason.EDIT_HISTORY_UNAVAILABLE, "CANARY-SECRET")]
+        )
+        with self.assertRaises(IntakeError) as ctx:
+            read_consensus(reader, expectation_for(read), max_attempts=1)
+        self.assertIs(ctx.exception.reason, IntakeReason.EDIT_HISTORY_UNAVAILABLE)
+        self.assertEqual(ctx.exception.detail, "reader_transient")
+        self.assertNotIn("CANARY-SECRET", str(ctx.exception))
 
     def test_reader_raises_intake_error_passthrough(self) -> None:
         read = make_edited_read(1)
@@ -159,7 +185,7 @@ class ConsensusTest(unittest.TestCase):
     def test_reader_wrong_type(self) -> None:
         read = make_edited_read(1)
         reader = ScriptedReader(["not a read", "not a read"])  # type: ignore[list-item]
-        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
             read_consensus(reader, expectation_for(read), max_attempts=1)
 
 
@@ -408,8 +434,38 @@ class MutableBufferTest(unittest.TestCase):
                 return self._base
 
         base = make_edited_read(1)
-        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
             read_consensus(LazyReader(base), expectation_for(base), max_attempts=1)
+
+    def test_first_observation_snapshot_immune_to_later_mutation(self) -> None:
+        # The reader mutates the *first* observation's backing lists while
+        # returning an independent, still-original second observation.  The
+        # comparison keys agree; only an immutable snapshot of the first read can
+        # keep the fingerprint identical to the validated observation.
+        base = make_edited_read(2)
+        mutable_edits = list(base.edits)
+        mutable_pages = list(base.pages)
+
+        class MutatingReader:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead:
+                self.calls += 1
+                if self.calls == 1:
+                    return replace(base, edits=mutable_edits, pages=mutable_pages)
+                # Mutate the first observation's backing collections, then return
+                # an independent read with the original values.
+                mutable_edits.pop()
+                mutable_edits.append(EditRecord(edit_id="edit-evil", edited_at=base.edits[-1].edited_at, deleted=False))
+                mutable_pages[-1] = replace(mutable_pages[-1], end_cursor="cursor-evil")
+                return base
+
+        reader = MutatingReader()
+        fingerprint = read_consensus(reader, expectation_for(base), max_attempts=1)
+        self.assertEqual(reader.calls, 2)
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2"))
+        self.assertEqual(fingerprint.fingerprint_sha256, fingerprint_for(base).fingerprint_sha256)
 
 
 class PaginationStrictnessTest(unittest.TestCase):
@@ -445,6 +501,57 @@ class PaginationStrictnessTest(unittest.TestCase):
         pages[1] = replace(pages[1], end_cursor=pages[1].start_cursor)
         pages[2] = replace(pages[2], start_cursor=pages[1].start_cursor)
         self._reject(replace(read, pages=tuple(pages)))
+
+    def test_empty_continuation_page_rejected(self) -> None:
+        # Page counts still add up to total_count, so only the "a continuation
+        # page must prove progress" rule catches this.
+        read = make_edited_read(3, page_count=2)
+        broken = replace(
+            read,
+            pages=(replace(read.pages[0], edit_count=3), replace(read.pages[1], edit_count=0)),
+        )
+        self._reject(broken)
+
+    def test_page_created_at_mismatch_rejected(self) -> None:
+        read = make_edited_read(2)
+        page = replace(read.pages[0], created_at="2020-01-01T00:00:00Z")
+        self._reject(replace(read, pages=(page,)))
+
+    def test_page_identity_types_rejected(self) -> None:
+        read = make_edited_read(2)
+        for field, value in (("repo_id", True), ("repo_id", "1"), ("issue_number", False), ("page_index", True)):
+            with self.subTest(field=field, value=value):
+                self._reject(replace(read, pages=(replace(read.pages[0], **{field: value}),)))
+
+    def test_page_identity_value_mismatch_rejected(self) -> None:
+        read = make_edited_read(2)
+        for field, value in (("repo_id", read.repo_id + 1), ("issue_number", read.issue_number + 1)):
+            with self.subTest(field=field):
+                self._reject(replace(read, pages=(replace(read.pages[0], **{field: value}),)))
+
+    def test_read_level_bool_identity_rejected(self) -> None:
+        # A bool Issue number equals 1 numerically; only the read-level integer
+        # type check catches it (the page repeats the same value and agrees).
+        read = make_edited_read(2)
+        forged = replace(
+            read, issue_number=True, pages=(replace(read.pages[0], issue_number=1),)
+        )
+        self._reject(forged)
+
+    def test_page_level_bool_identity_rejected(self) -> None:
+        # Issue number 1 and a page Issue number of True compare equal; only the
+        # page-level integer type check catches the boolean.
+        read = replace(make_edited_read(2), issue_number=1)
+        forged = replace(read, pages=(replace(read.pages[0], issue_number=True),))
+        self._reject(forged)
+
+    def test_empty_history_with_extra_pages_rejected(self) -> None:
+        read = make_read(edits=[])
+        two_pages = (
+            read.pages[0],
+            replace(read.pages[0], page_index=1, start_cursor="cursor-1", edit_count=0),
+        )
+        self._reject(replace(read, page_count=2, pages=two_pages))
 
 
 class TimestampHelperTest(unittest.TestCase):

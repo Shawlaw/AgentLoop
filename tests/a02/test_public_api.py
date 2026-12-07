@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import inspect
 import unittest
 from pathlib import Path
 
 import agent_loop.intake as intake
-from agent_loop.intake.authorization import AuthorizationRecord, evaluate
+from agent_loop.intake.authorization import (
+    AuthorizationRecord,
+    MemoryLedger,
+    authorize,
+)
 from agent_loop.intake.envelope import ParsedEnvelope
 from agent_loop.intake.errors import IntakeReason
 from agent_loop.intake.fingerprint import (
@@ -16,13 +21,22 @@ from agent_loop.intake.fingerprint import (
     HistoryFingerprint,
     HistoryReader,
     IssueHistoryRead,
+    PageBoundary,
 )
-from agent_loop.intake.freshness import AuthorizationWindow, MonotonicClock, RoundVerification
-from agent_loop.intake.identity import ScanLedgerEntry, TrustedConfig
+from agent_loop.intake.freshness import (
+    AuthorizationWindow,
+    MonotonicClock,
+    RoundToken,
+    RoundVerification,
+)
+from agent_loop.intake.identity import ScannerProvenance, ScanLedgerEntry, TrustedConfig
+from agent_loop.intake.normalize import PreparedManualTask
 
 from .helpers import (
+    make_authorization_record,
     make_bundle,
     make_edited_read,
+    make_issue_metadata,
     make_run_evidence,
     make_trusted_config,
 )
@@ -53,11 +67,13 @@ REQUIRED_REASONS = {
     "AUTHORIZATION_STALE",
     "DIGEST_MISMATCH",
     "EDIT_HISTORY_UNAVAILABLE",
+    "EDIT_HISTORY_FORBIDDEN",
     "EDIT_HISTORY_INCONSISTENT",
     "HISTORY_DRIFT",
     "SCANNER_PROVENANCE_MISMATCH",
     "FRESHNESS_EXPIRED",
     "FRESHNESS_UNVERIFIED",
+    "FRESHNESS_ROUND_INVALID",
     "CAPABILITY_REVOKED",
     "SCOPE_DENIED",
 }
@@ -85,10 +101,13 @@ REQUIRED_PUBLIC_NAMES = {
         "ActorIdentity",
         "validate_issue_author",
         "validate_scanner_provenance",
+        "require_scanner_provenance_fields",
+        "trusted_config_fingerprint",
     },
     "agent_loop.intake.fingerprint": {
         "HistoryReader",
         "IssueHistoryRead",
+        "PageBoundary",
         "read_consensus",
         "HistoryFingerprint",
     },
@@ -98,10 +117,10 @@ REQUIRED_PUBLIC_NAMES = {
         "MemoryLedger",
         "VerifiedTask",
         "verify_task_from_body",
-        "evaluate",
         "authorize",
         "require_scope",
         "validate_requested_path",
+        "validate_scope",
     },
     "agent_loop.intake.freshness": {
         "MonotonicClock",
@@ -109,15 +128,21 @@ REQUIRED_PUBLIC_NAMES = {
         "AuthorizationWindow",
         "Watchdog",
         "remaining_from_receiver_start",
-        "issue_capability",
-        "accept",
-        "should_accept_late_result",
+        "window_is_valid",
+        "window_remaining",
+        "capability_deadline",
+        "result_is_timely",
         "RoundVerification",
+        "RoundToken",
         "run_round",
         "MAX_VALIDITY_S",
         "MAX_REVALIDATE_AFTER_S",
     },
-    "agent_loop.intake.normalize": {"normalize_manual_issue"},
+    "agent_loop.intake.normalize": {
+        "prepare_manual_task",
+        "render_manual_issue_body",
+        "PreparedManualTask",
+    },
 }
 
 #: Modules that would mean the intake core is not offline.
@@ -162,6 +187,30 @@ class PublicApiTest(unittest.TestCase):
         values = [member.value for member in IntakeReason]
         self.assertEqual(len(values), len(set(values)))
 
+    def test_no_public_caller_revision_gate(self) -> None:
+        import agent_loop.intake.authorization as authorization_module
+
+        self.assertNotIn("evaluate", authorization_module.__all__)
+        self.assertFalse(hasattr(authorization_module, "evaluate"))
+        self.assertNotIn("evaluate", intake.__all__)
+        parameters = inspect.signature(authorize).parameters
+        self.assertNotIn("ledger_head_revision", parameters)
+
+    def test_no_module_level_window_or_timestamp_authority(self) -> None:
+        import agent_loop.intake.freshness as freshness_module
+
+        for name in (
+            "issue_capability",
+            "accept",
+            "should_accept_late_result",
+            "is_valid",
+            "remaining",
+        ):
+            self.assertFalse(
+                hasattr(freshness_module, name),
+                msg=f"authority-bearing free function {name} still exported",
+            )
+
 
 class DataTypeShapeTest(unittest.TestCase):
     def test_parsed_envelope_fields(self) -> None:
@@ -170,7 +219,14 @@ class DataTypeShapeTest(unittest.TestCase):
 
     def test_fingerprint_fields(self) -> None:
         fields = {field.name for field in dataclasses.fields(HistoryFingerprint)}
-        expected = {"body_sha256", "created_at", "last_edited_at", "edit_ids", "deleted_flags", "fingerprint_sha256"}
+        expected = {
+            "body_sha256",
+            "created_at",
+            "last_edited_at",
+            "edit_ids",
+            "deleted_flags",
+            "fingerprint_sha256",
+        }
         self.assertEqual(expected - fields, set())
 
     def test_issue_history_read_fields(self) -> None:
@@ -184,6 +240,19 @@ class DataTypeShapeTest(unittest.TestCase):
             "last_edited_at",
             "includes_created_edit",
             "page_count",
+            "total_count",
+        }
+        self.assertEqual(expected - fields, set())
+
+    def test_page_boundary_carries_created_at_and_typed_ids(self) -> None:
+        fields = {field.name for field in dataclasses.fields(PageBoundary)}
+        expected = {
+            "created_at",
+            "repo_id",
+            "issue_number",
+            "has_next_page",
+            "node_id",
+            "edit_count",
             "total_count",
         }
         self.assertEqual(expected - fields, set())
@@ -233,7 +302,6 @@ class DataTypeShapeTest(unittest.TestCase):
         evidence = make_run_evidence(display_title="totally different title")
         self.assertEqual(evidence.display_title, "totally different title")
 
-
     def test_edit_record_requires_deletion_flag(self) -> None:
         fields = {field.name for field in dataclasses.fields(EditRecord)}
         self.assertIn("deleted", fields)
@@ -253,23 +321,41 @@ class DataTypeShapeTest(unittest.TestCase):
         }
         self.assertEqual(expected - fields, set())
 
-    def test_round_verification_fields(self) -> None:
-        fields = {field.name for field in dataclasses.fields(RoundVerification)}
-        expected = {
-            "round_id",
-            "started_at",
-            "completed_at",
-            "reader_reads",
-            "fingerprint",
-            "authorization_revision",
-            "decision",
-        }
-        self.assertEqual(expected - fields, set())
+    def test_verified_task_and_provenance_are_not_dataclasses(self) -> None:
+        from agent_loop.intake.authorization import VerifiedTask
+
+        self.assertFalse(dataclasses.is_dataclass(VerifiedTask))
+        self.assertFalse(dataclasses.is_dataclass(ScannerProvenance))
+        self.assertFalse(dataclasses.is_dataclass(RoundVerification))
+
+    def test_round_verification_cannot_be_constructed(self) -> None:
+        self.assertEqual(RoundVerification.__slots__, ("_fields",))
+        with self.assertRaises(TypeError):
+            RoundVerification()  # type: ignore[call-arg]
 
     def test_authorization_window_fields(self) -> None:
         fields = {field.name for field in dataclasses.fields(AuthorizationWindow)}
-        expected = {"round_id", "started_at", "valid_until", "fingerprint_sha256", "authorization_revision"}
+        expected = {
+            "round_id",
+            "started_at",
+            "valid_until",
+            "fingerprint_sha256",
+            "authorization_revision",
+        }
         self.assertEqual(expected - fields, set())
+
+    def test_round_token_fields(self) -> None:
+        fields = {field.name for field in dataclasses.fields(RoundToken)}
+        self.assertEqual({"round_id", "started_at", "tracker_nonce"} - fields, set())
+
+    def test_prepared_manual_task_fields(self) -> None:
+        fields = {field.name for field in dataclasses.fields(PreparedManualTask)}
+        self.assertEqual({"task", "body"} - fields, set())
+
+    def test_issue_metadata_carries_author_and_state(self) -> None:
+        meta = make_issue_metadata()
+        self.assertEqual(meta.state, "open")
+        self.assertEqual(meta.author.actor_id, 9001)
 
 
 class DecisionCanaryTest(unittest.TestCase):
@@ -279,37 +365,24 @@ class DecisionCanaryTest(unittest.TestCase):
         canary = "CANARY-8bd2e607"
         trusted = make_trusted_config()
         verified, fingerprint = make_bundle(trusted=trusted)
-        record = make_authorized_record_for(verified, fingerprint)
-        decision = evaluate(
-            record,
-            verified,
-            fingerprint,
-            0.0,
+        record = make_authorization_record(
+            fingerprint=fingerprint, task_id=verified.task_id
+        )
+        ledger = MemoryLedger()
+        ledger.append(record, None)
+        decision = authorize(
+            ledger,
+            verified=verified,
+            fingerprint=fingerprint,
+            issue_meta=make_issue_metadata(),
             trusted=trusted,
-            ledger_head_revision=1,
+            now=0.0,
             paths=[f"scripts/{canary}.py"],
         )
         self.assertFalse(decision.ok)
         self.assertNotIn(canary, decision.detail)
         self.assertNotIn(canary, repr(decision))
         self.assertNotIn(canary, str(decision.require_ok.__self__.detail))
-
-
-def make_authorized_record_for(verified, fingerprint):
-    from agent_loop.intake.authorization import AuthorizationRecord
-
-    return AuthorizationRecord(
-        repo_id=4242,
-        issue_number=fingerprint.issue_number,
-        task_id=verified.task_id,
-        body_sha256=fingerprint.body_sha256,
-        edit_ids=tuple(fingerprint.edit_ids),
-        actor_id=9001,
-        policy_revision=3,
-        authorization_revision=1,
-        scope=("src/agent_loop/intake",),
-        issued_at=0.0,
-    )
 
 
 class OfflineImportTest(unittest.TestCase):

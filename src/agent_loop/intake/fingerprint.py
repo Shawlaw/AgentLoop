@@ -1,4 +1,4 @@
-"""Authoritative Issue history fingerprints from a double full read (A02).
+"""Authoritative Issue history fingerprints from a double full read (A02, R3).
 
 Threat boundary
 ---------------
@@ -12,19 +12,37 @@ authoritative source) and is checked for internal consistency before it is
 allowed to become a fingerprint:
 
 * both complete, paginated reads must agree exactly;
-* each page boundary must carry the same node identity, body digest, edit time
-  and connection counts as the read itself, and the cursor chain must reach the
-  last page;
+* each page boundary must carry the same node identity (typed integer
+  repository/Issue IDs), creation time, body digest, edit time and connection
+  counts as the read itself, and the cursor chain must reach the last page,
+  advance and never repeat/stall;
+* continuation pages must contain edits (an empty continuation page proves
+  nothing about progress), and an empty history has exactly one page;
 * edit IDs must be unique and the count must equal ``totalCount``;
 * ``lastEditedAt`` must align with the last edit, ``includesCreatedEdit`` and
   the created edit must align with ``createdAt``;
 * deleted/hidden edits, truncated or missing pages, permission errors and
-  drifting reads are rejections, never a downgrade to "trust the body".
+  drifting reads are rejections, never a downgrade to "trust the body";
 * previously recorded history (from the authorization ledger) must be an
   ordered prefix of the new read; a rewritten prefix is ``HISTORY_DRIFT``.
 
-Reauthorization is required whenever the fingerprint changes, including when the
-body bytes revert to their previous value.
+The first observation is *frozen* (mutable collections copied to tuples) and its
+comparison key is captured **before** the second read, so a reader that recycles
+a mutable buffer cannot make two observations compare equal, and the data used
+to build the fingerprint cannot be changed afterwards.
+
+Reader failures are classified conservatively and reported with fixed
+diagnostics only:
+
+* ``EDIT_HISTORY_UNAVAILABLE`` -- explicitly transient (timeout / connection
+  loss / rate limit); a bounded retry is allowed and the freshness pipeline may
+  keep the previous window unrenewed;
+* ``EDIT_HISTORY_FORBIDDEN`` -- permission loss; never retried;
+* ``EDIT_HISTORY_INCONSISTENT`` -- malformed or untrusted reader behaviour;
+  never retried.
+
+A drift observed on any attempt is preserved even if a later attempt fails
+transiently: the final result is ``HISTORY_DRIFT``.
 """
 
 from __future__ import annotations
@@ -33,7 +51,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import Any, Final, Mapping, Protocol, runtime_checkable
 
 from .errors import IntakeError, IntakeReason
 from .strictjson import canonical_json_bytes, sha256_hex
@@ -61,6 +79,15 @@ _EDIT_ID_RE = re.compile(r"^[!-~]{1,128}$")
 _NODE_ID_RE = re.compile(r"^[!-~]{1,256}$")
 _CURSOR_RE = re.compile(r"^[!-~]{1,512}$")
 
+#: Fixed diagnostic identifiers for reader failures.  The reader never controls
+#: the text that reaches an ``IntakeError`` or a ``RoundOutcome``.
+_READER_REASON_DETAILS: Final[Mapping[IntakeReason, str]] = {
+    IntakeReason.EDIT_HISTORY_UNAVAILABLE: "reader_transient",
+    IntakeReason.EDIT_HISTORY_FORBIDDEN: "reader_forbidden",
+    IntakeReason.EDIT_HISTORY_INCONSISTENT: "reader_inconsistent",
+    IntakeReason.HISTORY_DRIFT: "reader_drift",
+}
+
 
 @dataclass(frozen=True)
 class EditRecord:
@@ -78,11 +105,13 @@ class EditRecord:
 
 @dataclass(frozen=True)
 class PageBoundary:
-    """Per-page identity, digest, timing and connection counts.
+    """Per-page identity, creation time, digest, timing and connection counts.
 
     The boundary is what makes a truncated or spliced pagination detectable:
-    every page repeats the node identity plus the current body digest and edit
-    timing, so a page from another version of the Issue cannot be merged in.
+    every page repeats the node identity, the Issue creation time, the current
+    body digest and edit timing, so a page from another version of the Issue
+    cannot be merged in.  Repository/Issue IDs are typed integers (a ``bool``
+    that equals ``1`` is rejected).
     """
 
     page_index: int
@@ -92,6 +121,7 @@ class PageBoundary:
     node_id: str
     repo_id: int
     issue_number: int
+    created_at: str
     body_sha256: str
     last_edited_at: str | None
     edit_count: int
@@ -160,6 +190,7 @@ class IssueHistoryRead:
                     "node_id": page.node_id,
                     "repo_id": page.repo_id,
                     "issue_number": page.issue_number,
+                    "created_at": page.created_at,
                     "body_sha256": page.body_sha256,
                     "last_edited_at": page.last_edited_at,
                     "edit_count": page.edit_count,
@@ -181,9 +212,10 @@ class IssueHistoryRead:
 class HistoryReader(Protocol):
     """Transport abstraction for the authoritative ``Issue`` history read.
 
-    Implementations may raise any exception for transport/permission failures;
-    :func:`read_consensus` converts them to ``EDIT_HISTORY_UNAVAILABLE`` and
-    never treats an exception as "no edits".
+    Implementations may raise ``PermissionError`` (permission loss, never
+    retried), ``TimeoutError``/``ConnectionError`` (transient, bounded retry) or
+    an :class:`IntakeError` carrying one of the edit-history reasons.  Any other
+    exception is treated as untrusted reader behaviour.
     """
 
     def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead: ...
@@ -321,6 +353,9 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
         raise _inconsistent("page_count_mismatch")
     if len(read.edits) != total_count:
         raise _inconsistent("edit_count_mismatch")
+    if total_count == 0 and page_count != 1:
+        # An empty history is a single empty page; extra empty pages are noise.
+        raise _inconsistent("empty_history_pages")
     last_edited = (
         None
         if read.last_edited_at is None
@@ -339,15 +374,25 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
             raise _inconsistent("page_index")
         if page.node_id != read.node_id:
             raise _inconsistent("page_node_id")
+        _require_int(page.repo_id, "page_repo_id", minimum=1)
+        _require_int(page.issue_number, "page_issue_number", minimum=1)
         if page.repo_id != read.repo_id:
-            raise _inconsistent("page_repo_id")
+            raise _inconsistent("page_repo_id_mismatch")
         if page.issue_number != read.issue_number:
-            raise _inconsistent("page_issue_number")
+            raise _inconsistent("page_issue_number_mismatch")
+        page_created = parse_utc_timestamp(page.created_at, detail="page_created_at")
+        if page_created != created:
+            raise _inconsistent("page_created_at")
         if page.body_sha256 != read.body_sha256:
             raise _inconsistent("page_body_digest")
         if _require_int(page.total_count, "page_total_count") != total_count:
             raise _inconsistent("page_total_count_mismatch")
-        page_edit_total += _require_int(page.edit_count, "page_edit_count")
+        page_edits = _require_int(page.edit_count, "page_edit_count")
+        if total_count > 0 and page_edits == 0:
+            # An empty page (including an empty continuation page) proves no
+            # progress through a non-empty connection.
+            raise _inconsistent("page_empty")
+        page_edit_total += page_edits
         if _page_last_edited(page) != last_edited:
             raise _inconsistent("page_last_edited_at")
 
@@ -470,24 +515,32 @@ def _build_fingerprint(read: IssueHistoryRead) -> HistoryFingerprint:
 
 def _freeze_read(read: IssueHistoryRead) -> IssueHistoryRead:
     """Copy mutable collections into tuples so a reused reader buffer cannot
-    change an observation that has already been recorded."""
+    change an observation that has already been validated."""
 
     return replace(read, pages=tuple(read.pages), edits=tuple(read.edits))
 
 
 def _read_once(reader: HistoryReader, expected: HistoryExpectation) -> IssueHistoryRead:
+    """Perform one validated read, classifying and sanitizing reader failures."""
+
     try:
         read = reader.read(expected.repo_full_name, expected.issue_number)
-    except IntakeError:
-        raise
-    except Exception as exc:
-        raise IntakeError(
-            IntakeReason.EDIT_HISTORY_UNAVAILABLE, f"reader_{type(exc).__name__}"
-        ) from None
+    except IntakeError as exc:
+        # Re-raise only with a fixed diagnostic identifier; the reader's detail
+        # text never reaches a caller, an outcome or an exception message.
+        if exc.reason in _READER_REASON_DETAILS:
+            raise IntakeError(exc.reason, _READER_REASON_DETAILS[exc.reason]) from None
+        raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "reader_error") from None
+    except PermissionError:
+        raise IntakeError(IntakeReason.EDIT_HISTORY_FORBIDDEN, "reader_permission") from None
+    except (TimeoutError, ConnectionError):
+        raise IntakeError(IntakeReason.EDIT_HISTORY_UNAVAILABLE, "reader_timeout") from None
+    except Exception:
+        raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "reader_error") from None
     if not isinstance(read, IssueHistoryRead):
-        raise IntakeError(IntakeReason.EDIT_HISTORY_UNAVAILABLE, "reader_result_type")
+        raise _inconsistent("reader_result_type")
     _validate_read(read, expected)
-    return _freeze_read(read)
+    return read
 
 
 def read_consensus(
@@ -498,35 +551,38 @@ def read_consensus(
     """Perform two full reads per attempt and return the agreed fingerprint.
 
     ``max_attempts`` counts *complete double reads*: each attempt reads the full
-    paginated history twice.  Drifting reads and transient unavailability are
-    re-read up to that bound and then rejected (``HISTORY_DRIFT`` /
-    ``EDIT_HISTORY_UNAVAILABLE``).  Structural inconsistency (truncated pages,
-    deleted edits, mismatched counts) is rejected immediately - re-reading
-    cannot make untrustworthy history trustworthy.
+    paginated history twice.  Only explicitly transient failures are retried.
+    A disagreement between the two reads is ``HISTORY_DRIFT`` and raises
+    immediately (it is never retried, and no later transient error can downgrade
+    it); malformed history and permission loss are rejected immediately too.
 
-    The first read is validated and snapshotted into immutable tuples, and its
-    comparison key is captured, *before* the reader is invoked a second time, so
-    a reader that recycles a mutable list cannot make two different
-    observations compare equal.
+    The first read is validated, its comparison key captured and its collections
+    frozen into tuples before the reader is invoked a second time: a reader that
+    recycles a mutable buffer can neither make two different observations
+    compare equal nor mutate the data used to build the agreed fingerprint.
     """
 
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
 
-    last_error: IntakeError | None = None
+    last_transient: IntakeError | None = None
     for _attempt in range(max_attempts):
         try:
             first = _read_once(reader, expected)
             first_key = first.structural_key()
+            first_snapshot = _freeze_read(first)
             second = _read_once(reader, expected)
         except IntakeError as exc:
             if exc.reason is IntakeReason.EDIT_HISTORY_UNAVAILABLE:
-                last_error = exc
+                last_transient = exc
                 continue
             raise
-        if first_key == second.structural_key():
-            return _build_fingerprint(first)
-        last_error = IntakeError(IntakeReason.HISTORY_DRIFT, "read_mismatch")
-    raise last_error if last_error is not None else IntakeError(
-        IntakeReason.EDIT_HISTORY_UNAVAILABLE, "no_attempts"
+        if first_key != second.structural_key():
+            # An observed change invalidates immediately; retrying would let a
+            # later consistent read of the *new* version hide it, and no
+            # transient failure may ever downgrade it.
+            raise IntakeError(IntakeReason.HISTORY_DRIFT, "read_mismatch")
+        return _build_fingerprint(first_snapshot)
+    raise last_transient if last_transient is not None else IntakeError(
+        IntakeReason.EDIT_HISTORY_UNAVAILABLE, "reader_transient"
     )

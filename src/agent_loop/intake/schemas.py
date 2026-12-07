@@ -157,7 +157,11 @@ def _check_host_port(host_port: str) -> bool:
 
 
 def _check_port(port: str) -> bool:
-    if not port or not port.isdigit() or len(port) > 5:
+    # URI grammar allows ASCII digits only: ``str.isdigit`` would also accept
+    # Unicode decimal digits such as ``٣``.
+    if not port or len(port) > 5:
+        return False
+    if any(char not in "0123456789" for char in port):
         return False
     return int(port) <= 65535
 
@@ -179,6 +183,13 @@ def _check_uri(value: object) -> bool:
         return True
     if not value or len(value) > 2048:
         return False
+    # Inspect the *original* string: ``urlsplit`` strips leading C0 controls and
+    # spaces (WHATWG URL parsing), so a malformed URI could otherwise lose the
+    # illegal characters before any component check runs.
+    for char in value:
+        code = ord(char)
+        if code <= 0x20 or code >= 0x7F:
+            return False
     try:
         parts = urlsplit(value)
     except ValueError:
@@ -265,45 +276,60 @@ def _parse_checksums(text: str) -> dict[str, str]:
         name = name.lstrip("*")
         if not _SHA256_RE.match(digest):
             raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksums_malformed")
+        if name in entries:
+            # A duplicate entry is ambiguous about which digest is pinned.
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksums_duplicate")
         entries[name] = digest
     return entries
 
 
-def verify_contract_integrity(contract_dir: Path | str | None = None) -> tuple[str, ...]:
-    """Verify the three schema files against the pinned ``SHA256SUMS``.
+def _read_verified_sources(directory: Path) -> dict[str, bytes]:
+    """Read each schema exactly once and checksum the exact bytes returned.
 
-    Returns the verified file names.  A missing checksum file is treated as
-    "cannot prove the snapshot" (``SCHEMA_UNAVAILABLE``); a digest mismatch is
-    ``SCHEMA_INVALID``.  Both are fail-closed.
+    The same bytes are later parsed by :func:`load_contract_schemas`, so the
+    validator can never consume content that differs from the checksummed
+    snapshot (no verify-then-reopen window).
     """
 
-    directory = Path(contract_dir) if contract_dir is not None else contract_dir_default()
     checksums_path = directory / _CHECKSUMS_NAME
     if not directory.is_dir():
         raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "contract_dir_missing")
     if not checksums_path.is_file():
         raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "checksums_missing")
     try:
-        text = checksums_path.read_text(encoding="utf-8", errors="strict")
+        checksums_text = checksums_path.read_text(encoding="utf-8", errors="strict")
     except (OSError, UnicodeDecodeError):
         raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "checksums_unreadable") from None
-    entries = _parse_checksums(text)
-    verified: list[str] = []
+    entries = _parse_checksums(checksums_text)
+    sources: dict[str, bytes] = {}
     for file_name in SCHEMA_FILES.values():
         expected = entries.get(file_name)
-        path = directory / file_name
         if expected is None:
             raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksum_absent")
+        path = directory / file_name
         if not path.is_file():
             raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_missing")
         try:
-            actual = sha256_hex(path.read_bytes())
+            raw = path.read_bytes()
         except OSError:
             raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_unreadable") from None
-        if actual != expected:
+        if sha256_hex(raw) != expected:
             raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksum_mismatch")
-        verified.append(file_name)
-    return tuple(verified)
+        sources[file_name] = raw
+    return sources
+
+
+def verify_contract_integrity(contract_dir: Path | str | None = None) -> tuple[str, ...]:
+    """Verify the three schema files against the pinned ``SHA256SUMS``.
+
+    Returns the verified file names.  A missing checksum file is treated as
+    "cannot prove the snapshot" (``SCHEMA_UNAVAILABLE``); a digest mismatch or
+    duplicate manifest entry is ``SCHEMA_INVALID``.  Both are fail-closed.
+    """
+
+    directory = Path(contract_dir) if contract_dir is not None else contract_dir_default()
+    _read_verified_sources(directory)
+    return tuple(SCHEMA_FILES.values())
 
 
 def _collect_formats(value: Any, found: set[str]) -> None:
@@ -327,14 +353,10 @@ def load_contract_schemas(contract_dir: Path | str | None = None) -> ContractSch
     """
 
     directory = Path(contract_dir) if contract_dir is not None else contract_dir_default()
-    verify_contract_integrity(directory)
+    sources = _read_verified_sources(directory)
     loaded: dict[str, Mapping[str, Any]] = {}
     for kind, file_name in SCHEMA_FILES.items():
-        path = directory / file_name
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_unreadable") from None
+        raw = sources[file_name]
         try:
             schema = loads_strict(raw)
         except IntakeError:

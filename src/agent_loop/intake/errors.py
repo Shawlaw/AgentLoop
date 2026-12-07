@@ -104,6 +104,7 @@ class IntakeReason(str, Enum):
 
     # --- edit history ----------------------------------------------------
     EDIT_HISTORY_UNAVAILABLE = "EDIT_HISTORY_UNAVAILABLE"
+    EDIT_HISTORY_FORBIDDEN = "EDIT_HISTORY_FORBIDDEN"
     EDIT_HISTORY_INCONSISTENT = "EDIT_HISTORY_INCONSISTENT"
     HISTORY_DRIFT = "HISTORY_DRIFT"
 

@@ -40,7 +40,6 @@ from agent_loop.intake.identity import (
     UpstreamAllowance,
     validate_scanner_provenance,
 )
-from agent_loop.intake.normalize import ManualIssueMeta
 from agent_loop.intake.strictjson import sha256_hex
 from agent_loop.intake.taskid import compute_maintainer_task_id, expected_upstream_task_id
 
@@ -243,6 +242,7 @@ def make_pages(
     node_id: str,
     repo_id: int,
     issue_number: int,
+    created_at: str,
     body_sha256: str,
     last_edited_at: str | None,
 ) -> tuple[PageBoundary, ...]:
@@ -258,6 +258,7 @@ def make_pages(
                 node_id=node_id,
                 repo_id=repo_id,
                 issue_number=issue_number,
+                created_at=created_at,
                 body_sha256=body_sha256,
                 last_edited_at=last_edited_at,
                 edit_count=count,
@@ -292,6 +293,7 @@ def make_read(
         node_id=node_id,
         repo_id=repo_id,
         issue_number=issue_number,
+        created_at=created,
         body_sha256=digest_value,
         last_edited_at=last_edited,
     )
@@ -567,21 +569,95 @@ def make_scanner_provenance_for(
 # ---------------------------------------------------------------------------
 
 
-def make_manual_meta(
+def make_prepared_manual(
     *,
-    body: bytes | str | None = None,
-    issue: IssueMetadata | None = None,
+    issue_meta: IssueMetadata | None = None,
+    trusted: TrustedConfig | None = None,
+    scope: Sequence[str] = DEFAULT_SCOPE,
+    title: object = "Add synthetic endpoint",
+    requirements: object = ("Add the endpoint in src/agent_loop/intake/extra.py",),
+    acceptance: object = ("Tests cover the endpoint in tests/a02",),
     task_type: str = "feature",
     priority_hint: str = "P2",
-    **issue_kwargs: Any,
-) -> ManualIssueMeta:
-    issue_obj = issue if issue is not None else make_issue_metadata(**issue_kwargs)
-    body_bytes = manual_body() if body is None else (body.encode("utf-8") if isinstance(body, str) else body)
-    return ManualIssueMeta(
-        issue=issue_obj,
-        body_sha256=digest(body_bytes),
+):
+    """Return a PreparedManualTask for the synthetic maintainer Issue."""
+
+    from agent_loop.intake.normalize import prepare_manual_task
+
+    return prepare_manual_task(
+        issue_meta=issue_meta if issue_meta is not None else make_issue_metadata(),
+        trusted=trusted if trusted is not None else make_trusted_config(),
+        authorization_scope=scope,
+        title=title,
+        requirements=requirements,
+        acceptance=acceptance,
         task_type=task_type,
         priority_hint=priority_hint,
+    )
+
+
+def verify_manual_body(
+    body: bytes | str,
+    *,
+    trusted: TrustedConfig | None = None,
+    issue_number: int = ISSUE_NUMBER,
+    edit_count: int = 2,
+) -> tuple[VerifiedTask, HistoryFingerprint]:
+    """Derive a VerifiedTask + matching fingerprint from a rendered body."""
+
+    config = trusted if trusted is not None else make_trusted_config()
+    body_bytes = body.encode("utf-8") if isinstance(body, str) else body
+    read = make_edited_read(edit_count, body=body_bytes, issue_number=issue_number)
+    fingerprint = fingerprint_for(read)
+    return verify_task_from_body(body_bytes, fingerprint, config), fingerprint
+
+
+def make_manual_authorization_record(
+    *,
+    prepared=None,
+    fingerprint: HistoryFingerprint | None = None,
+    issue_meta: IssueMetadata | None = None,
+    trusted: TrustedConfig | None = None,
+    scope: Sequence[str] = DEFAULT_SCOPE,
+    actor_id: int = MAINTAINER_ACTOR_ID,
+    policy_revision: int | None = None,
+    authorization_revision: int = 1,
+    issued_at: float = 0.0,
+    revoked_at: float | None = None,
+    task_id: str | None = None,
+    body_sha256: str | None = None,
+    edit_ids: Sequence[str] | None = None,
+) -> AuthorizationRecord:
+    """Approval record for a prepared manual Issue (maintainer task ID)."""
+
+    meta = issue_meta if issue_meta is not None else make_issue_metadata()
+    cfg = trusted if trusted is not None else make_trusted_config()
+    prepared_obj = prepared if prepared is not None else make_prepared_manual(
+        issue_meta=meta, trusted=cfg, scope=scope
+    )
+    resolved_task_id = task_id if task_id is not None else prepared_obj.task["task_id"]
+    default_body = (
+        fingerprint.body_sha256 if fingerprint is not None else digest(prepared_obj.body)
+    )
+    resolved_body = body_sha256 if body_sha256 is not None else default_body
+    if edit_ids is not None:
+        resolved_edits = tuple(edit_ids)
+    elif fingerprint is not None:
+        resolved_edits = tuple(fingerprint.edit_ids)
+    else:
+        resolved_edits = ()
+    return AuthorizationRecord(
+        repo_id=cfg.repo_id,
+        issue_number=meta.issue_number,
+        task_id=resolved_task_id,
+        body_sha256=resolved_body,
+        edit_ids=resolved_edits,
+        actor_id=actor_id,
+        policy_revision=cfg.policy_revision if policy_revision is None else policy_revision,
+        authorization_revision=authorization_revision,
+        scope=tuple(scope),
+        issued_at=issued_at,
+        revoked_at=revoked_at,
     )
 
 
@@ -610,40 +686,6 @@ def make_authorization_record(
         edit_ids=tuple(bound.edit_ids) if edit_ids is None else tuple(edit_ids),
         actor_id=actor_id,
         policy_revision=policy_revision,
-        authorization_revision=authorization_revision,
-        scope=tuple(scope),
-        issued_at=issued_at,
-        revoked_at=revoked_at,
-    )
-
-
-def make_manual_authorization_record(
-    *,
-    meta: ManualIssueMeta | None = None,
-    trusted: TrustedConfig | None = None,
-    scope: Sequence[str] = DEFAULT_SCOPE,
-    actor_id: int = MAINTAINER_ACTOR_ID,
-    policy_revision: int | None = None,
-    authorization_revision: int = 1,
-    issued_at: float = 0.0,
-    revoked_at: float | None = None,
-    task_id: str | None = None,
-    body_sha256: str | None = None,
-) -> AuthorizationRecord:
-    """Approval record for a manual Issue (maintainer task ID, no edit version)."""
-
-    meta_obj = meta if meta is not None else make_manual_meta()
-    cfg = trusted if trusted is not None else make_trusted_config()
-    return AuthorizationRecord(
-        repo_id=cfg.repo_id,
-        issue_number=meta_obj.issue.issue_number,
-        task_id=task_id
-        if task_id is not None
-        else compute_maintainer_task_id(cfg.repo_id, meta_obj.issue.issue_number),
-        body_sha256=meta_obj.body_sha256 if body_sha256 is None else body_sha256,
-        edit_ids=(),
-        actor_id=actor_id,
-        policy_revision=cfg.policy_revision if policy_revision is None else policy_revision,
         authorization_revision=authorization_revision,
         scope=tuple(scope),
         issued_at=issued_at,

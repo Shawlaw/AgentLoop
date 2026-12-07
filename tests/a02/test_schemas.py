@@ -321,3 +321,126 @@ class _copied_contracts:
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class UriRawValidationTest(unittest.TestCase):
+    """A02-12: the original URI string is validated before urlsplit."""
+
+    def _check(self, value: str) -> bool:
+        from agent_loop.intake.schemas import _check_uri
+
+        return _check_uri(value)
+
+    def test_control_and_whitespace_prefix_rejected(self) -> None:
+        for value in (
+            "\x00https://example.com/x",
+            "\x01https://example.com/x",
+            " https://example.com/x",
+            "\thttps://example.com/x",
+            "\nhttps://example.com/x",
+            "https://example.com/x\n",
+            "https://example.com/x\x00",
+        ):
+            with self.subTest(value=repr(value)):
+                self.assertFalse(self._check(value))
+
+    def test_unicode_digit_port_rejected(self) -> None:
+        for value in (
+            "https://example.com:\u0661\u0662\u0663/x",
+            "https://example.com:１２/x",
+            "https://example.com:1\u0662/x",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(self._check(value))
+
+    def test_ascii_port_still_accepted(self) -> None:
+        self.assertTrue(self._check("https://example.com:443/x"))
+        self.assertTrue(self._check("https://example.com:0/x"))
+        self.assertTrue(self._check("https://example.com:65535/x"))
+
+    def test_port_component_accepts_ascii_digits_only(self) -> None:
+        from agent_loop.intake.schemas import _check_port
+
+        for port in ("0", "80", "443", "65535"):
+            with self.subTest(port=port):
+                self.assertTrue(_check_port(port))
+        for port in (
+            "",
+            "65536",
+            "999999",
+            "١٢٣",
+            "１２",
+            "-1",
+            "+80",
+            " 80",
+            "80 ",
+            "80a",
+        ):
+            with self.subTest(port=port):
+                self.assertFalse(_check_port(port))
+
+    def test_non_ascii_rejected(self) -> None:
+        self.assertFalse(self._check("https://example.com/\u00e9"))
+        self.assertFalse(self._check("https://例え.example.com/x"))
+
+
+class ManifestIntegrityTest(unittest.TestCase):
+    """A02-14: loaders read each schema once and reject ambiguous manifests."""
+
+    def test_schemas_are_read_exactly_once(self) -> None:
+        import pathlib
+        from unittest import mock
+
+        from agent_loop.intake import schemas as schemas_module
+
+        real_read_bytes = pathlib.Path.read_bytes
+        counts: dict[str, int] = {}
+
+        def counting_read_bytes(self):  # noqa: ANN001, ANN202
+            counts[self.name] = counts.get(self.name, 0) + 1
+            return real_read_bytes(self)
+
+        with mock.patch.object(pathlib.Path, "read_bytes", counting_read_bytes):
+            schemas_module.load_contract_schemas()
+        for name in schemas_module.SCHEMA_FILES.values():
+            self.assertEqual(counts.get(name), 1, msg=name)
+
+    def test_duplicate_manifest_entry_rejected(self) -> None:
+        import pathlib
+        import shutil
+        import tempfile
+
+        from agent_loop.intake import schemas as schemas_module
+
+        source = schemas_module.contract_dir_default()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp)
+            for name in list(schemas_module.SCHEMA_FILES.values()) + ["SHA256SUMS"]:
+                shutil.copy2(source / name, target / name)
+            manifest = (target / "SHA256SUMS").read_text(encoding="utf-8")
+            first_line = manifest.splitlines()[0]
+            (target / "SHA256SUMS").write_text(manifest + first_line + "\n", encoding="utf-8")
+            with expect_reason(IntakeReason.SCHEMA_INVALID):
+                schemas_module.verify_contract_integrity(target)
+            with expect_reason(IntakeReason.SCHEMA_INVALID):
+                schemas_module.load_contract_schemas(target)
+
+    def test_duplicate_manifest_with_other_digest_rejected(self) -> None:
+        import pathlib
+        import shutil
+        import tempfile
+
+        from agent_loop.intake import schemas as schemas_module
+
+        source = schemas_module.contract_dir_default()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp)
+            for name in list(schemas_module.SCHEMA_FILES.values()) + ["SHA256SUMS"]:
+                shutil.copy2(source / name, target / name)
+            manifest = (target / "SHA256SUMS").read_text(encoding="utf-8")
+            first_name = manifest.splitlines()[0].split()[-1]
+            (target / "SHA256SUMS").write_text(
+                manifest + f"{'0' * 64}  {first_name}\n", encoding="utf-8"
+            )
+            with expect_reason(IntakeReason.SCHEMA_INVALID):
+                schemas_module.verify_contract_integrity(target)

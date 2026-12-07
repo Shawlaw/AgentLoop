@@ -50,13 +50,13 @@ MAX_BODY_BYTES: Final[int] = 65_536
 
 _UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
 
-# Candidate scanner is deliberately permissive and case-insensitive: it exists
-# to *detect* variants (spacing, case, version) so the parser can reject them
-# explicitly instead of silently treating a second envelope as display text.
-_MARKER_CANDIDATE_RE = re.compile(
-    r"<!--\s*(/?)\s*issue-task(?:\s*:\s*([^\s<>]+))?\s*-->",
-    re.IGNORECASE,
-)
+#: The reserved marker name.  Every HTML comment that mentions this name is
+#: reserved for the envelope grammar: a malformed one is a rejection, never
+#: display text.
+_RESERVED_NAME: Final[str] = "issue-task"
+
+# Canonical spacing with an arbitrary version token, e.g. ``<!-- issue-task:v2 -->``.
+_OPEN_VERSIONED_RE = re.compile(r"^<!-- issue-task:([^\s<>]+) -->$")
 
 _FENCE_OPEN: Final[str] = "```json"
 _FENCE_CLOSE: Final[str] = "```"
@@ -127,29 +127,58 @@ def _extract_payload_text(region: str) -> str:
     return payload_text
 
 
-def _scan_markers(text: str) -> tuple[list[re.Match[str]], list[re.Match[str]]]:
-    """Reject every non-canonical marker, then split canonical opens/closes.
+def _iter_reserved_comments(text: str) -> list[tuple[str, bool, int, int]]:
+    """Return ``(raw_comment, terminated, start, end)`` for reserved-name comments.
 
-    A case or spacing variant anywhere in the body is an ``ENVELOPE_INVALID``
-    rejection even when a well-formed envelope is also present: otherwise the
-    variant would be silently demoted to display text.
+    The reserved *name* is matched before any spelling or version grammar, so
+    marker-like comments with extra tokens, unusual spacing or a missing closing
+    ``-->`` are all detected instead of being demoted to display text.
     """
 
-    openings: list[re.Match[str]] = []
-    closings: list[re.Match[str]] = []
-    for candidate in _MARKER_CANDIDATE_RE.finditer(text):
-        spelling = candidate.group(0)
-        is_close = candidate.group(1) == "/"
-        if spelling not in {OPEN_MARKER, CLOSE_MARKER}:
-            if not is_close and candidate.group(2) is not None and candidate.group(2).lower() != "v1":
-                # Unknown envelope version (the version value itself is never
-                # interpolated into the diagnostic).
+    found: list[tuple[str, bool, int, int]] = []
+    position = 0
+    while True:
+        start = text.find("<!--", position)
+        if start < 0:
+            return found
+        end = text.find("-->", start + 4)
+        if end < 0:
+            body = text[start + 4:]
+            if _RESERVED_NAME in body.lower():
+                found.append((text[start:], False, start, len(text)))
+            return found
+        raw = text[start:end + 3]
+        body = text[start + 4:end]
+        if _RESERVED_NAME in body.lower():
+            found.append((raw, True, start, end + 3))
+        position = end + 3
+
+
+def _scan_markers(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Locate canonical markers; every reserved-name comment must be canonical.
+
+    Returns the ``(start, end)`` spans of canonical open and close markers.  Any
+    comment that names the reserved marker but is not exactly the canonical
+    open/close spelling is rejected: case or spacing variants and malformed
+    syntax are ``ENVELOPE_INVALID``, while a canonically shaped open marker with
+    another version is ``SCHEMA_UNKNOWN_VERSION`` (the version value is never
+    interpolated).
+    """
+
+    openings: list[tuple[int, int]] = []
+    closings: list[tuple[int, int]] = []
+    for raw, terminated, start, end in _iter_reserved_comments(text):
+        if not terminated:
+            raise IntakeError(IntakeReason.ENVELOPE_INVALID, "marker_unterminated")
+        if raw == OPEN_MARKER:
+            openings.append((start, end))
+        elif raw == CLOSE_MARKER:
+            closings.append((start, end))
+        else:
+            versioned = _OPEN_VERSIONED_RE.match(raw)
+            if versioned is not None and versioned.group(1) != "v1":
                 raise IntakeError(IntakeReason.SCHEMA_UNKNOWN_VERSION, "envelope_version")
             raise IntakeError(IntakeReason.ENVELOPE_INVALID, "marker_spelling")
-        if is_close:
-            closings.append(candidate)
-        else:
-            openings.append(candidate)
     return openings, closings
 
 
@@ -181,18 +210,18 @@ def parse_issue_body(body: bytes | bytearray | memoryview) -> ParsedEnvelope:
         raise IntakeError(IntakeReason.ENVELOPE_MISSING, "close_marker")
     if len(closings) > 1:
         raise IntakeError(IntakeReason.ENVELOPE_DUPLICATE, "close_marker")
-    opening = openings[0]
-    closing = closings[0]
-    if closing.start() < opening.end():
+    opening_start, opening_end = openings[0]
+    closing_start, closing_end = closings[0]
+    if closing_start < opening_end:
         raise IntakeError(IntakeReason.ENVELOPE_ORDER, "close_before_open")
 
-    region = text[opening.end():closing.start()]
+    region = text[opening_end:closing_start]
     payload_text = _extract_payload_text(region)
     payload = loads_strict(payload_text)
     if not isinstance(payload, dict):
         raise IntakeError(IntakeReason.JSON_INVALID, "top_level_not_object")
 
-    display_text = (text[:opening.start()] + text[closing.end():]).strip()
+    display_text = (text[:opening_start] + text[closing_end:]).strip()
     return ParsedEnvelope(
         payload=payload,
         display_text=display_text,

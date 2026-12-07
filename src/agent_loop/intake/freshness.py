@@ -1,4 +1,4 @@
-"""Active-authorization freshness: 30 s revalidation, 60 s hard expiry (A02).
+"""Active-authorization freshness: 30 s revalidation, 60 s hard expiry (A02, R3).
 
 Threat boundary
 ---------------
@@ -9,16 +9,24 @@ successful round that proves three things at once:
 
 * a **double read** of the authoritative Issue history completed inside the
   round window (``read_consensus``);
-* the **current ledger head** authorized that exact fingerprint, i.e. the round
-  carries an allow decision from :func:`agent_loop.intake.authorization.authorize`;
-* the round finished in time: the completion is anchored at the round start and
-  a late completion can never renew validity.
+* the **current ledger head** authorized that exact fingerprint through the
+  protected :func:`agent_loop.intake.authorization.authorize` gate (which also
+  consumed the authoritative Issue author/state metadata);
+* the round finished in time: the completion is measured on the tracker's own
+  injected clock, anchored at the round start, against an **exclusive** deadline.
 
-:func:`run_round` is the executable pipeline.  :meth:`FreshnessTracker.complete_round`
-accepts only a :class:`RoundVerification` (or an explicit failure/invalidation
-reason), so a caller cannot renew a window with a stale pre-round fingerprint,
-a bare ``ok=True`` flag or a revision it supplied itself.  Observed version or
-authority changes invalidate the window immediately.
+Only :func:`run_round` should drive the state machine.  :meth:`FreshnessTracker.complete_round`
+accepts a tracker-bound single-use token plus the round's outcome; it mints the
+:class:`RoundVerification` record itself, so a caller cannot manufacture an
+"ok" proof, replay a round across trackers or submit a pre-round fingerprint.
+
+Authority-bearing operations (:meth:`issue_capability`, :meth:`accept`,
+:meth:`should_accept_late_result`, :meth:`complete_round`) always use the
+tracker's *current* window and the injected clock; there is no parameter through
+which a caller can supply a window or a timestamp.  Stateless calculations live
+in clearly named pure helpers (:func:`window_is_valid`,
+:func:`window_remaining`, :func:`capability_deadline`,
+:func:`result_is_timely`).
 
 Rules:
 
@@ -28,11 +36,10 @@ Rules:
 * a failed, timed-out or rate-limited revalidation does not extend the window;
 * an observed fingerprint/authority change invalidates it immediately;
 * a restart (or unknown clock state) has no window until a new double read;
-* capabilities never outlive the remaining validity and are bound to the
-  authorization revision that was revalidated; the tracker refuses any cached
-  window that is not its current window, so a retained window dies on restart,
-  drift or revision replacement;
-* late results from an older revision or after expiry are discarded.
+* capabilities are bound to the revalidated authorization revision and never
+  outlive the remaining validity;
+* diagnostics are fixed identifiers: reader or ledger text never reaches an
+  outcome, a representation or an exception message.
 
 Cross-process transfer must subtract transport time: the receiver anchors the
 deadline to its own request start, so a slow response cannot postpone the
@@ -44,8 +51,9 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
-from typing import Final, Protocol, Sequence, runtime_checkable
+import secrets
+from dataclasses import dataclass
+from typing import Any, Final, Protocol, Sequence, runtime_checkable
 
 from .authorization import (
     AuthorizationDecision,
@@ -53,14 +61,14 @@ from .authorization import (
     VerifiedTask,
     authorize,
 )
-from .errors import IntakeError, IntakeReason, sanitize_detail
+from .errors import IntakeError, IntakeReason
 from .fingerprint import (
     HistoryExpectation,
     HistoryFingerprint,
     HistoryReader,
     read_consensus,
 )
-from .identity import ScannerProvenance, TrustedConfig
+from .identity import IssueMetadata, ScannerProvenance, TrustedConfig
 
 __all__ = [
     "AuthorizationWindow",
@@ -75,14 +83,13 @@ __all__ = [
     "RoundToken",
     "RoundVerification",
     "Watchdog",
-    "accept",
-    "is_valid",
-    "issue_capability",
-    "remaining",
+    "capability_deadline",
     "remaining_from_receiver_start",
+    "result_is_timely",
     "revalidate_due_at",
     "run_round",
-    "should_accept_late_result",
+    "window_is_valid",
+    "window_remaining",
 ]
 
 #: Hard ceiling: a successful round keeps the authoritative fingerprint valid
@@ -97,9 +104,17 @@ DEFAULT_REVALIDATE_AFTER_S: Final[float] = MAX_REVALIDATE_AFTER_S
 _ROLE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
-#: Sentinel that makes :class:`RoundVerification` constructible only by
-#: :func:`run_round`.
-_ROUND_VERIFICATION_TOKEN: Final[object] = object()
+#: Fixed diagnostic identifiers.  Untrusted text (reader messages, ledger
+#: details) is never copied into these values.
+_DETAIL_TRANSIENT = "transient_read_failure"
+_DETAIL_INVALIDATED = "invalidated_{reason}"
+_DETAIL_STALE_ROUND = "stale_round"
+_DETAIL_EVIDENCE_ROUND = "evidence_round"
+_DETAIL_CONSENSUS = "consensus_unproven"
+_DETAIL_TIMELY = "round_not_timely"
+_DETAIL_AUTHORIZATION = "authorization_mismatch"
+_DETAIL_DRIFT = "fingerprint_changed"
+_DETAIL_UNVERIFIED = "unverified_round"
 
 
 @runtime_checkable
@@ -136,17 +151,28 @@ def _validate_role(role: object) -> str:
     return role
 
 
+def _invalidate_detail(reason: IntakeReason) -> str:
+    return _DETAIL_INVALIDATED.format(reason=reason.value.lower())
+
+
 @dataclass(frozen=True)
 class RoundToken:
-    """Identity of one revalidation round, anchored at its monotonic start."""
+    """Identity of one revalidation round, bound to its issuing tracker.
+
+    ``tracker_nonce`` makes a token from another tracker instance unusable even
+    when round numbers and clocks happen to coincide.
+    """
 
     round_id: int
     started_at: float
+    tracker_nonce: str
 
     def __post_init__(self) -> None:
         if isinstance(self.round_id, bool) or not isinstance(self.round_id, int) or self.round_id < 1:
             raise ValueError("round_id must be a positive integer")
         _finite(self.started_at, IntakeReason.FRESHNESS_UNVERIFIED, "token_started_at")
+        if not isinstance(self.tracker_nonce, str) or not self.tracker_nonce:
+            raise ValueError("tracker_nonce must be a non-empty string")
 
 
 @dataclass(frozen=True)
@@ -190,58 +216,60 @@ class AuthorizationWindow:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_revision")
 
 
-@dataclass(frozen=True)
 class RoundVerification:
-    """Proof object for one completed revalidation round.
+    """Audit record of one completed round, minted by the tracker itself.
 
-    Instances are only constructible through :func:`run_round`; the private
-    sentinel makes a hand-assembled "ok=True" claim unusable, so a caller can
-    never renew a window with a pre-round fingerprint, a bare success flag or a
-    revision it supplied itself.
+    It is not an authorization input: :meth:`FreshnessTracker.complete_round`
+    creates it from its own state and the round arguments, and no public API
+    consumes it.  Direct construction, copying and pickling are rejected.
     """
 
-    round_id: int
-    started_at: float
-    completed_at: float
-    reader_reads: int
-    fingerprint: HistoryFingerprint
-    authorization_revision: int
-    decision: AuthorizationDecision
-    _token: object = field(default=None, repr=False, compare=False)
+    __slots__ = ("_fields",)
 
-    def __post_init__(self) -> None:
-        if self._token is not _ROUND_VERIFICATION_TOKEN:
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "unverified_round")
-        if isinstance(self.round_id, bool) or not isinstance(self.round_id, int) or self.round_id < 1:
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_round")
-        started = _finite(self.started_at, IntakeReason.FRESHNESS_UNVERIFIED, "evidence_started_at")
-        completed = _finite(
-            self.completed_at, IntakeReason.FRESHNESS_UNVERIFIED, "evidence_completed_at"
-        )
-        if completed < started:
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_order")
-        if isinstance(self.reader_reads, bool) or not isinstance(self.reader_reads, int):
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_reads")
-        if not isinstance(self.fingerprint, HistoryFingerprint):
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_fingerprint")
-        if (
-            isinstance(self.authorization_revision, bool)
-            or not isinstance(self.authorization_revision, int)
-            or self.authorization_revision < 1
-        ):
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_revision")
-        if not isinstance(self.decision, AuthorizationDecision):
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "evidence_decision")
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("RoundVerification is minted by FreshnessTracker.complete_round")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise TypeError("RoundVerification is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError("RoundVerification is immutable")
+
+    def __copy__(self) -> "RoundVerification":
+        raise TypeError("RoundVerification cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> "RoundVerification":
+        raise TypeError("RoundVerification cannot be deep-copied")
+
+    def __reduce__(self) -> Any:
+        raise TypeError("RoundVerification cannot be pickled")
+
+    def __getattr__(self, name: str) -> Any:
+        fields = object.__getattribute__(self, "_fields")
+        try:
+            return fields[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __repr__(self) -> str:
+        return "RoundVerification(<issued>)"
+
+    @classmethod
+    def _issue(cls, fields: dict[str, Any]) -> "RoundVerification":
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "_fields", dict(fields))
+        return instance
 
 
 @dataclass(frozen=True)
 class RoundOutcome:
     """Result of :meth:`FreshnessTracker.complete_round`.
 
-    ``window`` is the window in force *after* the call (the retained window on
-    failure).  ``extended`` says whether this round established validity;
-    ``invalidated`` says the window was dropped because a version/authority
-    change was observed.
+    ``window`` is the window in force *after* the call (the retained window on a
+    transient failure).  ``extended`` says whether this round established
+    validity; ``invalidated`` says the window was dropped because a version or
+    authority change (or an untrustworthy read) was observed.  ``detail`` is a
+    fixed identifier, never reader/ledger text.
     """
 
     round_id: int
@@ -252,7 +280,7 @@ class RoundOutcome:
     invalidated: bool
     reason: IntakeReason | None
     detail: str
-    evidence: "RoundVerification | None" = None
+    evidence: RoundVerification | None = None
 
     def require_extended(self) -> AuthorizationWindow:
         if not self.extended or self.window is None:
@@ -276,11 +304,17 @@ class Capability:
         return self.expires_at - self.issued_at
 
 
-def is_valid(window: AuthorizationWindow | None, now: float) -> bool:
-    """Whether ``window`` still authorizes work at monotonic time ``now``.
+# ---------------------------------------------------------------------------
+# stateless calculations (no authority)
+# ---------------------------------------------------------------------------
+
+
+def window_is_valid(window: AuthorizationWindow | None, now: float) -> bool:
+    """Whether ``window`` would authorize work at monotonic time ``now``.
 
     Expiry is exclusive (``now < valid_until``): at exactly ``started_at + 60``
     the window is dead.  A clock that moved backwards invalidates the window.
+    This is a pure calculation; capability decisions go through the tracker.
     """
 
     if not isinstance(window, AuthorizationWindow):
@@ -289,18 +323,67 @@ def is_valid(window: AuthorizationWindow | None, now: float) -> bool:
     return window.started_at <= check_time < window.valid_until
 
 
-def remaining(window: AuthorizationWindow | None, now: float) -> float:
-    """Seconds of validity left, never negative."""
+def window_remaining(window: AuthorizationWindow | None, now: float) -> float:
+    """Seconds of validity left, never negative (pure calculation)."""
 
     if not isinstance(window, AuthorizationWindow):
         return 0.0
     check_time = _finite(now, IntakeReason.FRESHNESS_UNVERIFIED, "now")
-    if not is_valid(window, check_time):
+    if not window_is_valid(window, check_time):
         return 0.0
     return max(0.0, window.valid_until - check_time)
 
 
-def revalidate_due_at(token: RoundToken, revalidate_after_s: float = DEFAULT_REVALIDATE_AFTER_S) -> float:
+def capability_deadline(
+    window: AuthorizationWindow | None,
+    now: float,
+    requested_ttl: float,
+) -> float:
+    """Return the absolute deadline a capability would get (pure calculation).
+
+    ``min(requested_ttl, remaining validity)``, anchored at ``now``.  Raises for
+    a missing/dead window or malformed TTL; no capability is issued here.
+    """
+
+    if not isinstance(window, AuthorizationWindow):
+        raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_missing")
+    ttl = _finite(requested_ttl, IntakeReason.CAPABILITY_INVALID, "requested_ttl")
+    if ttl <= 0.0:
+        raise IntakeError(IntakeReason.CAPABILITY_INVALID, "requested_ttl")
+    check_time = _finite(now, IntakeReason.FRESHNESS_EXPIRED, "now")
+    if not window_is_valid(window, check_time):
+        raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
+    available = window_remaining(window, check_time)
+    effective_ttl = min(ttl, available)
+    if effective_ttl <= 0.0:
+        raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
+    return check_time + effective_ttl
+
+
+def result_is_timely(
+    window: AuthorizationWindow | None,
+    result_revision: int,
+    now: float,
+) -> bool:
+    """Whether a late result may still be accepted (pure calculation).
+
+    Late results from an old revision (revocation/new approval) or produced
+    after the window died must be dropped, never recorded as authoritative.
+    """
+
+    if not isinstance(window, AuthorizationWindow) or window.authorization_revision is None:
+        return False
+    if isinstance(result_revision, bool) or not isinstance(result_revision, int):
+        return False
+    if result_revision != window.authorization_revision:
+        return False
+    return window_is_valid(window, now)
+
+
+def revalidate_due_at(
+    token: RoundToken,
+    revalidate_after_s: float = DEFAULT_REVALIDATE_AFTER_S,
+) -> float:
     """Monotonic time at which the next revalidation round must start."""
 
     if not isinstance(token, RoundToken):
@@ -329,95 +412,37 @@ def remaining_from_receiver_start(
     return max(0.0, valid_until - started_at)
 
 
-def issue_capability(
+def _mint_capability(
     role: str,
     revision: int,
-    window: AuthorizationWindow | None,
+    window: AuthorizationWindow,
     now: float,
     requested_ttl: float,
 ) -> Capability:
-    """Mint a capability valid for ``min(requested_ttl, remaining window)``.
-
-    Raises ``CAPABILITY_REVOKED`` when the window is unbound to a revision or
-    binds a different revision, ``FRESHNESS_EXPIRED`` once the window is dead
-    and ``CAPABILITY_INVALID`` for malformed arguments.
-    """
+    """Private capability minting; only the tracker's current window is used."""
 
     _validate_role(role)
     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
         raise IntakeError(IntakeReason.CAPABILITY_INVALID, "revision")
-    ttl = _finite(requested_ttl, IntakeReason.CAPABILITY_INVALID, "requested_ttl")
-    if ttl <= 0.0:
-        raise IntakeError(IntakeReason.CAPABILITY_INVALID, "requested_ttl")
-    if not isinstance(window, AuthorizationWindow):
-        raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_missing")
     if window.authorization_revision is None:
         raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "window_unbound")
     if revision != window.authorization_revision:
-        # A capability for another revision is a revoked authority.
         raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "revision_mismatch")
+    deadline = capability_deadline(window, now, requested_ttl)
     check_time = _finite(now, IntakeReason.FRESHNESS_EXPIRED, "now")
-    if not is_valid(window, check_time):
-        raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
-    available = remaining(window, check_time)
-    effective_ttl = min(ttl, available)
-    if effective_ttl <= 0.0:
-        raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
     return Capability(
         role=role,
         authorization_revision=revision,
         round_id=window.round_id,
         fingerprint_sha256=window.fingerprint_sha256,
         issued_at=check_time,
-        expires_at=check_time + effective_ttl,
+        expires_at=deadline,
     )
 
 
-def accept(
-    role: str,
-    revision: int,
-    window: AuthorizationWindow | None,
-    now: float,
-) -> float:
-    """Accept a request for ``role``/``revision``; return remaining seconds.
-
-    Same decision as :func:`issue_capability`: unbound or mismatched revision is
-    ``CAPABILITY_REVOKED``, a dead window is ``FRESHNESS_EXPIRED``.
-    """
-
-    _validate_role(role)
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
-        raise IntakeError(IntakeReason.CAPABILITY_INVALID, "revision")
-    if not isinstance(window, AuthorizationWindow):
-        raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_missing")
-    if window.authorization_revision is None:
-        raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "window_unbound")
-    if revision != window.authorization_revision:
-        raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "revision_mismatch")
-    check_time = _finite(now, IntakeReason.FRESHNESS_EXPIRED, "now")
-    if not is_valid(window, check_time):
-        raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
-    return remaining(window, check_time)
-
-
-def should_accept_late_result(
-    window: AuthorizationWindow | None,
-    result_revision: int,
-    now: float,
-) -> bool:
-    """Whether a late result may still be accepted (otherwise discard it).
-
-    Late results from an old revision (revocation/new approval) or produced
-    after the window died must be dropped, never recorded as authoritative.
-    """
-
-    if not isinstance(window, AuthorizationWindow) or window.authorization_revision is None:
-        return False
-    if isinstance(result_revision, bool) or not isinstance(result_revision, int):
-        return False
-    if result_revision != window.authorization_revision:
-        return False
-    return is_valid(window, now)
+# ---------------------------------------------------------------------------
+# tracker
+# ---------------------------------------------------------------------------
 
 
 class FreshnessTracker:
@@ -425,10 +450,9 @@ class FreshnessTracker:
 
     The tracker is deliberately clock-injected and holds only derived state:
     deleting the object (process restart) loses the window, which is the
-    required fail-closed behaviour.  Every public operation re-checks the
-    caller-supplied window against the tracker's *current* window, so a retained
-    window cannot outlive a restart, an observed drift or a revision
-    replacement.
+    required fail-closed behaviour.  Authority-bearing operations never accept a
+    caller-supplied window or timestamp; they use the tracker's current window
+    and its injected clock.
     """
 
     def __init__(
@@ -453,6 +477,7 @@ class FreshnessTracker:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "validity_ceiling")
         if self._revalidate_after_s > self._max_validity_s:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "revalidate_after_max")
+        self._nonce = secrets.token_hex(16)
         self._next_round_id = 0
         self._pending: RoundToken | None = None
         self._window: AuthorizationWindow | None = None
@@ -468,7 +493,11 @@ class FreshnessTracker:
 
         started_at = _clock_now(self._clock)
         self._next_round_id += 1
-        token = RoundToken(round_id=self._next_round_id, started_at=started_at)
+        token = RoundToken(
+            round_id=self._next_round_id,
+            started_at=started_at,
+            tracker_nonce=self._nonce,
+        )
         self._pending = token
         return token
 
@@ -486,106 +515,97 @@ class FreshnessTracker:
         self._next_round_id += 1
 
     # -- pure helpers mirrored on the tracker --------------------------
-    def is_valid(self, window: AuthorizationWindow | None, now: float) -> bool:
-        return is_valid(window, now)
-
-    def remaining(self, window: AuthorizationWindow | None, now: float) -> float:
-        return remaining(window, now)
-
     def revalidate_due_at(self, token: RoundToken) -> float:
         return revalidate_due_at(token, self._revalidate_after_s)
 
-    def revalidation_due(self, now: float | None = None) -> bool:
+    def revalidation_due(self) -> bool:
         """Whether a revalidation round must start now (no window counts as due)."""
 
         if self._window is None:
             return True
-        check_time = self.now() if now is None else _finite(
-            now, IntakeReason.FRESHNESS_UNVERIFIED, "now"
-        )
-        return check_time >= self._window.started_at + self._revalidate_after_s
+        return self.now() >= self._window.started_at + self._revalidate_after_s
 
-    def _require_current_window(
-        self, window: AuthorizationWindow | None
-    ) -> AuthorizationWindow:
-        """Reject any window that is not the tracker's current window."""
-
-        if not isinstance(window, AuthorizationWindow):
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_missing")
-        current = self._window
-        if current is None:
+    # -- authority-bearing operations (tracker window + injected clock) --
+    def issue_capability(self, role: str, revision: int, requested_ttl: float) -> Capability:
+        window = self._window
+        if window is None:
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_absent")
-        if window != current:
-            # Restart, drift, revision replacement or a foreign window: a cached
-            # window from an earlier state is dead.
-            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_not_current")
-        return current
+        return _mint_capability(role, revision, window, self.now(), requested_ttl)
 
-    def issue_capability(
-        self,
-        role: str,
-        revision: int,
-        window: AuthorizationWindow | None,
-        now: float,
-        requested_ttl: float,
-    ) -> Capability:
-        current = self._require_current_window(window)
-        return issue_capability(role, revision, current, now, requested_ttl)
+    def accept(self, role: str, revision: int) -> float:
+        window = self._window
+        if window is None:
+            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "window_absent")
+        _validate_role(role)
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+            raise IntakeError(IntakeReason.CAPABILITY_INVALID, "revision")
+        if window.authorization_revision is None:
+            raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "window_unbound")
+        if revision != window.authorization_revision:
+            raise IntakeError(IntakeReason.CAPABILITY_REVOKED, "revision_mismatch")
+        check_time = self.now()
+        if not window_is_valid(window, check_time):
+            raise IntakeError(IntakeReason.FRESHNESS_EXPIRED, "window_expired")
+        return window_remaining(window, check_time)
 
-    def accept(self, role: str, revision: int, window: AuthorizationWindow | None, now: float) -> float:
-        current = self._require_current_window(window)
-        return accept(role, revision, current, now)
-
-    def should_accept_late_result(
-        self,
-        window: AuthorizationWindow | None,
-        result_revision: int,
-        now: float,
-    ) -> bool:
-        try:
-            current = self._require_current_window(window)
-        except IntakeError:
+    def should_accept_late_result(self, result_revision: int) -> bool:
+        window = self._window
+        if window is None:
             return False
-        return should_accept_late_result(current, result_revision, now)
+        return result_is_timely(window, result_revision, self.now())
 
     # -- completion ----------------------------------------------------
     def complete_round(
         self,
         token: RoundToken,
-        evidence: RoundVerification | None = None,
         *,
+        fingerprint: HistoryFingerprint | None = None,
+        reader_reads: int = 0,
+        decision: AuthorizationDecision | None = None,
         failure: IntakeReason | None = None,
-        failure_detail: str = "",
         invalidate: IntakeReason | None = None,
     ) -> RoundOutcome:
-        """Finish a round with exactly one of: verified evidence, failure, invalidation.
+        """Finish a round with exactly one of: verified success, transient failure, invalidation.
 
-        * verified evidence -> new window until ``token.started_at + 60 s``,
-          bound to the ledger-approved revision, provided the round was timely
-          and the decision matched the fingerprint;
-        * ``failure`` (timeout / rate limit / unavailable) -> the old window is
-          kept but never extended;
+        * success (``fingerprint`` + ``decision``) -> a new window until
+          ``token.started_at + 60 s`` (exclusive), provided the round was timely
+          on the injected clock, the double read is proven and the decision is a
+          success for this exact fingerprint/version;
+        * ``failure`` (only ``EDIT_HISTORY_UNAVAILABLE`` is transient) -> the old
+          window is kept but never extended; any other reason invalidates;
         * ``invalidate`` (observed version or authority change) -> the window is
-          dropped immediately;
-        * stale/duplicate token, late completion, missing consensus proof or a
-          mismatched decision -> ``FRESHNESS_ROUND_INVALID`` /
-          ``FRESHNESS_UNVERIFIED`` and no extension.
+          dropped immediately.
+
+        The token is single-use and must belong to this tracker; every rejection
+        carries a fixed diagnostic identifier.
         """
 
         if not isinstance(token, RoundToken):
             raise TypeError("token must be a RoundToken")
-        modes = [evidence is not None, failure is not None, invalidate is not None]
+        success = fingerprint is not None or decision is not None
+        modes = [success, failure is not None, invalidate is not None]
         if sum(modes) != 1:
+            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "completion_mode")
+        if success and (fingerprint is None or decision is None):
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "completion_mode")
         if failure is not None and not isinstance(failure, IntakeReason):
             raise TypeError("failure must be an IntakeReason")
         if invalidate is not None and not isinstance(invalidate, IntakeReason):
             raise TypeError("invalidate must be an IntakeReason")
-        if evidence is not None and not isinstance(evidence, RoundVerification):
-            raise TypeError("evidence must be a RoundVerification")
+        if decision is not None and not isinstance(decision, AuthorizationDecision):
+            raise TypeError("decision must be an AuthorizationDecision")
+        if fingerprint is not None and not isinstance(fingerprint, HistoryFingerprint):
+            raise TypeError("fingerprint must be a HistoryFingerprint")
 
         completed_at = _clock_now(self._clock)
-        if self._pending is None or token != self._pending:
+        pending = self._pending
+        if (
+            pending is None
+            or token.tracker_nonce != self._nonce
+            or token.round_id != pending.round_id
+            or token.started_at != pending.started_at
+        ):
+            # Cross-tracker replay and duplicate/never-begun rounds land here.
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -594,12 +614,25 @@ class FreshnessTracker:
                 fingerprint_changed=False,
                 invalidated=False,
                 reason=IntakeReason.FRESHNESS_ROUND_INVALID,
-                detail="stale_round",
+                detail=_DETAIL_STALE_ROUND,
             )
+        # Single use: consume the pending round before evaluating it.
         self._pending = None
 
-        detail = sanitize_detail(failure_detail)
         if failure is not None:
+            if failure is not IntakeReason.EDIT_HISTORY_UNAVAILABLE:
+                # Only explicitly transient failures may retain the window.
+                self._window = None
+                return RoundOutcome(
+                    round_id=token.round_id,
+                    completed_at=completed_at,
+                    window=None,
+                    extended=False,
+                    fingerprint_changed=False,
+                    invalidated=True,
+                    reason=failure,
+                    detail=_invalidate_detail(failure),
+                )
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -607,8 +640,8 @@ class FreshnessTracker:
                 extended=False,
                 fingerprint_changed=False,
                 invalidated=False,
-                reason=failure,
-                detail=detail or "revalidation_failed",
+                reason=IntakeReason.EDIT_HISTORY_UNAVAILABLE,
+                detail=_DETAIL_TRANSIENT,
             )
         if invalidate is not None:
             self._window = None
@@ -620,22 +653,11 @@ class FreshnessTracker:
                 fingerprint_changed=True,
                 invalidated=True,
                 reason=invalidate,
-                detail=detail or "invalidated",
+                detail=_invalidate_detail(invalidate),
             )
 
-        assert evidence is not None  # narrowed by the mode check
-        if evidence.round_id != token.round_id or evidence.started_at != token.started_at:
-            return RoundOutcome(
-                round_id=token.round_id,
-                completed_at=completed_at,
-                window=self._window,
-                extended=False,
-                fingerprint_changed=False,
-                invalidated=False,
-                reason=IntakeReason.FRESHNESS_ROUND_INVALID,
-                detail="evidence_round",
-            )
-        if evidence.reader_reads < 2:
+        assert fingerprint is not None and decision is not None  # mode narrowing
+        if isinstance(reader_reads, bool) or not isinstance(reader_reads, int) or reader_reads < 2:
             # Not a proven double read: fail the round and drop any window.
             self._window = None
             return RoundOutcome(
@@ -646,10 +668,12 @@ class FreshnessTracker:
                 fingerprint_changed=False,
                 invalidated=True,
                 reason=IntakeReason.FRESHNESS_UNVERIFIED,
-                detail="consensus_unproven",
+                detail=_DETAIL_CONSENSUS,
             )
-        if not (token.started_at <= evidence.completed_at <= token.started_at + self._max_validity_s):
-            # A round that finished after its own validity deadline cannot renew.
+        deadline = token.started_at + self._max_validity_s
+        if not (token.started_at <= completed_at < deadline):
+            # Measured on the injected clock, exclusive at the deadline: a round
+            # that finishes at/after its own validity deadline cannot renew.
             self._window = None
             return RoundOutcome(
                 round_id=token.round_id,
@@ -659,24 +683,22 @@ class FreshnessTracker:
                 fingerprint_changed=False,
                 invalidated=True,
                 reason=IntakeReason.FRESHNESS_UNVERIFIED,
-                detail="round_not_timely",
+                detail=_DETAIL_TIMELY,
             )
 
-        decision = evidence.decision
-        fingerprint = evidence.fingerprint
         record = decision.record
         if (
             not decision.ok
             or decision.reason is not None
-            or decision.authorization_revision != evidence.authorization_revision
-            or record.authorization_revision != evidence.authorization_revision
+            or decision.authorization_revision < 1
+            or record.authorization_revision != decision.authorization_revision
             or record.body_sha256 != fingerprint.body_sha256
             or tuple(record.edit_ids) != tuple(fingerprint.edit_ids)
             or record.issue_number != fingerprint.issue_number
             or record.repo_id != fingerprint.repo_id
         ):
-            # The evidence is not a successful evaluation of this exact version
-            # and revision: drop the window rather than trust it.
+            # The round did not produce a successful evaluation of this exact
+            # version and revision: drop the window rather than trust it.
             self._window = None
             return RoundOutcome(
                 round_id=token.round_id,
@@ -686,8 +708,23 @@ class FreshnessTracker:
                 fingerprint_changed=True,
                 invalidated=True,
                 reason=IntakeReason.FRESHNESS_UNVERIFIED,
-                detail="authorization_mismatch",
+                detail=_DETAIL_AUTHORIZATION,
             )
+
+        evidence = RoundVerification._issue(
+            {
+                "tracker_nonce": self._nonce,
+                "round_id": token.round_id,
+                "started_at": token.started_at,
+                "completed_at": completed_at,
+                "reader_reads": reader_reads,
+                "fingerprint_sha256": fingerprint.fingerprint_sha256,
+                "body_sha256": fingerprint.body_sha256,
+                "edit_ids": tuple(fingerprint.edit_ids),
+                "authorization_revision": decision.authorization_revision,
+                "decision_ok": True,
+            }
+        )
 
         previous = self._window
         if previous is not None and previous.fingerprint_sha256 != fingerprint.fingerprint_sha256:
@@ -700,7 +737,8 @@ class FreshnessTracker:
                 fingerprint_changed=True,
                 invalidated=True,
                 reason=IntakeReason.HISTORY_DRIFT,
-                detail="fingerprint_changed",
+                detail=_DETAIL_DRIFT,
+                evidence=evidence,
             )
 
         window = AuthorizationWindow(
@@ -710,7 +748,7 @@ class FreshnessTracker:
             fingerprint_sha256=fingerprint.fingerprint_sha256,
             body_sha256=fingerprint.body_sha256,
             edit_ids=tuple(fingerprint.edit_ids),
-            authorization_revision=evidence.authorization_revision,
+            authorization_revision=decision.authorization_revision,
         )
         self._window = window
         return RoundOutcome(
@@ -733,6 +771,7 @@ def run_round(
     expected: HistoryExpectation,
     ledger: AuthorizationLedger,
     verified: VerifiedTask,
+    issue_meta: IssueMetadata,
     trusted: TrustedConfig,
     paths: Sequence[str] = (),
     scanner_provenance: ScannerProvenance | None = None,
@@ -740,11 +779,12 @@ def run_round(
     """Execute one complete revalidation round against the protected sources.
 
     The round starts on the tracker clock, performs the authoritative double
-    read, asks the protected ledger whether the current approval covers that
-    exact version (and, for scanner approvals, the Issue-bound attestation), and
-    only then reports evidence to :meth:`FreshnessTracker.complete_round`.
+    read, asks the protected authorization gate (ledger head + authoritative
+    Issue metadata + current anchors) whether the version is covered, and only
+    then reports the outcome to :meth:`FreshnessTracker.complete_round`.
     Transient read failures keep the old window unrenewed; an untrusted history,
-    a missing/revoked/stale approval or an observed change invalidates it.
+    a missing/revoked/stale approval or an observed change invalidates it.  All
+    outcome details are fixed identifiers.
     """
 
     if not isinstance(tracker, FreshnessTracker):
@@ -754,40 +794,37 @@ def run_round(
         fingerprint = read_consensus(reader, expected)
     except IntakeError as exc:
         if exc.reason is IntakeReason.EDIT_HISTORY_UNAVAILABLE:
-            return tracker.complete_round(token, failure=exc.reason, failure_detail=exc.detail)
-        return tracker.complete_round(token, invalidate=exc.reason, failure_detail=exc.detail)
+            return tracker.complete_round(token, failure=IntakeReason.EDIT_HISTORY_UNAVAILABLE)
+        return tracker.complete_round(token, invalidate=exc.reason)
 
     try:
         decision = authorize(
             ledger,
-            verified,
-            fingerprint,
-            tracker.now(),
+            verified=verified,
+            fingerprint=fingerprint,
+            issue_meta=issue_meta,
             trusted=trusted,
-            paths=paths,
+            now=tracker.now(),
             scanner_provenance=scanner_provenance,
+            paths=paths,
         )
     except IntakeError as exc:
-        return tracker.complete_round(token, invalidate=exc.reason, failure_detail=exc.detail)
-
+        # Missing record / malformed capability / ledger error: no authority.
+        return tracker.complete_round(token, invalidate=exc.reason)
+    except Exception:
+        # A ledger/backend failure is translated to a fixed reason: its text is
+        # never exposed through the outcome or an exception message.
+        return tracker.complete_round(token, invalidate=IntakeReason.AUTHORIZATION_MISSING)
     if not decision.ok:
         return tracker.complete_round(
-            token,
-            invalidate=decision.reason or IntakeReason.AUTHORIZATION_STALE,
-            failure_detail=decision.detail,
+            token, invalidate=decision.reason or IntakeReason.AUTHORIZATION_STALE
         )
-    completed_at = tracker.now()
-    evidence = RoundVerification(
-        round_id=token.round_id,
-        started_at=token.started_at,
-        completed_at=completed_at,
-        reader_reads=2,
+    return tracker.complete_round(
+        token,
         fingerprint=fingerprint,
-        authorization_revision=decision.authorization_revision,
+        reader_reads=2,
         decision=decision,
-        _token=_ROUND_VERIFICATION_TOKEN,
     )
-    return tracker.complete_round(token, evidence)
 
 
 class Watchdog:

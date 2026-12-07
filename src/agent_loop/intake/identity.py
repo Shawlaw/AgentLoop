@@ -21,12 +21,17 @@ Every mismatch raises :class:`IntakeError` with a stable reason code
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
+import secrets
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Final, Mapping
 
 from .errors import IntakeError, IntakeReason
+from .strictjson import canonical_json_bytes, sha256_hex
 from .taskid import (
     UPSTREAM_SOURCE,
     is_task_id,
@@ -47,6 +52,7 @@ __all__ = [
     "TrustedConfig",
     "UpstreamAllowance",
     "authorize_scanner_issue",
+    "trusted_config_fingerprint",
     "validate_issue_author",
     "validate_scanner_provenance",
     "validate_task_repository",
@@ -194,8 +200,54 @@ class TrustedConfig:
             _require_positive_int(actor_id, field_name="maintainer_actor_id", reason=reason)
         if not isinstance(self.scanner, ScannerIdentity):
             raise IntakeError(reason, "scanner_type")
+        if self.scanner.runner_actor_id in maintainers:
+            # The same immutable actor cannot be both a human approver and the
+            # machine scanner: the two authorization paths must stay disjoint.
+            raise IntakeError(reason, "actor_overlap")
         object.__setattr__(self, "upstreams", upstreams)
         object.__setattr__(self, "maintainer_actor_ids", maintainers)
+
+
+def trusted_config_fingerprint(cfg: TrustedConfig) -> str:
+    """Return a stable digest of every protected trust anchor.
+
+    Binds: repository identity, policy revision, the upstream allowlist
+    (repository, ref prefix and allowed SHAs), the maintainer actor set and the
+    complete scanner identity.  A task verified under one fingerprint must not
+    be authorized after any of those anchors change.
+    """
+
+    if not isinstance(cfg, TrustedConfig):
+        raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
+    upstreams = sorted(
+        (
+            {
+                "repository": allowance.repository,
+                "ref_prefix": allowance.ref_prefix,
+                "shas": sorted(allowance.shas),
+            }
+            for allowance in cfg.upstreams
+        ),
+        key=lambda item: (item["repository"], item["ref_prefix"], tuple(item["shas"])),
+    )
+    scanner = cfg.scanner
+    payload = {
+        "repo_full_name": cfg.repo_full_name,
+        "repo_id": cfg.repo_id,
+        "policy_revision": cfg.policy_revision,
+        "upstreams": upstreams,
+        "maintainer_actor_ids": sorted(cfg.maintainer_actor_ids),
+        "scanner": {
+            "repo_id": scanner.repo_id,
+            "workflow_id": scanner.workflow_id,
+            "workflow_path": scanner.workflow_path,
+            "workflow_ref": scanner.workflow_ref,
+            "app_id": scanner.app_id,
+            "runner_actor_id": scanner.runner_actor_id,
+            "allowed_events": sorted(scanner.allowed_events),
+        },
+    }
+    return sha256_hex(canonical_json_bytes(payload))
 
 
 @dataclass(frozen=True)
@@ -387,25 +439,105 @@ class ScannerTaskRecord:
     source_sha: str
 
 
-@dataclass(frozen=True)
-class ScannerProvenance:
-    """Verified scanner provenance, rebuilt from ledger fields only."""
+_SCANNER_PROVENANCE_KEY: Final[bytes] = secrets.token_bytes(32)
 
-    task_id: str
-    target_repo_id: int
-    target_repository: str
-    target_issue_number: int
-    body_sha256: str
-    source_repo_id: int
-    source_sha: str
-    workflow_id: int
-    workflow_path: str
-    workflow_ref: str
-    run_id: int
-    run_attempt: int
-    actor_id: int
-    app_id: int
-    event: str
+_PROVENANCE_FIELDS: Final[tuple[str, ...]] = (
+    "task_id",
+    "target_repo_id",
+    "target_repository",
+    "target_issue_number",
+    "body_sha256",
+    "source_repo_id",
+    "source_sha",
+    "workflow_id",
+    "workflow_path",
+    "workflow_ref",
+    "run_id",
+    "run_attempt",
+    "actor_id",
+    "app_id",
+    "event",
+)
+
+
+def _provenance_payload(fields: Mapping[str, Any]) -> bytes:
+    return canonical_json_bytes({name: fields[name] for name in _PROVENANCE_FIELDS})
+
+
+def _provenance_signature(fields: Mapping[str, Any]) -> str:
+    return hmac.new(
+        _SCANNER_PROVENANCE_KEY, _provenance_payload(fields), hashlib.sha256
+    ).hexdigest()
+
+
+class ScannerProvenance:
+    """Opaque scanner attestation issued only by the protected validation path.
+
+    Direct construction, ``copy``/``deepcopy`` and ``dataclasses.replace`` are
+    all rejected, and the field values are bound to a process-private HMAC so a
+    later in-place rewrite or a forged instance cannot pass
+    :func:`require_scanner_provenance_fields`.  Instances are minted exclusively
+    by :func:`validate_scanner_provenance` after it has checked the protected
+    scan ledger and the run evidence.
+    """
+
+    __slots__ = ("_fields", "_signature")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("ScannerProvenance is issued only by validate_scanner_provenance")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise TypeError("ScannerProvenance is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError("ScannerProvenance is immutable")
+
+    def __copy__(self) -> "ScannerProvenance":
+        raise TypeError("ScannerProvenance cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> "ScannerProvenance":
+        raise TypeError("ScannerProvenance cannot be deep-copied")
+
+    def __reduce__(self) -> Any:
+        raise TypeError("ScannerProvenance cannot be pickled")
+
+    def __getattr__(self, name: str) -> Any:
+        fields = object.__getattribute__(self, "_fields")
+        try:
+            return fields[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __repr__(self) -> str:
+        return "ScannerProvenance(<issued>)"
+
+    def as_mapping(self) -> Mapping[str, Any]:
+        return MappingProxyType(dict(self._fields))
+
+    def _signature_ok(self) -> bool:
+        return hmac.compare_digest(self._signature, _provenance_signature(self._fields))
+
+    @classmethod
+    def _issue(cls, fields: Mapping[str, Any]) -> "ScannerProvenance":
+        ordered = {name: fields[name] for name in _PROVENANCE_FIELDS}
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "_fields", MappingProxyType(ordered))
+        object.__setattr__(instance, "_signature", _provenance_signature(ordered))
+        return instance
+
+
+def require_scanner_provenance_fields(provenance: object) -> Mapping[str, Any]:
+    """Return the attested fields, or raise ``SCANNER_PROVENANCE_MISMATCH``.
+
+    A value that was not minted by :func:`validate_scanner_provenance` (forged,
+    copied, tampered or unpickled) has no valid signature and is rejected.
+    """
+
+    if not isinstance(provenance, ScannerProvenance):
+        raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_type")
+    if not provenance._signature_ok():
+        raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_signature")
+    return provenance.as_mapping()
 
 
 def _provenance_mismatch(detail: str) -> IntakeError:
@@ -508,22 +640,24 @@ def validate_scanner_provenance(
     if not isinstance(record.source_sha, str) or record.source_sha != ledger_entry.source_sha:
         raise _provenance_mismatch("source_sha")
 
-    return ScannerProvenance(
-        task_id=ledger_entry.task_id,
-        target_repo_id=ledger_entry.target_repo_id,
-        target_repository=ledger_entry.target_repository,
-        target_issue_number=ledger_entry.target_issue_number,
-        body_sha256=ledger_entry.body_sha256,
-        source_repo_id=ledger_entry.source_repo_id,
-        source_sha=ledger_entry.source_sha,
-        workflow_id=ledger_entry.workflow_id,
-        workflow_path=ledger_entry.workflow_path,
-        workflow_ref=ledger_entry.workflow_ref,
-        run_id=ledger_entry.run_id,
-        run_attempt=ledger_entry.run_attempt,
-        actor_id=ledger_entry.actor_id,
-        app_id=ledger_entry.app_id,
-        event=ledger_entry.event,
+    return ScannerProvenance._issue(
+        {
+            "task_id": ledger_entry.task_id,
+            "target_repo_id": ledger_entry.target_repo_id,
+            "target_repository": ledger_entry.target_repository,
+            "target_issue_number": ledger_entry.target_issue_number,
+            "body_sha256": ledger_entry.body_sha256,
+            "source_repo_id": ledger_entry.source_repo_id,
+            "source_sha": ledger_entry.source_sha,
+            "workflow_id": ledger_entry.workflow_id,
+            "workflow_path": ledger_entry.workflow_path,
+            "workflow_ref": ledger_entry.workflow_ref,
+            "run_id": ledger_entry.run_id,
+            "run_attempt": ledger_entry.run_attempt,
+            "actor_id": ledger_entry.actor_id,
+            "app_id": ledger_entry.app_id,
+            "event": ledger_entry.event,
+        }
     )
 
 
@@ -546,10 +680,11 @@ def authorize_scanner_issue(
     if author.kind is not AuthorKind.SCANNER:
         raise IntakeError(IntakeReason.AUTHOR_NOT_TRUSTED, "author_not_scanner")
     provenance = validate_scanner_provenance(record, run_evidence, ledger_entry, cfg)
-    if provenance.target_issue_number != meta.issue_number:
+    provenance_fields = require_scanner_provenance_fields(provenance)
+    if provenance_fields["target_issue_number"] != meta.issue_number:
         raise _provenance_mismatch("issue_binding")
-    if provenance.target_repo_id != meta.repo_id:
+    if provenance_fields["target_repo_id"] != meta.repo_id:
         raise _provenance_mismatch("repo_id_binding")
-    if provenance.target_repository != meta.repo_full_name:
+    if provenance_fields["target_repository"] != meta.repo_full_name:
         raise _provenance_mismatch("repo_name_binding")
     return provenance

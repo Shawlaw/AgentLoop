@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import pickle
 import unittest
 
-from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.identity import (
     ActorIdentity,
     AuthorKind,
     ScanRunEvidence,
     ScannerIdentity,
+    ScannerProvenance,
     ScannerTaskRecord,
     TrustedConfig,
     UpstreamAllowance,
     authorize_scanner_issue,
+    require_scanner_provenance_fields,
+    trusted_config_fingerprint,
     validate_issue_author,
     validate_scanner_provenance,
     validate_task_repository,
@@ -26,7 +32,13 @@ from .helpers import (
     SCANNER_REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
     SECOND_MAINTAINER_ACTOR_ID,
+    digest,
     expect_reason,
+    fingerprint_for,
+    make_bundle,
+    make_edited_read,
+    make_scanner_provenance_for,
+    make_body,
     make_issue_metadata,
     make_ledger_entry,
     make_run_evidence,
@@ -435,3 +447,136 @@ class ScannerCompositeTest(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+def _provenance() -> "ScannerProvenance":
+    from .helpers import make_scanner_provenance_for as build
+
+    verified, fingerprint = make_bundle()
+    return build(verified, fingerprint)
+
+
+class ScannerProvenanceCapabilityTest(unittest.TestCase):
+    """A02-03: provenance is a non-forgeable capability, not a value object."""
+
+    def setUp(self) -> None:
+        self.provenance = _provenance()
+
+    def test_direct_construction_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            ScannerProvenance()  # type: ignore[call-arg]
+
+    def test_copy_and_pickle_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            copy.copy(self.provenance)
+        with self.assertRaises(TypeError):
+            copy.deepcopy(self.provenance)
+        with self.assertRaises(TypeError):
+            pickle.dumps(self.provenance)
+        with self.assertRaises(TypeError):
+            dataclasses.replace(self.provenance)
+
+    def test_attribute_assignment_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            self.provenance.task_id = "task-" + "0" * 64  # type: ignore[misc]
+
+    def test_fields_are_attested(self) -> None:
+        fields = require_scanner_provenance_fields(self.provenance)
+        self.assertEqual(fields["task_id"], self.provenance.task_id)
+        forged = dict(fields)
+        forged["task_id"] = "task-" + "0" * 64
+        object.__setattr__(self.provenance, "_fields", forged)
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH) as _:
+            require_scanner_provenance_fields(self.provenance)
+
+    def test_forged_mapping_rejected(self) -> None:
+        with self.assertRaises(IntakeError):
+            require_scanner_provenance_fields({"task_id": "task-" + "0" * 64})
+        with self.assertRaises(IntakeError):
+            require_scanner_provenance_fields(None)
+
+    def test_authorize_scanner_issue_returns_attested_capability(self) -> None:
+        from .helpers import make_issue_metadata
+
+        verified, fingerprint = make_bundle()
+        ledger = make_ledger_entry(
+            task_id=verified.task_id,
+            body_sha256=fingerprint.body_sha256,
+            target_issue_number=fingerprint.issue_number,
+        )
+        run = make_run_evidence(issue_number=fingerprint.issue_number)
+        record = make_scanner_record(ledger=ledger)
+        meta = make_issue_metadata(
+            actor_id=SCANNER_RUNNER_ACTOR_ID, login="github-actions[bot]"
+        )
+        provenance = authorize_scanner_issue(
+            meta, record, run, ledger, make_trusted_config()
+        )
+        self.assertIsInstance(provenance, ScannerProvenance)
+        fields = require_scanner_provenance_fields(provenance)
+        self.assertEqual(fields["target_issue_number"], meta.issue_number)
+        self.assertEqual(fields["target_repo_id"], meta.repo_id)
+
+    def test_attestation_bound_to_exact_issue(self) -> None:
+        from .helpers import make_issue_metadata
+
+        verified, fingerprint = make_bundle()
+        ledger = make_ledger_entry(
+            task_id=verified.task_id,
+            body_sha256=fingerprint.body_sha256,
+            target_issue_number=fingerprint.issue_number,
+        )
+        run = make_run_evidence(issue_number=fingerprint.issue_number)
+        record = make_scanner_record(ledger=ledger)
+        meta = make_issue_metadata(
+            actor_id=SCANNER_RUNNER_ACTOR_ID, login="github-actions[bot]"
+        )
+        authorize_scanner_issue(meta, record, run, ledger, make_trusted_config())
+        other_meta = make_issue_metadata(
+            issue_number=meta.issue_number + 1,
+            actor_id=SCANNER_RUNNER_ACTOR_ID,
+            login="github-actions[bot]",
+        )
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            authorize_scanner_issue(
+                other_meta, record, run, ledger, make_trusted_config()
+            )
+
+
+class TrustedConfigFingerprintTest(unittest.TestCase):
+    """A02-01: the verification-time policy/allowlist binding is stable."""
+
+    def test_fingerprint_is_deterministic_and_order_insensitive(self) -> None:
+        first = make_trusted_config()
+        second = make_trusted_config(
+            upstreams=list(reversed([dict(item) for item in [{"repository": a.repository, "ref_prefix": a.ref_prefix, "shas": sorted(a.shas)} for a in first.upstreams]]))
+        )
+        self.assertEqual(trusted_config_fingerprint(first), trusted_config_fingerprint(second))
+
+    def test_fingerprint_changes_with_every_anchor(self) -> None:
+        base = make_trusted_config()
+        baseline = trusted_config_fingerprint(base)
+        variants = (
+            make_trusted_config(policy_revision=base.policy_revision + 1),
+            make_trusted_config(maintainer_actor_ids=(MAINTAINER_ACTOR_ID,)),
+            make_trusted_config(scanner={"workflow_id": 999}),
+            make_trusted_config(
+                upstreams=[
+                    {
+                        "repository": "Example/Upstream",
+                        "ref_prefix": "refs/heads/",
+                        "shas": ["a" * 40, "b" * 40, "c" * 40],
+                    }
+                ]
+            ),
+            make_trusted_config(repo_id=base.repo_id + 1),
+        )
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertNotEqual(baseline, trusted_config_fingerprint(variant))
+
+    def test_overlapping_scanner_and_maintainer_identity_rejected(self) -> None:
+        with expect_reason(IntakeReason.CONFIG_INVALID) as _:
+            make_trusted_config(
+                maintainer_actor_ids=(MAINTAINER_ACTOR_ID, SCANNER_RUNNER_ACTOR_ID)
+            )

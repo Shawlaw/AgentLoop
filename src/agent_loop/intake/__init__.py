@@ -1,4 +1,4 @@
-"""Trusted Issue task intake, authorization and history fingerprints (A02).
+"""Trusted Issue task intake, authorization and history fingerprints (A02, R3).
 
 This package is the offline-testable core of the control plane's Issue consumer.
 It answers three questions and refuses to answer anything else:
@@ -6,12 +6,16 @@ It answers three questions and refuses to answer anything else:
 1. *What exactly did the maintainer approve?* - the raw body bytes digest plus
    the ordered GraphQL edit IDs (:mod:`agent_loop.intake.envelope`,
    :mod:`agent_loop.intake.fingerprint`).
-2. *Who is allowed to approve it?* - only an immutable actor ID from protected
-   configuration, plus a complete scan-ledger provenance match for machine
-   created tasks (:mod:`agent_loop.intake.identity`).
+2. *Who is allowed to approve it, and on whose behalf?* - protected
+   configuration anchors, the authoritative Issue author/state metadata and, for
+   machine-created tasks, an Issue-bound scan-ledger attestation
+   (:mod:`agent_loop.intake.identity`).  The only entry that can return an allow
+   is :func:`agent_loop.intake.authorization.authorize`, which consumes an
+   opaque :class:`~agent_loop.intake.authorization.VerifiedTask` derived from the
+   approved body bytes and reads the protected ledger head itself.
 3. *Is that approval still valid right now?* - ledger revision, policy revision,
    body/version equality, path scope and a maximum 60 s freshness window that
-   only a successful same-fingerprint double read can extend
+   only a proven, timely, same-fingerprint round can extend
    (:mod:`agent_loop.intake.authorization`, :mod:`agent_loop.intake.freshness`).
 
 Everything here is deterministic, offline and dependency-injected: no network,
@@ -29,7 +33,6 @@ from .authorization import (
     VerifiedTask,
     authorization_key,
     authorize,
-    evaluate,
     require_scope,
     scope_covers,
     scope_denial,
@@ -69,14 +72,13 @@ from .freshness import (
     RoundToken,
     RoundVerification,
     Watchdog,
-    accept,
-    is_valid,
-    issue_capability,
-    remaining,
+    capability_deadline,
     remaining_from_receiver_start,
+    result_is_timely,
     revalidate_due_at,
     run_round,
-    should_accept_late_result,
+    window_is_valid,
+    window_remaining,
 )
 from .identity import (
     ActorIdentity,
@@ -91,12 +93,20 @@ from .identity import (
     TrustedConfig,
     UpstreamAllowance,
     authorize_scanner_issue,
+    require_scanner_provenance_fields,
+    trusted_config_fingerprint,
     validate_issue_author,
     validate_scanner_provenance,
     validate_task_repository,
     validate_upstream,
 )
-from .normalize import ManualIssueMeta, normalize_manual_issue
+from .normalize import (
+    MANUAL_TASK_TYPES,
+    PRIORITY_HINTS,
+    PreparedManualTask,
+    prepare_manual_task,
+    render_manual_issue_body,
+)
 from .schemas import (
     ContractSchemas,
     SUPPORTED_SCHEMA_VERSION,
@@ -170,6 +180,8 @@ __all__ = [
     "TrustedConfig",
     "UpstreamAllowance",
     "authorize_scanner_issue",
+    "require_scanner_provenance_fields",
+    "trusted_config_fingerprint",
     "validate_issue_author",
     "validate_scanner_provenance",
     "validate_task_repository",
@@ -193,7 +205,6 @@ __all__ = [
     "VerifiedTask",
     "authorization_key",
     "authorize",
-    "evaluate",
     "require_scope",
     "scope_covers",
     "scope_denial",
@@ -213,15 +224,17 @@ __all__ = [
     "RoundToken",
     "RoundVerification",
     "Watchdog",
-    "accept",
-    "is_valid",
-    "issue_capability",
-    "remaining",
+    "capability_deadline",
     "remaining_from_receiver_start",
+    "result_is_timely",
     "revalidate_due_at",
     "run_round",
-    "should_accept_late_result",
-    # normalize
-    "ManualIssueMeta",
-    "normalize_manual_issue",
+    "window_is_valid",
+    "window_remaining",
+    # normalize (preparation only)
+    "MANUAL_TASK_TYPES",
+    "PRIORITY_HINTS",
+    "PreparedManualTask",
+    "prepare_manual_task",
+    "render_manual_issue_body",
 ]

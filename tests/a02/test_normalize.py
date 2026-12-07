@@ -1,327 +1,335 @@
-"""A02 normalize tests: manual Issue to frozen-schema task, fail-closed edges."""
+"""A02 manual-Issue tests: preparation only, body-derived execution, full flow."""
 
 from __future__ import annotations
 
 import unittest
-from dataclasses import replace
 
-from agent_loop.intake.errors import IntakeError, IntakeReason
-from agent_loop.intake.normalize import ManualIssueMeta, normalize_manual_issue
+from agent_loop.intake.authorization import MemoryLedger, authorize, verify_task_from_body
+from agent_loop.intake.envelope import parse_issue_body
+from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.normalize import (
+    MANUAL_TASK_TYPES,
+    PRIORITY_HINTS,
+    PreparedManualTask,
+    prepare_manual_task,
+    render_manual_issue_body,
+)
 from agent_loop.intake.schemas import validate_task
-from agent_loop.intake.taskid import compute_maintainer_task_id
 
 from .helpers import (
     DEFAULT_SCOPE,
+    ISSUE_NUMBER,
+    MAINTAINER_ACTOR_ID,
     REPO_FULL_NAME,
-    REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
-    SECOND_MAINTAINER_ACTOR_ID,
-    digest,
     expect_reason,
+    fingerprint_for,
+    make_edited_read,
+    make_envelope_body,
     make_issue_metadata,
     make_manual_authorization_record,
-    make_manual_meta,
+    make_prepared_manual,
+    make_task,
     make_trusted_config,
+    verify_manual_body,
 )
 
-TITLE = "Add synthetic endpoint"
-REQUIREMENTS = ("Add the endpoint in src/agent_loop/intake/extra.py",)
-ACCEPTANCE = ("Tests cover the endpoint in tests/a02",)
 
-
-class NormalizeSuccessTest(unittest.TestCase):
+class PrepareManualTaskTest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = make_trusted_config()
-        self.meta = make_manual_meta()
+        self.meta = make_issue_metadata()
 
-    def _normalize(self, **overrides) -> dict:
-        arguments = {
+    def _prepare(self, **overrides):  # noqa: ANN003, ANN201
+        kwargs = {
             "issue_meta": self.meta,
             "trusted": self.config,
             "authorization_scope": DEFAULT_SCOPE,
-            "title": TITLE,
-            "requirements": REQUIREMENTS,
-            "acceptance": ACCEPTANCE,
+            "title": "Add synthetic endpoint",
+            "requirements": ["Add the endpoint in src/agent_loop/intake/extra.py"],
+            "acceptance": ["Tests cover the endpoint in tests/a02"],
         }
-        arguments.update(overrides)
-        return normalize_manual_issue(**arguments)
+        kwargs.update(overrides)
+        return prepare_manual_task(**kwargs)
 
-    def test_valid_manual_issue(self) -> None:
-        task = self._normalize()
-        validate_task(task)
-        self.assertEqual(
-            set(task),
-            {
-                "schema_version",
-                "task_id",
-                "source",
-                "type",
-                "repository",
-                "priority_hint",
-                "title",
-                "requirements",
-                "acceptance",
-            },
-        )
-        self.assertEqual(task["schema_version"], "1.0.0")
+    def test_valid_preparation(self) -> None:
+        prepared = self._prepare()
+        self.assertIsInstance(prepared, PreparedManualTask)
+        task = dict(prepared.task)
         self.assertEqual(task["source"], "maintainer")
-        self.assertEqual(task["type"], "feature")
         self.assertEqual(task["repository"], REPO_FULL_NAME)
-        self.assertEqual(task["priority_hint"], "P2")
-        self.assertEqual(task["title"], TITLE)
-        self.assertEqual(task["requirements"], list(REQUIREMENTS))
-        self.assertEqual(task["acceptance"], list(ACCEPTANCE))
-        self.assertEqual(task["task_id"], compute_maintainer_task_id(REPO_ID, self.meta.issue.issue_number))
-        self.assertNotIn("upstream", task)
+        self.assertTrue(task["task_id"].startswith("task-"))
+        self.assertEqual(len(task["task_id"]), 69)
+        self.assertEqual(task["schema_version"], "1.0.0")
+        self.assertEqual(task["requirements"], ["Add the endpoint in src/agent_loop/intake/extra.py"])
+        validate_task(task)
+        parsed = parse_issue_body(prepared.body)
+        self.assertEqual(parsed.payload, task)
 
-    def test_task_type_and_priority_from_trusted_metadata(self) -> None:
-        meta = make_manual_meta(task_type="bug", priority_hint="P1")
-        task = self._normalize(issue_meta=meta)
-        self.assertEqual(task["type"], "bug")
-        self.assertEqual(task["priority_hint"], "P1")
+    def test_prepared_task_is_read_only(self) -> None:
+        prepared = self._prepare()
+        with self.assertRaises(TypeError):
+            prepared.task["title"] = "other"  # type: ignore[index]
+        with self.assertRaises(Exception):
+            prepared.task = {}  # type: ignore[misc]
 
-    def test_control_characters_stripped(self) -> None:
-        task = self._normalize(
-            title="Fix\x00 the\nbug\tnow",
-            requirements=("Keep\r\nsource\rclean",),
-        )
-        self.assertEqual(task["title"], "Fix the bug now")
-        self.assertEqual(task["requirements"], ["Keep source clean"])
-
-    def test_unicode_preserved(self) -> None:
-        task = self._normalize(title="修复合成端点", requirements=("添加端点",), acceptance=("测试通过",))
-        self.assertEqual(task["title"], "修复合成端点")
-        self.assertEqual(task["requirements"], ["添加端点"])
-
-    def test_title_length_boundary(self) -> None:
-        task = self._normalize(title="t" * 200)
-        self.assertEqual(len(task["title"]), 200)
-
-    def test_whitespace_trimmed(self) -> None:
-        task = self._normalize(requirements=("  spaced requirement  ",))
-        self.assertEqual(task["requirements"], ["spaced requirement"])
-
-    def test_url_is_not_treated_as_scope_path(self) -> None:
-        task = self._normalize(
-            requirements=("Port behaviour described at https://github.com/Example/Other/blob/main/docs/x.md",)
-        )
-        self.assertIn("https://", task["requirements"][0])
-
-    def test_declared_paths_inside_scope(self) -> None:
-        task = self._normalize(
-            requirements=("Touch src/agent_loop/intake/errors.py and tests/a02/test_x.py",)
-        )
-        self.assertIn("src/agent_loop/intake/errors.py", task["requirements"][0])
-
-    def test_record_binding_verified(self) -> None:
-        record = make_manual_authorization_record(meta=self.meta, trusted=self.config)
-        task = self._normalize(record=record)
-        self.assertEqual(task["task_id"], record.task_id)
-
-    def test_scope_order_is_bound_to_record(self) -> None:
-        record = make_manual_authorization_record(meta=self.meta, trusted=self.config)
-        task = self._normalize(record=record, authorization_scope=tuple(record.scope))
-        self.assertEqual(task["repository"], REPO_FULL_NAME)
-
-
-class NormalizeRejectTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.config = make_trusted_config()
-        self.meta = make_manual_meta()
-
-    def _normalize(self, **overrides) -> dict:
-        arguments = {
-            "issue_meta": self.meta,
-            "trusted": self.config,
-            "authorization_scope": DEFAULT_SCOPE,
-            "title": TITLE,
-            "requirements": REQUIREMENTS,
-            "acceptance": ACCEPTANCE,
-        }
-        arguments.update(overrides)
-        return normalize_manual_issue(**arguments)
-
-    def test_bidi_and_zero_width_characters_rejected(self) -> None:
-        for title in ("Fix \u202eevil", "Fix\u200b hidden", "zero\u2060width"):
-            with self.subTest(title=title):
-                with expect_reason(IntakeReason.FIELD_INVALID):
-                    self._normalize(title=title)
-
-    def test_empty_title(self) -> None:
-        for title in ("", "   ", "\x00\x01"):
-            with self.subTest(title=title):
-                with expect_reason(IntakeReason.FIELD_INVALID):
-                    self._normalize(title=title)
-
-    def test_title_too_long(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(title="t" * 201)
-
-    def test_title_type(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(title=42)
-
-    def test_duplicate_requirements_after_cleanup(self) -> None:
-        with expect_reason(IntakeReason.DUPLICATE_ITEM):
-            self._normalize(requirements=("same requirement", "  same requirement  "))
-
-    def test_duplicate_acceptance(self) -> None:
-        with expect_reason(IntakeReason.DUPLICATE_ITEM):
-            self._normalize(acceptance=("same", "same"))
-
-    def test_too_many_items(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(requirements=tuple(f"requirement {index}" for index in range(41)))
-
-    def test_item_too_long(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(requirements=("r" * 2001,))
-
-    def test_empty_item_lists(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(requirements=())
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(acceptance=[])
-
-    def test_item_list_type(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(requirements="one string")
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(acceptance=[1, 2])
-
-    def test_empty_item_after_cleanup(self) -> None:
-        with expect_reason(IntakeReason.FIELD_INVALID):
-            self._normalize(requirements=("\x00\x01",))
-
-    def test_declared_path_outside_scope(self) -> None:
-        with expect_reason(IntakeReason.SCOPE_DENIED):
-            self._normalize(requirements=("Modify scripts/deploy.ps1",))
-
-    def test_declared_path_outside_scope_in_acceptance(self) -> None:
-        with expect_reason(IntakeReason.SCOPE_DENIED):
-            self._normalize(acceptance=("Verify .github/workflows/ci.yml",))
-
-    def test_declared_path_traversal_inside_scope_rejected(self) -> None:
-        # A path that *starts* with an approved prefix but escapes it must be
-        # rejected by the same validator require_scope uses.
-        for path in (
-            "src/agent_loop/intake/../../scripts/deploy.ps1",
-            "src/agent_loop/intake/../secrets/keys.py",
-            "src/agent_loop/intake/./x.py",
-        ):
-            with self.subTest(path=path):
-                with expect_reason(IntakeReason.SCOPE_DENIED):
-                    self._normalize(requirements=(f"Touch {path}",))
-
-    def test_path_diagnostics_never_interpolate_canary(self) -> None:
-        canary = "CANARY-1d9c3ab0"
-        error = None
-        try:
-            self._normalize(requirements=(f"Touch src/agent_loop/intake/../{canary}/x.py",))
-        except IntakeError as exc:
-            error = exc
-        self.assertIsNotNone(error)
-        self.assertIs(error.reason, IntakeReason.SCOPE_DENIED)
-        self.assertNotIn(canary, str(error))
-        self.assertNotIn(canary, repr(error))
-        self.assertNotIn(canary, error.detail)
-
-    def test_repository_mismatch(self) -> None:
-        meta = make_manual_meta(issue=make_issue_metadata(repo_id=1))
-        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
-            self._normalize(issue_meta=meta)
-        meta = make_manual_meta(issue=make_issue_metadata(repo_full_name="Example/Other"))
-        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
-            self._normalize(issue_meta=meta)
-
-    def test_untrusted_author(self) -> None:
-        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
-            self._normalize(issue_meta=make_manual_meta(issue=make_issue_metadata(actor_id=12345)))
-
-    def test_scanner_author_uses_other_path(self) -> None:
-        meta = make_manual_meta(
-            issue=make_issue_metadata(actor_id=SCANNER_RUNNER_ACTOR_ID, login="github-actions[bot]")
-        )
-        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
-            self._normalize(issue_meta=meta)
-
-    def test_closed_issue_rejected(self) -> None:
-        meta = make_manual_meta(issue=make_issue_metadata(state="closed"))
-        with expect_reason(IntakeReason.ISSUE_NOT_OPEN):
-            self._normalize(issue_meta=meta)
-
-    def test_invalid_scope(self) -> None:
-        with expect_reason(IntakeReason.SCOPE_INVALID):
-            self._normalize(authorization_scope=("../escape",))
-
-    def test_type_guards(self) -> None:
-        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
-            self._normalize(issue_meta={"issue": {}})
-        with expect_reason(IntakeReason.CONFIG_INVALID):
-            self._normalize(trusted={"repo_id": REPO_ID})
-
-    def test_record_binding_mismatches(self) -> None:
-        record = make_manual_authorization_record(meta=self.meta, trusted=self.config)
-        cases = {
-            "body_digest": replace(record, body_sha256="0" * 64),
-            "task_id": replace(record, task_id="task-" + "1" * 64),
-            "revoked": replace(record, revoked_at=1.0),
-            "scope": replace(record, scope=("src",)),
-            "actor": replace(record, actor_id=SECOND_MAINTAINER_ACTOR_ID),
-            "policy": replace(record, policy_revision=9),
-            "issue_number": replace(record, issue_number=99),
-            "repo_id": replace(record, repo_id=1),
-        }
-        expected = {
-            "body_digest": IntakeReason.DIGEST_MISMATCH,
-            "task_id": IntakeReason.TASK_ID_MISMATCH,
-            "revoked": IntakeReason.AUTHORIZATION_REVOKED,
-            "scope": IntakeReason.SCOPE_DENIED,
-            "actor": IntakeReason.AUTHOR_NOT_TRUSTED,
-            "policy": IntakeReason.AUTHORIZATION_STALE,
-            "issue_number": IntakeReason.HISTORY_DRIFT,
-            "repo_id": IntakeReason.REPOSITORY_MISMATCH,
-        }
-        for name, broken in cases.items():
-            with self.subTest(case=name):
-                with expect_reason(expected[name]):
-                    self._normalize(record=broken)
-
-    def test_record_type(self) -> None:
-        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            self._normalize(record="record")
-
-
-class ManualIssueMetaTest(unittest.TestCase):
-    def test_invalid_task_type(self) -> None:
-        for task_type in ("upstream.port", "unknown", ""):
+    def test_task_types_and_priorities(self) -> None:
+        for task_type in sorted(MANUAL_TASK_TYPES):
+            with self.subTest(task_type=task_type):
+                self.assertEqual(dict(self._prepare(task_type=task_type).task)["type"], task_type)
+        for priority in sorted(PRIORITY_HINTS):
+            with self.subTest(priority=priority):
+                self.assertEqual(
+                    dict(self._prepare(priority_hint=priority).task)["priority_hint"], priority
+                )
+        for task_type in ("merge", "", "Feature "):
             with self.subTest(task_type=task_type):
                 with expect_reason(IntakeReason.FIELD_INVALID):
-                    make_manual_meta(task_type=task_type)
-
-    def test_invalid_priority(self) -> None:
-        for priority in ("P9", "high", ""):
+                    self._prepare(task_type=task_type)
+        for priority in ("P5", "high", ""):
             with self.subTest(priority=priority):
                 with expect_reason(IntakeReason.FIELD_INVALID):
-                    make_manual_meta(priority_hint=priority)
+                    self._prepare(priority_hint=priority)
 
-    def test_invalid_body_digest(self) -> None:
+    def test_issue_author_must_be_maintainer(self) -> None:
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            self._prepare(issue_meta=make_issue_metadata(actor_id=12345))
+        with expect_reason(IntakeReason.AUTHOR_NOT_TRUSTED):
+            self._prepare(
+                issue_meta=make_issue_metadata(
+                    actor_id=SCANNER_RUNNER_ACTOR_ID, login="github-actions[bot]"
+                )
+            )
+
+    def test_closed_issue_rejected(self) -> None:
+        with expect_reason(IntakeReason.ISSUE_NOT_OPEN):
+            self._prepare(issue_meta=make_issue_metadata(state="closed"))
+
+    def test_repository_mismatch_rejected(self) -> None:
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            self._prepare(issue_meta=make_issue_metadata(repo_id=1))
+
+    def test_title_validation(self) -> None:
+        for title in ("", "   ", None, 42, ["title"]):
+            with self.subTest(title=title):
+                with expect_reason(IntakeReason.FIELD_INVALID):
+                    self._prepare(title=title)
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            self._prepare(title="x" * 201)
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            self._prepare(title="invisible\u200bcharacter")
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            self._prepare(title="bidi\u202eoverride")
+        # Control characters are normalised to spaces rather than rejected.
+        prepared = self._prepare(title="tab\tseparated")
+        self.assertEqual(dict(prepared.task)["title"], "tab separated")
+
+    def test_list_validation(self) -> None:
+        for requirements in ((), [], "single string"):
+            with self.subTest(requirements=requirements):
+                with expect_reason(IntakeReason.FIELD_INVALID):
+                    self._prepare(requirements=requirements)
+        with self.subTest(requirements=("dup", "dup")):
+            with expect_reason(IntakeReason.DUPLICATE_ITEM):
+                self._prepare(requirements=("dup", "dup"))
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            self._prepare(requirements=[f"item {i}" for i in range(41)])
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            self._prepare(requirements=["x" * 2_001])
+
+    def test_scalar_scope_rejected(self) -> None:
+        for scope in ("src", b"src", {"src": True}):
+            with self.subTest(scope=scope):
+                with expect_reason(IntakeReason.SCOPE_INVALID):
+                    self._prepare(authorization_scope=scope)
+
+    def test_scope_entries_validated(self) -> None:
+        with expect_reason(IntakeReason.SCOPE_INVALID):
+            self._prepare(authorization_scope=("/absolute",))
+        with expect_reason(IntakeReason.SCOPE_INVALID):
+            self._prepare(authorization_scope=())
+
+    def test_absolute_and_windows_declarations_rejected(self) -> None:
+        for requirement in (
+            "write to /etc/passwd",
+            "edit C:\\Windows\\system32\\drivers",
+            "use \\\\server\\share\\file.py",
+        ):
+            with self.subTest(requirement=requirement):
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    self._prepare(requirements=[requirement])
+
+    def test_extensionless_out_of_scope_declaration_rejected(self) -> None:
+        with expect_reason(IntakeReason.SCOPE_DENIED):
+            self._prepare(requirements=["run scripts/deploy now"])
+        with expect_reason(IntakeReason.SCOPE_DENIED):
+            self._prepare(acceptance=["verify release/bin"])
+
+    def test_traversal_inside_scope_prefix_rejected(self) -> None:
+        for requirement in (
+            "update src/agent_loop/intake/../secrets.py",
+            "update src/agent_loop/./intake/x.py",
+            "update src/agent_loop/intake//x.py",
+        ):
+            with self.subTest(requirement=requirement):
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    self._prepare(requirements=[requirement])
+
+    def test_punctuated_in_scope_declaration_accepted(self) -> None:
+        prepared = self._prepare(
+            requirements=["update (src/agent_loop/intake/errors.py), then tests/a02"]
+        )
+        self.assertEqual(
+            dict(prepared.task)["requirements"],
+            ["update (src/agent_loop/intake/errors.py), then tests/a02"],
+        )
+
+    def test_urls_are_not_scope_declarations(self) -> None:
+        prepared = self._prepare(
+            requirements=["see https://example.com/docs/guide for the protocol"]
+        )
+        self.assertIn("https://example.com/docs/guide", dict(prepared.task)["requirements"][0])
+
+    def test_title_path_declaration_validated(self) -> None:
+        with expect_reason(IntakeReason.SCOPE_DENIED):
+            self._prepare(title="Fix scripts/deploy")
+
+    def test_render_requires_valid_task(self) -> None:
+        task = make_task()
+        task["allow_merge"] = True
+        with expect_reason(IntakeReason.SCHEMA_INVALID):
+            render_manual_issue_body(task)
+        with expect_reason(IntakeReason.FIELD_INVALID):
+            render_manual_issue_body("not a task")  # type: ignore[arg-type]
+
+    def test_removed_pre_approval_normalizer(self) -> None:
+        import agent_loop.intake.normalize as normalize_module
+
+        self.assertFalse(hasattr(normalize_module, "normalize_manual_issue"))
+        self.assertFalse(hasattr(normalize_module, "ManualIssueMeta"))
+
+
+class FullManualFlowTest(unittest.TestCase):
+    """R2-03: executable fields derive from the approved body bytes only."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.meta = make_issue_metadata()
+        self.prepared = make_prepared_manual(trusted=self.config, issue_meta=self.meta)
+        self.read = make_edited_read(2, body=self.prepared.body)
+        self.fingerprint = fingerprint_for(self.read)
+        self.verified = verify_task_from_body(self.prepared.body, self.fingerprint, self.config)
+        self.record = make_manual_authorization_record(
+            prepared=self.prepared,
+            fingerprint=self.fingerprint,
+            trusted=self.config,
+            issue_meta=self.meta,
+        )
+        self.ledger = MemoryLedger()
+        self.ledger.append(self.record, None)
+
+    def _authorize(self, **overrides):  # noqa: ANN003, ANN201
+        kwargs = {
+            "verified": self.verified,
+            "fingerprint": self.fingerprint,
+            "issue_meta": self.meta,
+            "trusted": self.config,
+            "now": 0.0,
+        }
+        kwargs.update(overrides)
+        return authorize(self.ledger, **kwargs)
+
+    def test_complete_manual_flow_allowed(self) -> None:
+        decision = self._authorize()
+        self.assertTrue(decision.ok)
+        self.assertEqual(decision.record.task_id, self.prepared.task["task_id"])
+        self.assertEqual(self.verified.source, "maintainer")
+
+    def test_task_fields_come_from_body(self) -> None:
+        self.assertEqual(self.verified.task_id, self.prepared.task["task_id"])
+        self.assertEqual(dict(self.verified.task)["title"], self.prepared.task["title"])
+        self.assertEqual(
+            tuple(dict(self.verified.task)["requirements"]),
+            tuple(self.prepared.task["requirements"]),
+        )
+
+    def test_substituted_title_body_rejected(self) -> None:
+        substituted = make_envelope_body(
+            {**dict(self.prepared.task), "title": "Substituted title"}
+        )
         with expect_reason(IntakeReason.DIGEST_MISMATCH):
-            ManualIssueMeta(issue=make_issue_metadata(), body_sha256="not-a-digest")
+            verify_task_from_body(substituted, self.fingerprint, self.config)
 
-    def test_invalid_issue_type(self) -> None:
-        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
-            ManualIssueMeta(issue={"repo_id": REPO_ID}, body_sha256=digest("x"))  # type: ignore[arg-type]
+    def test_independently_supplied_fields_not_authorizable(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            self._authorize(verified=dict(self.prepared.task))
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            self._authorize(verified=self.prepared)
 
-    def test_meta_is_frozen(self) -> None:
-        meta = make_manual_meta()
-        with self.assertRaises(Exception):
-            meta.body_sha256 = "0" * 64  # type: ignore[misc]
+    def test_draft_rejected_by_execution_gate(self) -> None:
+        # A prepared draft is preparation only: it carries no execution authority.
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            self._authorize(verified=self.prepared.task)
 
-    def test_body_digest_bound_to_raw_bytes(self) -> None:
-        meta = make_manual_meta(body="synthetic request\n")
-        self.assertEqual(meta.body_sha256, digest("synthetic request\n"))
-        self.assertNotEqual(meta.body_sha256, digest("synthetic request"))
+    def test_record_bound_to_body_digest(self) -> None:
+        other_body = make_envelope_body(
+            {**dict(self.prepared.task), "acceptance": ["Different acceptance"]}
+        )
+        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
+        other_verified = verify_task_from_body(other_body, other_fingerprint, self.config)
+        decision = self._authorize(
+            verified=other_verified, fingerprint=other_fingerprint
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
+
+    def test_record_task_id_must_match_body_task(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(
+            make_manual_authorization_record(
+                prepared=self.prepared,
+                fingerprint=self.fingerprint,
+                trusted=self.config,
+                issue_meta=self.meta,
+                task_id="task-" + "0" * 64,
+            ),
+            None,
+        )
+        self.ledger = ledger
+        decision = self._authorize()
+        self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
+
+    def test_prepared_body_renders_valid_envelope(self) -> None:
+        parsed = parse_issue_body(self.prepared.body)
+        self.assertTrue(parsed.display_text == "")
+        self.assertEqual(parsed.payload["task_id"], self.prepared.task["task_id"])
+        self.assertEqual(parsed.body_sha256, self.fingerprint.body_sha256)
+
+
+class ManualFlowRejectionTest(unittest.TestCase):
+    def test_untrusted_author_end_to_end(self) -> None:
+        config = make_trusted_config()
+        prepared = make_prepared_manual(trusted=config)
+        fingerprint = fingerprint_for(make_edited_read(2, body=prepared.body))
+        verified = verify_task_from_body(prepared.body, fingerprint, config)
+        record = make_manual_authorization_record(
+            prepared=prepared,
+            fingerprint=fingerprint,
+            trusted=config,
+            issue_meta=make_issue_metadata(),
+        )
+        ledger = MemoryLedger()
+        ledger.append(record, None)
+        decision = authorize(
+            ledger,
+            verified=verified,
+            fingerprint=fingerprint,
+            issue_meta=make_issue_metadata(actor_id=12345, login="random"),
+            trusted=config,
+            now=0.0,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
 
 
 if __name__ == "__main__":  # pragma: no cover
