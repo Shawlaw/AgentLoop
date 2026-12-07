@@ -23,6 +23,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from ._headers import MAX_HEADER_NAME_CHARS
+from .contract import is_credential_field
 from .errors import ConfigInvalid, HeaderForbidden
 
 SESSION_HEADER: Final = "x-opencode-session"
@@ -153,9 +155,13 @@ def build_headers(
         raise ConfigInvalid("headers:type")
     if len(extra_headers) > MAX_EXTRA_HEADERS:
         raise ConfigInvalid("headers:length")
-    for raw_name, raw_value in extra_headers.items():
+    for index, (raw_name, raw_value) in enumerate(extra_headers.items()):
+        if index >= MAX_EXTRA_HEADERS:
+            raise ConfigInvalid("headers:length")
         if not isinstance(raw_name, str) or not raw_name:
             raise ConfigInvalid("header:name_type")
+        if len(raw_name) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("header:name_length")
         name = raw_name.lower()
         if not _HEADER_NAME_RE.fullmatch(name):
             raise ConfigInvalid("header:name_shape")
@@ -163,6 +169,10 @@ def build_headers(
             if name == SESSION_HEADER:
                 raise HeaderForbidden("header.session")
             raise HeaderForbidden("header.reserved")
+        if name in headers:
+            raise ConfigInvalid("headers:duplicate")
+        if is_credential_field(raw_name):
+            raise HeaderForbidden("header.credential")
         headers[name] = _require_header_value(raw_value, "value")
     return headers
 

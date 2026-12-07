@@ -209,6 +209,48 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(decision.retry_at, NOW + timedelta(minutes=5))
         self.assertFalse(decision.requires_manual_check)
 
+    def test_retry_after_unicode_digits_require_manual_check(self) -> None:
+        for raw in ("\u0661\u0662", "Mon, 07 Dec 2026 12:0\u0665:00 GMT"):
+            with self.subTest(raw=raw):
+                decision = classify(429, {"Retry-After": raw}, None, NOW, QuotaPolicy())
+                self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+                self.assertTrue(decision.requires_manual_check)
+                self.assertEqual(decision.reason, "rate_limited_no_reset")
+                self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+
+    def test_classify_bounds_header_count_before_and_during_iteration(self) -> None:
+        class NonIterableHeaders(dict):
+            def items(self):
+                raise AssertionError("oversized header mapping must not be iterated")
+
+        class UnderreportedHeaders(dict):
+            def __len__(self):
+                return 0
+
+        entries = {f"x-test-{index}": "v" for index in range(65)}
+        for headers in (NonIterableHeaders(entries), UnderreportedHeaders(entries)):
+            with self.subTest(mapping_type=type(headers).__name__):
+                with self.assertRaises(ConfigInvalid) as caught:
+                    classify(429, headers, None, NOW, QuotaPolicy())
+                self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
+                self.assertEqual(caught.exception.detail, "classify.headers:count")
+
+    def test_classify_bounds_raw_header_lengths_before_normalization(self) -> None:
+        class UnnormalizableName(str):
+            def lower(self) -> str:
+                raise AssertionError("header must be rejected before lower()")
+
+        cases = (
+            (UnnormalizableName("X" * 129), "v", "classify.headers:name_length"),
+            (UnnormalizableName("Retry-After"), "1" * 4097, "classify.headers:value_length"),
+        )
+        for name, value, detail in cases:
+            with self.subTest(detail=detail):
+                with self.assertRaises(ConfigInvalid) as caught:
+                    classify(429, {name: value}, None, NOW, QuotaPolicy())
+                self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
+                self.assertEqual(caught.exception.detail, detail)
+
     def test_retry_after_zero_retries_immediately(self) -> None:
         decision = self.decide(429, {"retry-after": "0"})
         self.assertEqual(decision.retry_at, NOW)
@@ -415,18 +457,27 @@ class ClassifyTests(unittest.TestCase):
                 self.assertTrue(decision.requires_manual_check)
 
     def test_invalid_classify_inputs_are_rejected(self) -> None:
-        with self.assertRaises(Exception):
-            self.decide(99)
-        with self.assertRaises(Exception):
-            classify(200, {}, support.usage_snapshot(), NOW.replace(tzinfo=None), QuotaPolicy())
-        with self.assertRaises(Exception):
-            classify(200, "headers", None, NOW, QuotaPolicy())  # type: ignore[arg-type]
-        with self.assertRaises(Exception):
-            classify(200, {}, "usage", NOW, QuotaPolicy())  # type: ignore[arg-type]
-        with self.assertRaises(Exception):
-            classify(200, {}, None, NOW, "policy")  # type: ignore[arg-type]
-        with self.assertRaises(ConfigInvalid):
-            classify(429, {"Retry-After": "1", "retry-after": "2"}, None, NOW, QuotaPolicy())
+        policy = QuotaPolicy()
+        cases = (
+            (99, {}, None, NOW, policy, "classify.status"),
+            (
+                200, {}, support.usage_snapshot(), NOW.replace(tzinfo=None), policy,
+                "classify.now:naive",
+            ),
+            (200, "headers", None, NOW, policy, "classify.headers"),
+            (200, {}, "usage", NOW, policy, "classify.usage"),
+            (200, {}, None, NOW, "policy", "classify.policy"),
+            (
+                429, {"Retry-After": "1", "retry-after": "2"}, None, NOW, policy,
+                "classify.headers:duplicate",
+            ),
+        )
+        for status, headers, usage, now, quota_policy, detail in cases:
+            with self.subTest(detail=detail):
+                with self.assertRaises(ConfigInvalid) as caught:
+                    classify(status, headers, usage, now, quota_policy)  # type: ignore[arg-type]
+                self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
+                self.assertEqual(caught.exception.detail, detail)
 
     def test_classify_clock_with_out_of_range_utc_offset_is_stable(self) -> None:
         moment = NOW.replace(tzinfo=support.OutOfRangeTimezone())

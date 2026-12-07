@@ -109,6 +109,32 @@ class HeaderTests(unittest.TestCase):
                         support.SESSION_VALUE, "agent-loop-test/1", {name: "canary-value"}
                     )
 
+    def test_rejects_credential_shaped_extra_header_names(self) -> None:
+        for name in ("X-API-Key", "api-key", "X-Auth-Token"):
+            with self.subTest(name=name):
+                with self.assertRaises(HeaderForbidden) as caught:
+                    build_headers(support.SESSION_VALUE, extra_headers={name: support.CANARY_API_KEY})
+                self.assertIs(caught.exception.reason, ReasonCode.HEADER_FORBIDDEN)
+                self.assertEqual(caught.exception.detail, "header.credential")
+
+    def test_rejects_case_insensitive_duplicate_extra_headers(self) -> None:
+        extra = {"X-Trace-Id": "first", "x-trace-id": "second"}
+        with self.assertRaises(ConfigInvalid) as caught:
+            build_headers(support.SESSION_VALUE, extra_headers=extra)
+        self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
+        self.assertEqual(caught.exception.detail, "headers:duplicate")
+
+    def test_rejects_overlong_extra_header_name_before_normalization(self) -> None:
+        class UnnormalizableName(str):
+            def lower(self) -> str:
+                raise AssertionError("header name must be bounded before lower()")
+
+        extra = {UnnormalizableName("X" * 129): "value"}
+        with self.assertRaises(ConfigInvalid) as caught:
+            build_headers(support.SESSION_VALUE, extra_headers=extra)
+        self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
+        self.assertEqual(caught.exception.detail, "header:name_length")
+
     def test_rejects_malformed_extra_header_names(self) -> None:
         for name in ("bad header", "header:name", "", "héader"):
             with self.subTest(name=name):

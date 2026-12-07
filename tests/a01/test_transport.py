@@ -19,6 +19,7 @@ from agent_loop.providers.opencode_go import (
     MockTransport,
     OriginNotAllowed,
     ProtocolViolation,
+    ProviderError,
     ReasonCode,
     RedirectRefused,
     RequestTooLarge,
@@ -645,6 +646,38 @@ class BrokerTransportTests(unittest.TestCase):
             transport.send(support.broker_request())
         self.assertIs(caught.exception.reason, ReasonCode.RESPONSE_TOO_LARGE)
 
+    def test_oversized_egress_bytearray_is_rejected_before_copying(self) -> None:
+        class UncopyableBody(bytearray):
+            def __len__(self) -> int:
+                return 1
+
+            def __bytes__(self) -> bytes:
+                raise AssertionError("oversized response must not be copied")
+
+        transport, _ = self.transport(
+            pin=support.verified_pin(max_response_bytes=4),
+            result=(200, {}, UncopyableBody(b"12345")),
+        )
+        with self.assertRaises(ResponseTooLarge) as caught:
+            transport.send(support.broker_request())
+        self.assertIs(caught.exception.reason, ReasonCode.RESPONSE_TOO_LARGE)
+        self.assertEqual(caught.exception.detail, "response.size")
+
+    def test_egress_bytearray_is_copied_and_counts_toward_aggregate_budget(self) -> None:
+        body = bytearray(b"{}")
+        result = (200, {"x-test": "value"}, body)
+        size = response_size(BrokerResponse(200, result[1], b"{}"))
+        transport, _ = self.transport(pin=support.verified_pin(max_response_bytes=size), result=result)
+        response = transport.send(support.broker_request())
+        self.assertIs(type(response.body), bytes)
+        self.assertEqual(response.body, b"{}")
+
+        transport, _ = self.transport(
+            pin=support.verified_pin(max_response_bytes=size - 1), result=result
+        )
+        with self.assertRaises(ResponseTooLarge):
+            transport.send(support.broker_request())
+
     def test_redirects_are_refused(self) -> None:
         for status in (301, 302, 303, 307, 308):
             with self.subTest(status=status):
@@ -673,6 +706,27 @@ class BrokerTransportTests(unittest.TestCase):
         with self.assertRaises(DeadlineExceeded) as caught:
             transport.send(support.broker_request())
         self.assertIn("egress.deadline", caught.exception.detail)
+
+    def test_egress_provider_error_details_are_redacted(self) -> None:
+        canary = support.CANARY_API_KEY
+        cases = (
+            (ProviderError(ReasonCode.RESPONSE_TOO_LARGE, canary), ResponseTooLarge, "egress.error"),
+            (DeadlineExceeded(canary), DeadlineExceeded, "egress.deadline"),
+            (TransportTimeout(canary), TransportTimeout, "egress.timeout"),
+        )
+        for injected, expected_type, detail in cases:
+            with self.subTest(reason=injected.reason):
+                transport, egress = self.transport(result=injected)
+                with self.assertRaises(ProviderError) as caught:
+                    transport.send(support.broker_request())
+                error = caught.exception
+                self.assertNotIn(canary, str(error))
+                self.assertNotIn(canary, repr(error.to_dict()))
+                self.assertIsInstance(error, expected_type)
+                self.assertIsNot(error, injected)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(error.to_dict(), {"reason": injected.reason.value, "detail": detail})
+                self.assertEqual(len(egress.calls), 1)
 
     def test_unknown_egress_exception_is_protocol_violation(self) -> None:
         transport, _ = self.transport(result=RuntimeError("boom"))

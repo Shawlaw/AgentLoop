@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Final
 
+from ._headers import MAX_HEADER_NAME_CHARS, MAX_HEADER_VALUE_CHARS, MAX_RESPONSE_HEADERS
 from ._json import MAX_USAGE_BYTES, JsonRejected, strict_load_object
 from .errors import ConfigInvalid, ProtocolViolation
 
@@ -326,7 +327,7 @@ def _parse_retry_after(
     ``OverflowError`` out of a provider 429.
     """
 
-    if not isinstance(raw, str) or not raw or raw != raw.strip():
+    if not isinstance(raw, str) or not raw or not raw.isascii() or raw != raw.strip():
         return None, False
     delay: float
     if raw.isdigit():
@@ -399,10 +400,18 @@ def _retry_candidates(
 def _normalize_headers(headers: object) -> dict[str, str]:
     if not isinstance(headers, Mapping):
         raise ConfigInvalid("classify.headers")
+    if len(headers) > MAX_RESPONSE_HEADERS:
+        raise ConfigInvalid("classify.headers:count")
     normalized: dict[str, str] = {}
-    for key, value in headers.items():
+    for index, (key, value) in enumerate(headers.items()):
+        if index >= MAX_RESPONSE_HEADERS:
+            raise ConfigInvalid("classify.headers:count")
         if not isinstance(key, str) or not isinstance(value, str):
             raise ConfigInvalid("classify.headers")
+        if len(key) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("classify.headers:name_length")
+        if len(value) > MAX_HEADER_VALUE_CHARS:
+            raise ConfigInvalid("classify.headers:value_length")
         lowered = key.lower()
         if lowered in normalized:
             raise ConfigInvalid("classify.headers:duplicate")

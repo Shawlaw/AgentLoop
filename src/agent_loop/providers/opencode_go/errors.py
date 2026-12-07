@@ -135,6 +135,48 @@ class TransportTimeout(PossiblyBilledTimeout):
         PossiblyBilledTimeout.__init__(self, detail)
 
 
+_DEPENDENCY_ERROR_TYPES: Final = {
+    error_type.reason: error_type
+    for error_type in (
+        LiveExecutionBlocked,
+        ModelNotAllowed,
+        OriginNotAllowed,
+        TlsRequired,
+        RedirectRefused,
+        RequestTooLarge,
+        ResponseTooLarge,
+        ProtocolViolation,
+        AuthBlocked,
+        QuotaExhausted,
+        RateLimited,
+        TransientUpstream,
+        UnknownUsage,
+        ConfigInvalid,
+        HeaderForbidden,
+    )
+}
+
+
+def _translate_dependency_error(
+    error: Exception, source: str, *, timeout_type: type[ProviderError]
+) -> ProviderError:
+    """Use local details and exception types at an injected dependency boundary."""
+
+    reason = getattr(error, "reason", None) if isinstance(error, ProviderError) else None
+    if (
+        isinstance(error, (TimeoutError, TransportTimeout))
+        or reason is ReasonCode.POSSIBLY_BILLED_TIMEOUT
+    ):
+        return timeout_type(f"{source}.timeout")
+    if reason is ReasonCode.DEADLINE_EXCEEDED:
+        return DeadlineExceeded(f"{source}.deadline")
+    if isinstance(reason, ReasonCode):
+        error_type = _DEPENDENCY_ERROR_TYPES.get(reason, ProtocolViolation)
+    else:
+        error_type = ProtocolViolation
+    return error_type(f"{source}.error")
+
+
 __all__ = [
     "MAX_DETAIL_CHARS",
     "ReasonCode",

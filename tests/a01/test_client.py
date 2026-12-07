@@ -26,6 +26,7 @@ from agent_loop.providers.opencode_go import (
     OpenCodeGoClient,
     PossiblyBilledTimeout,
     ProtocolViolation,
+    ProviderError,
     QuotaExhausted,
     QuotaPolicy,
     RateLimited,
@@ -945,6 +946,38 @@ class ClientRetryTests(unittest.TestCase):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertEqual(len(transport.requests), 1)
 
+    def test_custom_transport_provider_error_details_are_redacted(self) -> None:
+        class RaisingTransport:
+            def __init__(self, error: ProviderError) -> None:
+                self.error = error
+                self.calls = 0
+
+            def send(self, request, *, deadline=None):
+                self.calls += 1
+                raise self.error
+
+        canary = support.CANARY_CAPABILITY_TOKEN
+        cases = (
+            (ProtocolViolation(canary), ProtocolViolation, "transport.error"),
+            (ProviderError(ReasonCode.DEADLINE_EXCEEDED, canary), DeadlineExceeded, "transport.deadline"),
+            (PossiblyBilledTimeout(canary), PossiblyBilledTimeout, "transport.timeout"),
+            (TransientUpstream(canary), TransientUpstream, "transport.error"),
+        )
+        for injected, expected_type, detail in cases:
+            with self.subTest(reason=injected.reason):
+                transport = RaisingTransport(injected)
+                client, _ = make_client(transport=transport)
+                with self.assertRaises(ProviderError) as caught:
+                    client.run_task(PAYLOAD, support.SESSION_VALUE, support.capability())
+                error = caught.exception
+                self.assertNotIn(canary, str(error))
+                self.assertNotIn(canary, repr(error.to_dict()))
+                self.assertIsInstance(error, expected_type)
+                self.assertIsNot(error, injected)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(error.to_dict(), {"reason": injected.reason.value, "detail": detail})
+                self.assertEqual(transport.calls, 1)
+
     def test_unknown_transport_error_is_not_retried(self) -> None:
         client, transport = make_client([RuntimeError("boom")])
         with self.assertRaises(ProtocolViolation) as caught:
@@ -1347,6 +1380,20 @@ class ClientDependencyTests(unittest.TestCase):
         self.assertEqual(mask_capability(capability), "role=worker task=task-can")
         with self.assertRaises(ConfigInvalid):
             mask_capability("capability")  # type: ignore[arg-type]
+
+    def test_capability_audit_representations_hide_token_in_role(self) -> None:
+        token = "synthetic-role-token"
+        for role in (token, f"worker-{token}"):
+            with self.subTest(role=role):
+                capability = Capability(
+                    task_id="task-canary-12345678",
+                    role=role,
+                    expires_at=support.FIXED_NOW + timedelta(minutes=1),
+                    token=token,
+                )
+                for render in (repr, mask_capability):
+                    with self.subTest(render=render.__name__):
+                        self.assertNotIn(token, render(capability))
 
 
 class ClientBrokerTransportIntegrationTests(unittest.TestCase):

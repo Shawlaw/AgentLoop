@@ -52,8 +52,8 @@ from .errors import (
     RequestTooLarge,
     ResponseTooLarge,
     TransientUpstream,
-    TransportTimeout,
     UnknownUsage,
+    _translate_dependency_error,
 )
 from .result import RESULT_KEYS_WITHOUT_USAGE, TaskResult
 from .session import (
@@ -132,8 +132,8 @@ class Capability:
         object.__setattr__(self, "expires_at", normalized_expiry)
 
     def __repr__(self) -> str:
-        # Metadata only: no token, no expiry, no full task id.
-        return f"Capability(role={self.role}, task_id={self.task_id[:8]})"
+        rendered = f"Capability(role={self.role}, task_id={self.task_id[:8]})"
+        return "Capability(...)" if self.token in rendered else rendered
 
 
 def mask_capability(capability: Capability) -> str:
@@ -141,7 +141,8 @@ def mask_capability(capability: Capability) -> str:
 
     if not isinstance(capability, Capability):
         raise ConfigInvalid("capability.type")
-    return f"role={capability.role} task={capability.task_id[:8]}"
+    rendered = f"role={capability.role} task={capability.task_id[:8]}"
+    return "<redacted>" if capability.token in rendered else rendered
 
 
 def _system_clock() -> datetime:
@@ -392,17 +393,16 @@ class OpenCodeGoClient:
     def _send(self, request: BrokerRequest, deadline: datetime) -> BrokerResponse:
         try:
             response = self._transport.send(request, deadline=deadline)
-        except TransportTimeout:
-            raise PossiblyBilledTimeout("transport.timeout") from None
-        except TimeoutError:
-            raise PossiblyBilledTimeout("transport.timeout") from None
-        except ProviderError:
-            raise
-        except Exception:
-            raise ProtocolViolation("transport.error") from None
-        if not isinstance(response, BrokerResponse):
-            raise ProtocolViolation("transport.response_type")
-        return response
+        except Exception as exc:
+            error = _translate_dependency_error(
+                exc, "transport", timeout_type=PossiblyBilledTimeout
+            )
+        else:
+            if not isinstance(response, BrokerResponse):
+                raise ProtocolViolation("transport.response_type")
+            return response
+        # Raise outside the handler so the transport's exception is not chained.
+        raise error from None
 
     def _finish_success(
         self, response: BrokerResponse, session_id: SessionId, capability: Capability

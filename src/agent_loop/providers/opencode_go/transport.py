@@ -39,6 +39,7 @@ from types import MappingProxyType
 from typing import Final, Protocol
 from urllib.parse import unquote, urlsplit
 
+from ._headers import MAX_HEADER_NAME_CHARS, MAX_HEADER_VALUE_CHARS, MAX_RESPONSE_HEADERS
 from .config import ProviderPin
 from .errors import (
     ConfigInvalid,
@@ -52,6 +53,7 @@ from .errors import (
     ResponseTooLarge,
     TlsRequired,
     TransportTimeout,
+    _translate_dependency_error,
 )
 from .session import SESSION_HEADER, SessionId
 
@@ -60,9 +62,6 @@ REQUEST_HEADER_ALLOWLIST: Final = frozenset({"content-type", "user-agent"})
 MAX_REQUEST_HEADERS: Final = len(REQUEST_HEADER_ALLOWLIST)
 MAX_PATH_CHARS: Final = 2048
 MAX_ORIGIN_CHARS: Final = 512
-MAX_HEADER_VALUE_CHARS: Final = 4096
-MAX_HEADER_NAME_CHARS: Final = 128
-MAX_RESPONSE_HEADERS: Final = 64
 
 _REDIRECT_STATUS_MIN: Final = 300
 _REDIRECT_STATUS_MAX: Final = 399
@@ -481,7 +480,7 @@ def response_size(response: BrokerResponse) -> int:
     return header_bytes + len(response.body) + 12  # status line / framing overhead
 
 
-def _coerce_egress_result(raw: object) -> tuple[int, Mapping[str, str], bytes]:
+def _validate_egress_result(raw: object) -> tuple[int, Mapping[str, str], bytes | bytearray]:
     if not isinstance(raw, (tuple, list)) or len(raw) != 3:
         raise ProtocolViolation("egress.result_shape")
     status, headers, body = raw
@@ -489,9 +488,7 @@ def _coerce_egress_result(raw: object) -> tuple[int, Mapping[str, str], bytes]:
         raise ProtocolViolation("egress.status")
     if not isinstance(headers, Mapping):
         raise ProtocolViolation("egress.headers")
-    if isinstance(body, bytearray):
-        body = bytes(body)
-    if not isinstance(body, bytes):
+    if not isinstance(body, (bytes, bytearray)):
         raise ProtocolViolation("egress.body")
     return status, headers, body
 
@@ -542,20 +539,24 @@ class BrokerTransport:
                 connect_timeout_s=snapshot.connect_timeout_s,
                 deadline=snapshot.deadline,
             )
-        except TransportTimeout:
-            raise
-        except TimeoutError:
-            raise TransportTimeout("egress.timeout") from None
-        except ProviderError:
-            raise
-        except Exception:
-            raise ProtocolViolation("egress.error") from None
+        except Exception as exc:
+            error = _translate_dependency_error(exc, "egress", timeout_type=TransportTimeout)
+        else:
+            return self._validate_response(raw, snapshot.deadline)
+        # Raise outside the handler so the broker's exception is not chained.
+        raise error from None
 
-        status, headers, body = _coerce_egress_result(raw)
+    # -- internals ---------------------------------------------------------
+
+    def _validate_response(self, raw: object, deadline: datetime) -> BrokerResponse:
+        status, headers, body = _validate_egress_result(raw)
         if len(headers) > MAX_RESPONSE_HEADERS:
             raise ProtocolViolation("response.headers:count")
-        if len(body) > self._pin.max_response_bytes:
+        body_bytes = bytearray.__len__(body) if isinstance(body, bytearray) else len(body)
+        if body_bytes > self._pin.max_response_bytes:
             raise ResponseTooLarge("response.size")
+        if isinstance(body, bytearray):
+            body = bytes(body)
         try:
             response = BrokerResponse(status=status, headers=headers, body=body)
         except ProviderError as exc:
@@ -563,13 +564,11 @@ class BrokerTransport:
 
         if response_size(response) > self._pin.max_response_bytes:
             raise ResponseTooLarge("response.size")
-        if _now_utc(self._clock) >= snapshot.deadline:
+        if _now_utc(self._clock) >= deadline:
             raise DeadlineExceeded("response.deadline")
         if _REDIRECT_STATUS_MIN <= response.status <= _REDIRECT_STATUS_MAX:
             raise RedirectRefused("status:redirect")
         return response
-
-    # -- internals ---------------------------------------------------------
 
     def _snapshot(self, request: BrokerRequest, deadline: datetime | None) -> _RequestSnapshot:
         origin = _validate_origin(request.origin)
