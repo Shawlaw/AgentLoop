@@ -63,6 +63,7 @@ MAX_URL_CHARS: Final = 512
 
 _SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _MODEL_RE: Final = re.compile(r"^opencode-go/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ASCII_PORT_RE: Final = re.compile(r"^[0-9]{1,5}$")
 _HOST_LABEL: Final = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST_RE: Final = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
 
@@ -114,14 +115,14 @@ def _normalize_origin(value: object, name: str) -> str:
     if len(host) > 253 or not _HOST_RE.fullmatch(host):
         raise ConfigInvalid(f"field.{name}:host")
     if separator:
-        if (
-            not port.isdigit()
-            or port.startswith("0")
-            or len(port) > 5
-            or not 1 <= int(port) <= 65535
-        ):
+        # ASCII digits only: Unicode digits pass ``str.isdigit`` but either
+        # fail ``int`` (superscripts) or normalize silently (Arabic-Indic).
+        if not _ASCII_PORT_RE.fullmatch(port):
             raise ConfigInvalid(f"field.{name}:port")
-        return f"https://{host}:{int(port)}"
+        port_number = int(port)
+        if not 1 <= port_number <= 65535 or str(port_number) != port:
+            raise ConfigInvalid(f"field.{name}:port")
+        return f"https://{host}:{port_number}"
     return f"https://{host}"
 
 
@@ -141,6 +142,14 @@ def _normalize_source(value: object, name: str) -> str:
         raise ConfigInvalid(f"field.{name}:host")
     if len(parts.hostname) > 253 or not _HOST_RE.fullmatch(parts.hostname):
         raise ConfigInvalid(f"field.{name}:host")
+    authority = parts.netloc
+    if ":" in authority:
+        port_text = authority.rsplit(":", 1)[1]
+        if not _ASCII_PORT_RE.fullmatch(port_text):
+            raise ConfigInvalid(f"field.{name}:port")
+        port_number = int(port_text)
+        if not 1 <= port_number <= 65535 or str(port_number) != port_text:
+            raise ConfigInvalid(f"field.{name}:port")
     return text
 
 
@@ -184,7 +193,10 @@ def _bounded_int(value: object, name: str, low: int, high: int) -> int:
 def _bounded_seconds(value: object, name: str, low: float, high: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigInvalid(f"field.{name}:type")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ConfigInvalid(f"field.{name}:range") from None
     if not math.isfinite(number):
         raise ConfigInvalid(f"field.{name}:non_finite")
     if not low <= number <= high:

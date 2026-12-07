@@ -36,7 +36,10 @@ WINDOW_KINDS: Final = ("five_hour", "weekly", "monthly")
 MAX_WINDOWS: Final = 3
 
 REASON_OK: Final = "ok"
-REASON_TIMEOUT: Final = "timeout"
+REASON_POSSIBLY_BILLED_TIMEOUT: Final = "POSSIBLY_BILLED_TIMEOUT"
+#: Backwards-compatible alias: the classifier has always emitted one timeout
+#: reason, and the stable code is now the ``ReasonCode`` value.
+REASON_TIMEOUT: Final = REASON_POSSIBLY_BILLED_TIMEOUT
 REASON_RATE_LIMITED: Final = "rate_limited"
 REASON_RATE_LIMITED_NO_RESET: Final = "rate_limited_no_reset"
 REASON_RETRY_AFTER_CLAMPED: Final = "retry_after_clamped"
@@ -55,7 +58,10 @@ def _require_utc_now(now: object, name: str) -> datetime:
     offset = now.utcoffset()
     if now.tzinfo is None or offset is None:
         raise ConfigInvalid(f"{name}:naive")
-    return now.astimezone(timezone.utc)
+    try:
+        return now.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        raise ConfigInvalid(f"{name}:range") from None
 
 
 def _require_int(value: object, name: str) -> int:
@@ -81,7 +87,12 @@ def _parse_reset(value: object) -> datetime:
     offset = moment.utcoffset()
     if moment.tzinfo is None or offset is None:
         raise ProtocolViolation("usage.reset_at")
-    return moment.astimezone(timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        # A shape-valid timestamp near the datetime boundary can overflow when
+        # converted to UTC; it is not a usable reset value either way.
+        raise ProtocolViolation("usage.reset_at") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +223,13 @@ class DecisionKind(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class QuotaPolicy:
-    """Bounded retry policy; values are validated so no caller can lift limits."""
+    """Bounded retry policy; values are validated so no caller can lift limits.
+
+    ``success_requires_usage`` is retained for API compatibility only.  The
+    classifier is fail-closed: a successful response without usage is
+    ``UNKNOWN`` with manual review under **every** policy, so the flag cannot
+    be used to weaken the usage requirement.
+    """
 
     bounded_backoff_s: float = 60.0
     max_retry_after_s: float = 86400.0
@@ -261,7 +278,12 @@ class QuotaDecision:
 def _parse_retry_after(
     raw: object, now: datetime, policy: QuotaPolicy
 ) -> tuple[datetime | None, bool]:
-    """Return ``(retry_at, clamped)``; untrusted values yield ``(None, False)``."""
+    """Return ``(retry_at, clamped)``; untrusted or expired values yield ``None``.
+
+    A numeric delay of ``0`` is an explicit, trusted "retry now".  An
+    HTTP-date that is already in the past is treated as expired and therefore
+    not trustworthy for scheduling.
+    """
 
     if not isinstance(raw, str) or not raw or raw != raw.strip():
         return None, False
@@ -280,8 +302,8 @@ def _parse_retry_after(
         if moment.tzinfo is None or offset is None:
             return None, False
         delay = (moment.astimezone(timezone.utc) - now).total_seconds()
-    if delay < 0:
-        delay = 0.0
+        if delay < 0:
+            return None, False
     clamped = False
     if delay > policy.max_retry_after_s:
         delay = policy.max_retry_after_s
@@ -295,6 +317,8 @@ def _retry_candidates(
     now: datetime,
     policy: QuotaPolicy,
 ) -> tuple[list[datetime], bool]:
+    """Trusted future retry candidates only; expired resets are excluded."""
+
     candidates: list[datetime] = []
     clamped = False
     parsed, was_clamped = _parse_retry_after(headers.get("retry-after"), now, policy)
@@ -302,8 +326,10 @@ def _retry_candidates(
         candidates.append(parsed)
         clamped = was_clamped
     if usage is not None:
-        candidates.extend(window.reset_at for window in usage.windows)
-    return [candidate if candidate > now else now for candidate in candidates], clamped
+        candidates.extend(
+            window.reset_at for window in usage.windows if window.reset_at > now
+        )
+    return candidates, clamped
 
 
 def _normalize_headers(headers: object) -> dict[str, str]:
@@ -329,9 +355,9 @@ def classify(
 ) -> QuotaDecision:
     """Classify one provider outcome into a :class:`QuotaDecision`.
 
-    ``status=None`` means the transport timed out; ``status=200`` means the
-    call succeeded (usage is required unless ``policy.success_requires_usage``
-    is explicitly disabled).
+    ``status=None`` means the transport timed out and yields a stable
+    ``POSSIBLY_BILLED_TIMEOUT`` reason.  ``status=200`` without usage is always
+    ``UNKNOWN`` with manual review (fail-closed, regardless of policy).
     """
 
     now_utc = _require_utc_now(now, "classify.now")
@@ -346,7 +372,7 @@ def classify(
         raise ConfigInvalid("classify.status")
 
     if status is None:
-        return QuotaDecision(DecisionKind.UNKNOWN, None, True, REASON_TIMEOUT)
+        return QuotaDecision(DecisionKind.UNKNOWN, None, True, REASON_POSSIBLY_BILLED_TIMEOUT)
     if status in (401, 403):
         return QuotaDecision(DecisionKind.AUTH_BLOCKED, None, False, f"status:{status}")
     if status == 429:
@@ -369,7 +395,7 @@ def classify(
     if 500 <= status <= 599:
         return QuotaDecision(DecisionKind.TRANSIENT, None, False, f"status:{status}")
     if status == 200:
-        if usage is None and policy.success_requires_usage:
+        if usage is None:
             return QuotaDecision(DecisionKind.UNKNOWN, None, True, REASON_USAGE_MISSING)
         return QuotaDecision(DecisionKind.OK, None, False, REASON_OK)
     return QuotaDecision(DecisionKind.UNKNOWN, None, True, f"status:{status}")
@@ -379,6 +405,7 @@ __all__ = [
     "WINDOW_KINDS",
     "MAX_WINDOWS",
     "REASON_OK",
+    "REASON_POSSIBLY_BILLED_TIMEOUT",
     "REASON_TIMEOUT",
     "REASON_RATE_LIMITED",
     "REASON_RATE_LIMITED_NO_RESET",

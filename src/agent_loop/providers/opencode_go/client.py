@@ -3,22 +3,26 @@
 Threat boundary
 ---------------
 The client holds **no provider credential**.  It receives a short-lived
-supervisor :class:`Capability`, but that token is used only for local
-expiry checks and sanitized audit context; it is never serialized into the
-request body, headers, return values or ``repr``.  The broker (A04) owns the
-real key and injects it outside this process.
+supervisor :class:`Capability`, but that token is used only for local expiry
+checks, as a forbidden-echo marker and for sanitized audit context; it is
+never serialized into the request body, headers, return values or ``repr``.
 
 One ``run_task`` call performs, in order:
 
 1. ``pin.require_verified()`` - any ``UNVERIFIED`` pin blocks live execution;
 2. capability expiry check against the injected clock;
-3. payload validation (exact ``model``/``task`` keys) and model allowlist;
-4. canonical JSON body construction (compact, ASCII-only, no non-finite
-   numbers) and a size pre-check;
-5. one or more transport attempts under an explicit transient budget - only
-   ``TRANSIENT_UPSTREAM`` is retried, never ``429``, timeouts or unknowns;
-6. response classification and, on ``200``, strict result parsing plus model
-   and session verification.
+3. payload shape + model allowlist checks;
+4. **control-plane projection** of the caller task through
+   :func:`agent_loop.providers.opencode_go.contract.project_task` (detached
+   JSON-only tree, credential-shaped field names and capability-token echoes
+   rejected, depth/node/byte budgets enforced *before* serialization);
+5. canonical compact ASCII JSON serialization and an exact size check;
+6. one or more transport attempts under an explicit transient budget and a
+   pin-derived overall deadline - only ``TRANSIENT_UPSTREAM`` is retried, and
+   never past the deadline; ``429``, timeouts and unknowns are never retried;
+7. response aggregate-size, exact ``application/json`` content-type and strict
+   result parsing, model/session verification and capability-token echo
+   rejection; all ``repr`` output is metadata-only.
 
 All dependencies (transport, session factory, clock, quota policy) are
 injected so tests are deterministic and no global state is used.
@@ -30,13 +34,15 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 from .config import ProviderPin
+from .contract import project_task
 from .errors import (
     AuthBlocked,
     ConfigInvalid,
+    DeadlineExceeded,
     PossiblyBilledTimeout,
     ProtocolViolation,
     ProviderError,
@@ -51,14 +57,22 @@ from .errors import (
 from .result import TaskResult
 from .session import (
     DEFAULT_USER_AGENT,
+    SESSION_HEADER,
     SessionFactory,
     SessionId,
     build_headers,
     default_session_factory,
 )
-from .transport import BrokerRequest, BrokerResponse, Transport
+from .transport import (
+    MAX_RESPONSE_HEADERS,
+    BrokerRequest,
+    BrokerResponse,
+    Transport,
+    is_json_content_type,
+    response_size,
+)
 from .usage import (
-    REASON_TIMEOUT,
+    REASON_POSSIBLY_BILLED_TIMEOUT,
     REASON_USAGE_MISSING,
     DecisionKind,
     QuotaDecision,
@@ -85,8 +99,9 @@ TOKEN_MAX_CHARS: Final = 512
 class Capability:
     """Short-lived supervisor authorization for one role/task pair.
 
-    ``token`` is a secret capability; ``repr=True`` is deliberately disabled
-    so it cannot leak through logs or exception tracebacks.
+    ``token`` is a secret capability and ``expires_at`` is control-plane
+    metadata; both are omitted from ``repr``.  The only representation allowed
+    in logs is the masked role plus the first eight task-id characters.
     """
 
     task_id: str
@@ -110,6 +125,10 @@ class Capability:
         if expires_at.tzinfo is None or expires_at.utcoffset() is None:
             raise ConfigInvalid("capability.expires_at:naive")
         object.__setattr__(self, "expires_at", expires_at.astimezone(timezone.utc))
+
+    def __repr__(self) -> str:
+        # Metadata only: no token, no expiry, no full task id.
+        return f"Capability(role={self.role}, task_id={self.task_id[:8]})"
 
 
 def mask_capability(capability: Capability) -> str:
@@ -195,8 +214,9 @@ class OpenCodeGoClient:
         """Execute one bounded task request and return the validated result.
 
         Retry pacing is deliberately outside this adapter: a transient retry is
-        attempted immediately within the explicit attempt budget, and the broker
-        or supervisor owns scheduling.  Nothing here sleeps.
+        attempted immediately within the explicit attempt budget and the
+        pin-derived deadline, and the broker or supervisor owns scheduling.
+        Nothing here sleeps.
         """
 
         self._pin.require_verified()
@@ -210,26 +230,32 @@ class OpenCodeGoClient:
         else:
             session_id = SessionId.coerce(session)
 
-        body = self._build_body(model, task)
-        if len(body) > self._pin.max_request_bytes:
-            raise RequestTooLarge("request.body")
-
+        body = self._build_body(model, task, capability)
         headers = build_headers(session_id, self._user_agent)
+        # The session travels as a validated field; its header is derived at
+        # broker handoff and may not be caller-injected.
+        headers.pop(SESSION_HEADER, None)
         request = BrokerRequest(
             origin=self._pin.primary_origin,
             method=REQUEST_METHOD,
             path=INFERENCE_PATH,
             headers=headers,
             body=body,
+            session=session_id,
         )
 
+        deadline = self._now() + timedelta(seconds=self._pin.max_total_s)
         attempt = 1
         while True:
-            response = self._send(request)
-            if len(response.body) > self._pin.max_response_bytes:
-                raise ResponseTooLarge("response.body")
+            if self._now() > deadline:
+                raise DeadlineExceeded("client.deadline")
+            response = self._send(request, deadline)
+            if len(response.headers) > MAX_RESPONSE_HEADERS:
+                raise ProtocolViolation("response.headers:count")
+            if response_size(response) > self._pin.max_response_bytes:
+                raise ResponseTooLarge("response.size")
             if response.status == 200:
-                return self._finish_success(response, session_id)
+                return self._finish_success(response, session_id, capability)
             usage = self._try_parse_usage(response)
             decision = classify(
                 response.status,
@@ -280,22 +306,29 @@ class OpenCodeGoClient:
             raise ProtocolViolation("payload.model")
         return model, payload["task"]
 
-    @staticmethod
-    def _build_body(model: str, task: object) -> bytes:
+    def _build_body(self, model: str, task: object, capability: Capability) -> bytes:
+        projected = project_task(
+            task, capability_token=capability.token, max_bytes=self._pin.max_request_bytes
+        )
         try:
             text = json.dumps(
-                {"model": model, "task": task},
+                {"model": model, "task": projected},
                 ensure_ascii=True,
                 separators=(",", ":"),
                 allow_nan=False,
             )
+        except RecursionError:
+            raise ProtocolViolation("payload.depth") from None
         except (TypeError, ValueError):
             raise ProtocolViolation("payload.serialize") from None
-        return text.encode("ascii")
+        body = text.encode("ascii")
+        if len(body) > self._pin.max_request_bytes:
+            raise RequestTooLarge("payload.size")
+        return body
 
-    def _send(self, request: BrokerRequest) -> BrokerResponse:
+    def _send(self, request: BrokerRequest, deadline: datetime) -> BrokerResponse:
         try:
-            response = self._transport.send(request)
+            response = self._transport.send(request, deadline=deadline)
         except TransportTimeout:
             raise PossiblyBilledTimeout("transport.timeout") from None
         except TimeoutError:
@@ -308,9 +341,11 @@ class OpenCodeGoClient:
             raise ProtocolViolation("transport.response_type")
         return response
 
-    def _finish_success(self, response: BrokerResponse, session_id: SessionId) -> TaskResult:
+    def _finish_success(
+        self, response: BrokerResponse, session_id: SessionId, capability: Capability
+    ) -> TaskResult:
         content_type = response.header("content-type")
-        if content_type is None or not content_type.lower().startswith("application/json"):
+        if not is_json_content_type(content_type):
             raise ProtocolViolation("response.content_type")
         result = TaskResult.parse(
             response.body, session_id, max_bytes=self._pin.max_response_bytes
@@ -325,13 +360,20 @@ class OpenCodeGoClient:
         if decision.kind is not DecisionKind.OK:
             raise ProtocolViolation(f"outcome:{decision.reason}")
         self._pin.require_model(result.model)
+        self._reject_capability_reflection(result, capability.token)
         return result
+
+    @staticmethod
+    def _reject_capability_reflection(result: TaskResult, token: str) -> None:
+        haystacks = [result.summary, result.model, *result.files_changed]
+        for value in haystacks:
+            if token in value:
+                raise ProtocolViolation("result.capability_reflection")
 
     def _try_parse_usage(self, response: BrokerResponse) -> UsageSnapshot | None:
         if not response.body:
             return None
-        content_type = response.header("content-type")
-        if content_type is None or not content_type.lower().startswith("application/json"):
+        if not is_json_content_type(response.header("content-type")):
             return None
         try:
             return UsageSnapshot.parse(
@@ -350,7 +392,7 @@ class OpenCodeGoClient:
         if decision.kind is DecisionKind.TRANSIENT:
             raise TransientUpstream(f"attempts:{self._max_attempts}")
         if decision.kind is DecisionKind.UNKNOWN:
-            if decision.reason == REASON_TIMEOUT:
+            if decision.reason == REASON_POSSIBLY_BILLED_TIMEOUT:
                 raise PossiblyBilledTimeout("timeout")
             if decision.reason == REASON_USAGE_MISSING:
                 raise UnknownUsage("usage.missing")

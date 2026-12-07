@@ -1,4 +1,4 @@
-"""Packaged PIN status and blocked live-execution tests (test_pin_status.py).
+"""Packaged PIN status and blocked live-execution tests (test_pin_status.py, R2).
 
 The real ``opencode run`` smoke test is BLOCKED by missing real-environment
 facts (CLI absent, no owner key, unverified Go terms/usage).  It is recorded
@@ -13,7 +13,6 @@ import unittest
 from agent_loop.providers.opencode_go import (
     INFERENCE_PATH,
     BrokerRequest,
-    BrokerResponse,
     BrokerTransport,
     LiveExecutionBlocked,
     MockTransport,
@@ -60,21 +59,22 @@ class PackagedPinBlockedTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.calls = 0
 
-            def send(self, origin, method, path, headers, body):  # type: ignore[no-untyped-def]
+            def send(self, origin, method, path, headers, body, *, connect_timeout_s, deadline):  # type: ignore[no-untyped-def]
                 self.calls += 1
                 return (200, {}, b"")
 
         egress = Egress()
-        transport = BrokerTransport(pin, egress)
+        transport = BrokerTransport(pin, egress, clock=support.FixedClock())
         request = BrokerRequest(
             origin=pin.allowed_origins[0],
             method="POST",
             path=INFERENCE_PATH,
             headers={"content-type": "application/json"},
             body=b"{}",
+            session=SessionId(support.SESSION_VALUE),
         )
         with self.assertRaises(LiveExecutionBlocked) as caught:
-            transport.send(request)
+            transport.send(request, deadline=support.FIXED_NOW)
         self.assertIs(caught.exception.reason, ReasonCode.PIN_UNVERIFIED)
         self.assertEqual(egress.calls, 0)
 

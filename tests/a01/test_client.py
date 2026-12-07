@@ -1,20 +1,24 @@
-"""Client orchestration tests: mock end-to-end, classification, retries, secrets."""
+"""Client orchestration tests: projection, deadlines, classification, secrets (R2)."""
 
 from __future__ import annotations
 
 import json
 import unittest
-from collections.abc import Iterable, Mapping
-from datetime import datetime, timedelta
+from collections.abc import Iterable
+from datetime import timedelta
 
 from agent_loop.providers.opencode_go import (
     DEFAULT_USER_AGENT,
     INFERENCE_PATH,
+    MAX_TASK_DEPTH,
+    MAX_TASK_NODES,
+    MAX_RESPONSE_HEADERS,
     AuthBlocked,
     BrokerResponse,
     BrokerTransport,
     Capability,
     ConfigInvalid,
+    DeadlineExceeded,
     LiveExecutionBlocked,
     MockTransport,
     ModelNotAllowed,
@@ -76,14 +80,13 @@ class ClientSuccessTests(unittest.TestCase):
         self.assertEqual(request.origin, support.ORIGIN)
         self.assertEqual(request.method, "POST")
         self.assertEqual(request.path, INFERENCE_PATH)
+        self.assertEqual(request.session, SessionId(support.SESSION_VALUE))
+        # The session header is derived at broker handoff, never in the record.
         self.assertEqual(
             request.headers,
-            {
-                "content-type": "application/json",
-                "x-opencode-session": support.SESSION_VALUE,
-                "user-agent": DEFAULT_USER_AGENT,
-            },
+            {"content-type": "application/json", "user-agent": DEFAULT_USER_AGENT},
         )
+        self.assertNotIn("x-opencode-session", request.headers)
         self.assertEqual(request.body, GOLDEN_BODY)
 
     def test_request_contains_no_credential_material(self) -> None:
@@ -93,16 +96,14 @@ class ClientSuccessTests(unittest.TestCase):
         haystack = json.dumps(dict(request.headers)) + request.body.decode("ascii")
         self.assertNotIn(support.CANARY_API_KEY, haystack)
         self.assertNotIn(support.CANARY_CAPABILITY_TOKEN, haystack)
+        self.assertNotIn(support.SESSION_VALUE, request.body.decode("ascii"))
         self.assertNotIn("authorization", request.headers)
-        self.assertNotIn("Authorization", request.headers)
         self.assertNotIn("cookie", request.headers)
 
     def test_session_is_minted_when_omitted(self) -> None:
         client, transport = make_client()
         client.run_task(PAYLOAD, None, support.capability())
-        self.assertEqual(
-            transport.requests[0].headers["x-opencode-session"], support.SESSION_VALUE
-        )
+        self.assertEqual(transport.requests[0].session, SessionId(support.SESSION_VALUE))
 
     def test_session_can_be_a_plain_string(self) -> None:
         client, _ = make_client()
@@ -115,13 +116,119 @@ class ClientSuccessTests(unittest.TestCase):
         client.run_task(payload, SessionId(support.SESSION_VALUE), support.capability())
         self.assertEqual(transport.requests[0].body, GOLDEN_BODY)
 
+    def test_multiline_prompt_is_allowed(self) -> None:
+        client, transport = make_client()
+        payload = {"model": support.MODEL, "task": {"prompt": "line one\nline two"}}
+        client.run_task(payload, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn(b"line one\\nline two", transport.requests[0].body)
+
     def test_repr_is_sanitized(self) -> None:
-        client, _ = make_client()
+        client, transport = make_client()
+        result = client.run_task(
+            PAYLOAD, SessionId(support.SESSION_VALUE), support.capability()
+        )
         rendered = repr(client)
         self.assertIn("pin=VERIFIED", rendered)
         self.assertNotIn(support.SESSION_VALUE, rendered)
         self.assertNotIn(support.CANARY_CAPABILITY_TOKEN, rendered)
         self.assertNotIn(support.SYNTHETIC_SHA256, rendered)
+        self.assertNotIn("did the canary work", repr(result))
+        self.assertNotIn(support.SESSION_VALUE, repr(result))
+        self.assertNotIn("do work", repr(transport.requests[0]))
+
+
+class ClientProjectionTests(unittest.TestCase):
+    def run_payload(self, task: object, *, client=None):
+        client = make_client()[0] if client is None else client
+        return client.run_task(
+            {"model": support.MODEL, "task": task},
+            SessionId(support.SESSION_VALUE),
+            support.capability(),
+        )
+
+    def test_credential_fields_are_rejected_before_egress(self) -> None:
+        cases = [
+            {"prompt": "x", "api_key": support.CANARY_API_KEY},
+            {"prompt": "x", "apiKey": support.CANARY_API_KEY},
+            {"prompt": "x", "meta": {"client_secret": support.CANARY_API_KEY}},
+            {"prompt": "x", "items": [{"access_token": "canary"}]},
+        ]
+        for task in cases:
+            with self.subTest(task=task):
+                client, transport = make_client()
+                with self.assertRaises(ProtocolViolation) as caught:
+                    self.run_payload(task, client=client)
+                self.assertIn("credential_field", caught.exception.detail)
+                self.assertEqual(transport.requests, [])
+
+    def test_capability_token_reflection_is_rejected_before_egress(self) -> None:
+        token = support.CANARY_CAPABILITY_TOKEN
+        for task in (
+            {"prompt": f"please use {token}"},
+            {"prompt": "x", "meta": {"notes": [token]}},
+        ):
+            with self.subTest(task=task):
+                client, transport = make_client()
+                with self.assertRaises(ProtocolViolation) as caught:
+                    self.run_payload(task, client=client)
+                self.assertIn("capability_reflection", caught.exception.detail)
+                self.assertEqual(transport.requests, [])
+
+    def test_non_string_keys_are_rejected(self) -> None:
+        client, transport = make_client()
+        with self.assertRaises(ProtocolViolation) as caught:
+            self.run_payload({"prompt": "x", "1": "string", 1: "int"}, client=client)
+        self.assertIn("key_type", caught.exception.detail)
+        self.assertEqual(transport.requests, [])
+
+    def test_unsupported_values_are_rejected(self) -> None:
+        for value in (float("nan"), float("inf"), {1, 2}, b"bytes", object()):
+            with self.subTest(value=type(value).__name__):
+                client, transport = make_client()
+                with self.assertRaises(ProtocolViolation):
+                    self.run_payload({"prompt": "x", "value": value}, client=client)
+                self.assertEqual(transport.requests, [])
+
+    def test_depth_and_node_budgets_are_rejected(self) -> None:
+        deep: dict[str, object] = {"leaf": "x"}
+        for _ in range(MAX_TASK_DEPTH + 2):
+            deep = {"nested": deep}
+        client, transport = make_client()
+        with self.assertRaises(ProtocolViolation) as caught:
+            self.run_payload(deep, client=client)
+        self.assertIn("depth", caught.exception.detail)
+        self.assertEqual(transport.requests, [])
+
+        too_many = {"prompt": "x", "items": list(range(MAX_TASK_NODES + 1))}
+        client, transport = make_client()
+        with self.assertRaises(ProtocolViolation) as caught:
+            self.run_payload(too_many, client=client)
+        self.assertIn("nodes", caught.exception.detail)
+        self.assertEqual(transport.requests, [])
+
+    def test_oversized_task_is_rejected_before_egress(self) -> None:
+        client, transport = make_client(pin=support.verified_pin(max_request_bytes=64))
+        with self.assertRaises(RequestTooLarge) as caught:
+            self.run_payload({"prompt": "x" * 500}, client=client)
+        self.assertIs(caught.exception.reason, ReasonCode.REQUEST_TOO_LARGE)
+        self.assertEqual(transport.requests, [])
+
+    def test_model_and_payload_shape_still_strict(self) -> None:
+        client, transport = make_client()
+        for payload in (
+            [],
+            {},
+            {"model": support.MODEL},
+            {"task": {}},
+            {"model": support.MODEL, "task": {}, "extra": 1},
+            {"model": 42, "task": {}},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtocolViolation):
+                    client.run_task(  # type: ignore[arg-type]
+                        payload, SessionId(support.SESSION_VALUE), support.capability()
+                    )
+        self.assertEqual(transport.requests, [])
 
 
 class ClientBlockingTests(unittest.TestCase):
@@ -140,25 +247,6 @@ class ClientBlockingTests(unittest.TestCase):
         self.assertIs(caught.exception.reason, ReasonCode.MODEL_NOT_ALLOWED)
         self.assertEqual(transport.requests, [])
 
-    def test_payload_shape_is_strict(self) -> None:
-        client, transport = make_client()
-        bad_payloads: list[object] = [
-            [],
-            "payload",
-            {},
-            {"model": support.MODEL},
-            {"task": {}},
-            {"model": support.MODEL, "task": {}, "extra": 1},
-            {"model": 42, "task": {}},
-            {"model": support.MODEL, "task": {"bad": float("nan")}},
-            {"model": support.MODEL, "task": {"bad": {1, 2}}},
-        ]
-        for payload in bad_payloads:
-            with self.subTest(payload=repr(payload)):
-                with self.assertRaises(ProtocolViolation):
-                    client.run_task(payload, SessionId(support.SESSION_VALUE), support.capability())  # type: ignore[arg-type]
-        self.assertEqual(transport.requests, [])
-
     def test_expired_capability_is_auth_blocked(self) -> None:
         client, transport = make_client()
         expired = support.capability(expires_at=support.FIXED_NOW)
@@ -170,16 +258,9 @@ class ClientBlockingTests(unittest.TestCase):
         self.assertEqual(transport.requests, [])
 
     def test_naive_clock_is_rejected(self) -> None:
-        client, transport = make_client(clock=lambda: datetime(2026, 1, 1, 0, 0, 0))
+        client, transport = make_client(clock=lambda: support.FIXED_NOW.replace(tzinfo=None))
         with self.assertRaises(ConfigInvalid):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
-        self.assertEqual(transport.requests, [])
-
-    def test_request_over_limit_blocks_before_transport(self) -> None:
-        client, transport = make_client(pin=support.verified_pin(max_request_bytes=16))
-        with self.assertRaises(RequestTooLarge) as caught:
-            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
-        self.assertIs(caught.exception.reason, ReasonCode.REQUEST_TOO_LARGE)
         self.assertEqual(transport.requests, [])
 
 
@@ -211,6 +292,31 @@ class ClientClassificationTests(unittest.TestCase):
         self.assertIn("manual:1", caught.exception.detail)
         self.assertIn("retry_at:2026-12-07T12:01:00+00:00", caught.exception.detail)
         self.assertEqual(len(transport.requests), 1)
+
+    def test_429_expired_usage_resets_require_manual_check(self) -> None:
+        windows = [
+            support.window("five_hour", 5, 100, "2026-12-07T11:00:00Z"),
+            support.window("weekly", 500, 2000, "2026-12-07T11:30:00Z"),
+            support.window("monthly", 9000, 10000, "2026-12-07T11:45:00Z"),
+        ]
+        body = json.dumps(support.usage_object(windows))
+        client, _ = make_client(
+            [support.response(429, body=body, headers={"content-type": "application/json"})]
+        )
+        with self.assertRaises(RateLimited) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("manual:1", caught.exception.detail)
+        self.assertIn("retry_at:2026-12-07T12:01:00+00:00", caught.exception.detail)
+
+    def test_429_usage_with_overflowing_reset_fails_closed(self) -> None:
+        windows = [support.window("five_hour", 1, 100, "9999-12-31T23:59:59-23:59")]
+        body = json.dumps(support.usage_object(windows))
+        client, _ = make_client(
+            [support.response(429, body=body, headers={"content-type": "application/json"})]
+        )
+        with self.assertRaises(RateLimited) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("manual:1", caught.exception.detail)
 
     def test_429_with_unparseable_usage_still_fails_closed(self) -> None:
         client, _ = make_client(
@@ -259,7 +365,7 @@ class ClientClassificationTests(unittest.TestCase):
         self.assertIn("status:418", caught.exception.detail)
         self.assertEqual(len(transport.requests), 1)
 
-    def test_response_over_limit_is_rejected_before_parse(self) -> None:
+    def test_response_body_over_limit_is_rejected_before_parse(self) -> None:
         client, _ = make_client(
             [support.success_response()],
             pin=support.verified_pin(max_response_bytes=16),
@@ -268,21 +374,77 @@ class ClientClassificationTests(unittest.TestCase):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertIs(caught.exception.reason, ReasonCode.RESPONSE_TOO_LARGE)
 
-    def test_missing_or_wrong_content_type_is_rejected(self) -> None:
-        for headers in ({}, {"content-type": "text/html"}):
-            with self.subTest(headers=headers):
-                client, _ = make_client(
-                    [
-                        BrokerResponse(
-                            status=200,
-                            headers=headers,
-                            body=support.json_bytes(support.result_object()),
-                        )
-                    ]
-                )
+    def test_response_header_budget_is_included(self) -> None:
+        body = support.json_bytes(support.result_object())
+        response = BrokerResponse(
+            status=200,
+            headers={
+                "content-type": "application/json",
+                "x-pad-1": "A" * 200,
+                "x-pad-2": "A" * 200,
+            },
+            body=body,
+        )
+        client, _ = make_client([response], pin=support.verified_pin(max_response_bytes=300))
+        with self.assertRaises(ResponseTooLarge) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIs(caught.exception.reason, ReasonCode.RESPONSE_TOO_LARGE)
+
+    def test_response_header_count_is_bounded(self) -> None:
+        headers = {f"x-h-{index}": "v" for index in range(MAX_RESPONSE_HEADERS + 1)}
+        headers["content-type"] = "application/json"
+        body = support.json_bytes(support.result_object())
+        client, _ = make_client([BrokerResponse(status=200, headers=headers, body=body)])
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("headers:count", caught.exception.detail)
+
+    def test_content_type_must_be_exact_json_essence(self) -> None:
+        body = support.json_bytes(support.result_object())
+        for content_type in (
+            "application/json-patch+json",
+            "application/jsonx",
+            "application/json; charset=latin-1",
+        ):
+            with self.subTest(content_type=content_type):
+                client, _ = make_client([support.success_response(body=body, content_type=content_type)])
                 with self.assertRaises(ProtocolViolation) as caught:
                     client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
                 self.assertIn("content_type", caught.exception.detail)
+
+    def test_content_type_with_permitted_charset_is_accepted(self) -> None:
+        client, _ = make_client(
+            [support.success_response(content_type="application/json; charset=utf-8")]
+        )
+        result = client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertEqual(result.status.value, "completed")
+
+    def test_usage_with_lookalike_content_type_is_not_trusted(self) -> None:
+        body = json.dumps(support.usage_object())
+        client, _ = make_client(
+            [
+                support.response(
+                    429,
+                    body=body,
+                    headers={"content-type": "application/json-patch+json"},
+                )
+            ]
+        )
+        with self.assertRaises(RateLimited) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("manual:1", caught.exception.detail)
+
+    def test_missing_content_type_is_rejected(self) -> None:
+        client, _ = make_client(
+            [
+                BrokerResponse(
+                    status=200, headers={}, body=support.json_bytes(support.result_object())
+                )
+            ]
+        )
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("content_type", caught.exception.detail)
 
     def test_session_mismatch_is_rejected(self) -> None:
         client, _ = make_client([support.success_response(session="different-session-0001")])
@@ -296,6 +458,22 @@ class ClientClassificationTests(unittest.TestCase):
         )
         with self.assertRaises(ModelNotAllowed):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+
+    def test_accepted_result_cannot_echo_capability_token(self) -> None:
+        client, _ = make_client(
+            [
+                support.success_response(
+                    body=support.json_bytes(
+                        support.result_object(
+                            summary=f"provider echoed {support.CANARY_CAPABILITY_TOKEN}"
+                        )
+                    )
+                )
+            ]
+        )
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIn("capability_reflection", caught.exception.detail)
 
 
 class ClientRetryTests(unittest.TestCase):
@@ -348,6 +526,60 @@ class ClientRetryTests(unittest.TestCase):
         with self.assertRaises(ProtocolViolation) as caught:
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertIn("transport.response_type", caught.exception.detail)
+
+    def test_deadline_suppresses_transient_retry(self) -> None:
+        clock = support.ManualClock()
+        transport = _AdvancingTransport(clock, advance_seconds=31.0)
+        client = OpenCodeGoClient(
+            support.verified_pin(max_total_s=30.0),
+            transport,
+            support.deterministic_session_factory(),
+            clock,
+        )
+        with self.assertRaises(DeadlineExceeded) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIs(caught.exception.reason, ReasonCode.DEADLINE_EXCEEDED)
+        self.assertEqual(transport.calls, 1)
+
+    def test_deadline_expired_before_transport_blocks_egress(self) -> None:
+        clock = _JumpingClock()
+        transport = _AdvancingTransport(support.ManualClock(), advance_seconds=0.0)
+        client = OpenCodeGoClient(
+            support.verified_pin(connect_timeout_s=0.5, max_total_s=1.0),
+            transport,
+            support.deterministic_session_factory(),
+            clock,
+        )
+        with self.assertRaises(DeadlineExceeded):
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertEqual(transport.calls, 0)
+
+
+class _AdvancingTransport:
+    """Transport that advances the injected clock on every send."""
+
+    def __init__(self, clock: support.ManualClock, advance_seconds: float) -> None:
+        self.clock = clock
+        self.advance_seconds = advance_seconds
+        self.calls = 0
+
+    def send(self, request, *, deadline=None):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        self.clock.advance(seconds=self.advance_seconds)
+        return support.response(500)
+
+
+class _JumpingClock:
+    """Clock that jumps forward after the deadline has been computed."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls <= 2:
+            return support.FIXED_NOW
+        return support.FIXED_NOW + timedelta(seconds=10)
 
 
 class ClientDependencyTests(unittest.TestCase):
@@ -404,44 +636,34 @@ class ClientDependencyTests(unittest.TestCase):
             Capability(
                 task_id="task-1",
                 role="worker",
-                expires_at=datetime(2026, 1, 1),
+                expires_at=support.FIXED_NOW.replace(tzinfo=None),
                 token=support.CANARY_CAPABILITY_TOKEN,
             )
 
-    def test_capability_token_never_appears_in_repr(self) -> None:
+    def test_capability_repr_is_masked(self) -> None:
         capability = support.capability()
-        self.assertNotIn(support.CANARY_CAPABILITY_TOKEN, repr(capability))
-        self.assertIn("task-canary-12345678", repr(capability))
-        masked = mask_capability(capability)
-        self.assertEqual(masked, "role=worker task=task-can")
-        self.assertNotIn("task-canary-12345678", masked)
+        rendered = repr(capability)
+        self.assertEqual(rendered, "Capability(role=worker, task_id=task-can)")
+        self.assertNotIn("task-canary-12345678", rendered)
+        self.assertNotIn(support.CANARY_CAPABILITY_TOKEN, rendered)
+        self.assertNotIn("2026-12-07", rendered)
+        self.assertNotIn("expires", rendered)
+        self.assertEqual(mask_capability(capability), "role=worker task=task-can")
         with self.assertRaises(ConfigInvalid):
             mask_capability("capability")  # type: ignore[arg-type]
 
 
 class ClientBrokerTransportIntegrationTests(unittest.TestCase):
-    class RecordingEgress:
-        def __init__(self, result: object) -> None:
-            self.result = result
-            self.calls: list[dict[str, object]] = []
-
-        def send(
-            self,
-            origin: str,
-            method: str,
-            path: str,
-            headers: Mapping[str, str],
-            body: bytes,
-        ) -> object:
-            self.calls.append({"origin": origin, "body": body})
-            if isinstance(self.result, BaseException):
-                raise self.result
-            return self.result
+    def make_transport(self, egress, *, clock=None, pin=None):
+        pin = support.verified_pin() if pin is None else pin
+        return BrokerTransport(
+            pin, egress, clock=support.FixedClock() if clock is None else clock
+        )
 
     def test_client_over_broker_transport(self) -> None:
         body = support.json_bytes(support.result_object())
-        egress = self.RecordingEgress((200, {"Content-Type": "application/json"}, body))
-        transport = BrokerTransport(support.verified_pin(), egress)
+        egress = support.RecordingEgress((200, {"Content-Type": "application/json"}, body))
+        transport = self.make_transport(egress)
         client = OpenCodeGoClient(
             support.verified_pin(),
             transport,
@@ -451,15 +673,18 @@ class ClientBrokerTransportIntegrationTests(unittest.TestCase):
         result = client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertEqual(result.status.value, "completed")
         self.assertEqual(len(egress.calls), 1)
-        self.assertEqual(egress.calls[0]["origin"], support.ORIGIN)
-        self.assertEqual(egress.calls[0]["body"], GOLDEN_BODY)
+        call = egress.calls[0]
+        self.assertEqual(call["origin"], support.ORIGIN)
+        self.assertEqual(call["body"], GOLDEN_BODY)
+        self.assertEqual(call["headers"]["x-opencode-session"], support.SESSION_VALUE)
+        self.assertEqual(call["connect_timeout_s"], 5.0)
+        self.assertEqual(call["deadline"], support.FIXED_NOW + timedelta(seconds=30))
 
     def test_client_surfaces_broker_redirect_refusal(self) -> None:
-        egress = self.RecordingEgress((302, {"location": "https://evil.test.invalid/x"}, b""))
-        transport = BrokerTransport(support.verified_pin(), egress)
+        egress = support.RecordingEgress((302, {"location": "https://evil.test.invalid/x"}, b""))
         client = OpenCodeGoClient(
             support.verified_pin(),
-            transport,
+            self.make_transport(egress),
             support.deterministic_session_factory(),
             support.FixedClock(),
         )
@@ -468,15 +693,29 @@ class ClientBrokerTransportIntegrationTests(unittest.TestCase):
         self.assertIs(caught.exception.reason, ReasonCode.REDIRECT_REFUSED)
 
     def test_client_surfaces_broker_timeout(self) -> None:
-        egress = self.RecordingEgress(TimeoutError("slow"))
-        transport = BrokerTransport(support.verified_pin(), egress)
+        egress = support.RecordingEgress(TimeoutError("slow"))
         client = OpenCodeGoClient(
             support.verified_pin(),
-            transport,
+            self.make_transport(egress),
             support.deterministic_session_factory(),
             support.FixedClock(),
         )
         with self.assertRaises(PossiblyBilledTimeout):
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+
+    def test_client_surfaces_broker_deadline(self) -> None:
+        clock = support.ManualClock()
+        egress = support.RecordingEgress(
+            (200, {"content-type": "application/json"}, support.json_bytes(support.result_object())),
+            on_send=lambda: clock.advance(seconds=31),
+        )
+        client = OpenCodeGoClient(
+            support.verified_pin(max_total_s=30.0),
+            self.make_transport(egress, clock=clock),
+            support.deterministic_session_factory(),
+            clock,
+        )
+        with self.assertRaises(DeadlineExceeded):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
 
 

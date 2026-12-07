@@ -120,6 +120,17 @@ class UsageParsingTests(unittest.TestCase):
                 with self.assertRaises(ProtocolViolation):
                     UsageSnapshot.parse(json.dumps(support.usage_object(windows)))
 
+    def test_datetime_boundary_overflow_reset_is_rejected(self) -> None:
+        # Shape-valid timestamp whose UTC normalization would overflow.
+        payload = json.dumps(
+            support.usage_object(
+                [support.window("five_hour", 1, 2, "9999-12-31T23:59:59-23:59")]
+            )
+        )
+        with self.assertRaises(ProtocolViolation) as caught:
+            UsageSnapshot.parse(payload)
+        self.assertIn("reset_at", caught.exception.detail)
+
     def test_from_object_requires_mapping(self) -> None:
         with self.assertRaises(ProtocolViolation):
             UsageSnapshot.from_object([])  # type: ignore[arg-type]
@@ -239,7 +250,7 @@ class ClassifyTests(unittest.TestCase):
         self.assertIs(decision.kind, DecisionKind.QUOTA_EXHAUSTED)
         self.assertEqual(decision.retry_at, NOW + timedelta(days=24, hours=12))
 
-    def test_past_resets_are_clamped_to_now(self) -> None:
+    def test_past_resets_are_not_trusted(self) -> None:
         usage = support.usage_snapshot(
             [
                 support.window("five_hour", 5, 100, "2026-12-07T11:00:00Z"),
@@ -249,8 +260,28 @@ class ClassifyTests(unittest.TestCase):
         )
         decision = self.decide(429, usage=usage)
         self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
-        self.assertEqual(decision.retry_at, NOW)
-        self.assertFalse(decision.requires_manual_check)
+        self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+        self.assertTrue(decision.requires_manual_check)
+        self.assertEqual(decision.reason, "rate_limited_no_reset")
+
+    def test_expired_http_date_is_not_trusted(self) -> None:
+        decision = self.decide(429, {"retry-after": "Mon, 07 Dec 2026 11:00:00 GMT"})
+        self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+        self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+        self.assertTrue(decision.requires_manual_check)
+
+    def test_expired_usage_with_exhausted_quota_requires_manual(self) -> None:
+        usage = support.usage_snapshot(
+            [
+                support.window("five_hour", 0, 100, "2026-12-07T11:00:00Z"),
+                support.window("weekly", 0, 2000, "2026-12-07T11:30:00Z"),
+                support.window("monthly", 0, 10000, "2026-12-07T11:45:00Z"),
+            ]
+        )
+        decision = self.decide(429, usage=usage)
+        self.assertIs(decision.kind, DecisionKind.QUOTA_EXHAUSTED)
+        self.assertIsNone(decision.retry_at)
+        self.assertTrue(decision.requires_manual_check)
 
     def test_transient_upstream(self) -> None:
         for status in (500, 502, 503, 599):
@@ -266,7 +297,7 @@ class ClassifyTests(unittest.TestCase):
         self.assertIs(decision.kind, DecisionKind.UNKNOWN)
         self.assertTrue(decision.requires_manual_check)
         self.assertIsNone(decision.retry_at)
-        self.assertEqual(decision.reason, "timeout")
+        self.assertEqual(decision.reason, "POSSIBLY_BILLED_TIMEOUT")
 
     def test_unknown_status_is_unknown_and_manual(self) -> None:
         decision = self.decide(418)
@@ -291,9 +322,13 @@ class ClassifyTests(unittest.TestCase):
         self.assertIsNone(decision.retry_at)
         self.assertEqual(decision.reason, "ok")
 
-    def test_success_without_usage_when_policy_allows(self) -> None:
-        decision = self.decide(200, policy=QuotaPolicy(success_requires_usage=False))
-        self.assertIs(decision.kind, DecisionKind.OK)
+    def test_success_without_usage_stays_unknown_even_if_policy_disables_it(self) -> None:
+        for policy in (QuotaPolicy(), QuotaPolicy(success_requires_usage=False)):
+            with self.subTest(success_requires_usage=policy.success_requires_usage):
+                decision = self.decide(200, policy=policy)
+                self.assertIs(decision.kind, DecisionKind.UNKNOWN)
+                self.assertEqual(decision.reason, "usage.missing")
+                self.assertTrue(decision.requires_manual_check)
 
     def test_invalid_classify_inputs_are_rejected(self) -> None:
         with self.assertRaises(Exception):

@@ -19,6 +19,11 @@ MAX_PIN_BYTES: Final = 64 * 1024
 MAX_USAGE_BYTES: Final = 64 * 1024
 MAX_RESULT_BYTES: Final = 1024 * 1024
 
+#: Explicit protocol nesting bound.  ``json.loads`` recurses on the C stack and
+#: its failure mode (RecursionError) depends on interpreter limits; this fixed
+#: bound makes depth a stable, testable rejection instead.
+MAX_JSON_DEPTH: Final = 32
+
 _UTF8_BOM: Final = b"\xef\xbb\xbf"
 
 
@@ -28,6 +33,35 @@ class JsonRejected(Exception):
     def __init__(self, detail: str) -> None:
         self.detail = detail
         super().__init__(detail)
+
+
+def _check_depth(text: str) -> None:
+    """Reject nesting deeper than :data:`MAX_JSON_DEPTH` before decoding.
+
+    The scan only tracks string state so structural characters inside strings
+    are ignored; balance is left to ``json.loads``.
+    """
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        else:
+            if char == '"':
+                in_string = True
+            elif char in "{[":
+                depth += 1
+                if depth > MAX_JSON_DEPTH:
+                    raise JsonRejected("json.depth")
+            elif char in "}]":
+                depth -= 1
 
 
 def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -76,6 +110,7 @@ def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> d
         raise JsonRejected("json.type")
 
     try:
+        _check_depth(text)
         decoded = json.loads(
             text,
             object_pairs_hook=_object_pairs,
@@ -97,6 +132,7 @@ __all__ = [
     "MAX_PIN_BYTES",
     "MAX_USAGE_BYTES",
     "MAX_RESULT_BYTES",
+    "MAX_JSON_DEPTH",
     "JsonRejected",
     "strict_load_object",
 ]

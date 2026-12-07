@@ -162,6 +162,36 @@ class ProviderPinTests(unittest.TestCase):
         pin = support.verified_pin(allowed_origins=["https://broker.test.invalid:8443"])
         self.assertEqual(pin.allowed_origins, ("https://broker.test.invalid:8443",))
 
+    def test_rejects_non_ascii_and_non_canonical_ports(self) -> None:
+        for origin in (
+            "https://broker.test.invalid:\u0664\u0664\u0663",  # Arabic-Indic digits
+            "https://broker.test.invalid:\u00b2",  # superscript two (isdigit, not int)
+            "https://broker.test.invalid:0443",
+            "https://broker.test.invalid:",
+            "https://broker.test.invalid:abc",
+        ):
+            with self.subTest(origin=origin):
+                self.assert_config_invalid(support.pin_mapping(allowed_origins=[origin]))
+
+    def test_rejects_invalid_cli_source_ports(self) -> None:
+        for source in (
+            "https://example.invalid:0/releases",
+            "https://example.invalid:70000/releases",
+            "https://example.invalid:/releases",
+            "https://example.invalid:\u0664\u0664\u0663/releases",
+            "https://example.invalid:0443/releases",
+        ):
+            with self.subTest(source=source):
+                self.assert_config_invalid(support.pin_mapping(cli_source=source))
+
+    def test_huge_numeric_timeouts_are_config_errors(self) -> None:
+        for overrides in (
+            {"connect_timeout_s": 10**400},
+            {"max_total_s": 10**400},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assert_config_invalid(support.pin_mapping(**overrides))
+
     def test_rejects_out_of_range_numbers(self) -> None:
         cases: list[dict[str, object]] = [
             {"connect_timeout_s": 0.05},

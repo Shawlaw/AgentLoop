@@ -15,10 +15,11 @@ Status: **mock/offline only**. Every real-environment fact is `UNVERIFIED`
 | `config.py` | `ProviderPin` frozen schema, exact allowlists, bounded limits, strict PIN loading, `require_verified()` / `require_model()`. |
 | `PIN.json` | The real (currently `UNVERIFIED`) CLI pin record. No fabricated checksum. |
 | `session.py` | `SessionId` validation, injectable `SessionFactory`, `build_headers()` with reserved-header rejection. |
-| `transport.py` | `BrokerRequest`/`BrokerResponse`, `Transport` protocol, `BrokerTransport` (origin/TLS/size/redirect enforcement), `MockTransport`. |
+| `transport.py` | `BrokerRequest`/`BrokerResponse`, `Transport` protocol, `BrokerTransport` (origin/TLS/size/deadline/redirect enforcement), `MockTransport`, `is_json_content_type()`, `response_size()`. |
+| `contract.py` | Control-plane projection of the caller task before egress: credential-field and capability-token rejection, string-only keys, depth/node/string/byte budgets. |
 | `usage.py` | `UsageWindow`/`UsageSnapshot` strict parsing, `QuotaPolicy`, `classify()` table (401/403/429/timeout/5xx/unknown). |
-| `result.py` | `TaskResult.parse()` strict machine-output validation (status/summary/files/usage/model/session). |
-| `client.py` | `OpenCodeGoClient.run_task()`, `Capability`, retry budget, sanitized `repr`/masking. |
+| `result.py` | `TaskResult.parse()` strict machine-output validation (status/summary/files/usage/model/session) with metadata-only `repr`. |
+| `client.py` | `OpenCodeGoClient.run_task()`, `Capability` (masked `repr`), control-plane projection, deadline + retry budget, capability-echo rejection. |
 
 `agent_loop.providers.__init__` re-exports the public surface; tests live in
 `tests/a01/`.
@@ -35,10 +36,18 @@ client = OpenCodeGoClient(pin, transport, session_factory, clock,
 result = client.run_task(payload, session_or_none, capability)
 # payload = {"model": "opencode-go/<allowlisted>", "task": <JSON data>}
 # result  = TaskResult(status, summary, files_changed, usage, model, session_id)
+
+project_task(task, capability_token=..., max_bytes=...)   # control-plane projection
+is_json_content_type("application/json; charset=utf-8")   # exact essence matcher
 ```
 
-`BrokerTransport(pin, egress)` wraps the A04 broker adapter with the minimal
-`send(origin, method, path, headers, body) -> (status, headers, body)` surface.
+`BrokerTransport(pin, egress, clock=None)` wraps the A04 broker adapter. The
+egress contract is
+`send(origin, method, path, headers, body, *, connect_timeout_s, deadline) -> (status, headers, body)`:
+the adapter binds the pin's `connect_timeout_s` and the absolute `deadline`,
+derives the `x-opencode-session` header from the validated `SessionId` at
+handoff, and requires the broker to reject/redact its provider credential
+before returning any response.
 
 ## Key invariants
 
@@ -46,37 +55,66 @@ result = client.run_task(payload, session_or_none, capability)
    (`OpenCodeGoClient.run_task`, `BrokerTransport.send`) call
    `require_verified()` before anything else and the packaged pin carries
    `cli_version: null` / `cli_sha256: null` - no invented facts.
-2. **No credentials in the adapter.** Callers cannot inject `authorization`,
-   `cookie`, the session header or transport-control headers; the capability
-   token is checked for expiry and masked to `role=... task=<first 8>` only.
-   The request body contains only `model` + caller-supplied `task` JSON.
-3. **Exact egress allowlist.** Requests are accepted only for an exact
-   `https://host[:port]` pin origin, a relative path (never a URL) and
-   `GET`/`POST`; responses over the size cap or with any `3xx` redirect are
-   refused (`REDIRECT_REFUSED`), unrelated to whether `Location` is present.
-4. **Strict untrusted-data parsing.** Duplicate JSON keys, unknown/missing
-   fields, non-finite numbers, BOM/non-UTF-8, naive timestamps, oversize
-   payloads and ambiguous paths are rejected with stable `ReasonCode`s.
-5. **Retry only `TRANSIENT_UPSTREAM`**, within `max_transient_attempts`
-   (1..3). `429`, timeouts and unknown outcomes are never retried; timeouts
-   map to `POSSIBLY_BILLED_TIMEOUT`.
-6. **429 bounded/trusted reset.** `Retry-After` (seconds or HTTP-date) and
-   trusted usage resets produce `RATE_LIMITED.retry_at` = latest applicable
-   reset; without a trusted reset the adapter asks for a bounded backoff
-   **and** `requires_manual_check=True`. Exhausted usage yields
-   `QUOTA_EXHAUSTED`. There is no pay-as-you-go fallback.
-7. **No global state / no sleeping.** Clock, session factory, transport,
+2. **No credentials in the adapter.** Request headers are an immutable
+   `MappingProxyType` over a fixed allowlist (`content-type`, `user-agent`);
+   the session travels as a separately validated `SessionId` and its header is
+   constructed at handoff, so callers cannot inject it, `authorization`,
+   `cookie` or transport-control headers. The broker handoff repeats every
+   structural check, so `object.__setattr__` tampering after construction is
+   still refused with zero egress. The capability token is checked for expiry,
+   masked to `role=... task=<first 8>`, and rejected if a provider result
+   echoes it.
+3. **Control-plane projection before serialization.** `project_task()` copies
+   caller data into a detached JSON-only tree: credential-shaped field names
+   (e.g. `api_key`, `client_secret`, `privateKey`) and the capability token are
+   rejected at any depth, mapping keys must be strings (no duplicate-key
+   coercion), and depth/node/string/byte budgets are enforced before the body
+   is built. Callers must still apply data minimisation; the projection cannot
+   detect an arbitrary secret under a benign field name.
+4. **Exact egress allowlist.** Requests are accepted only for an exact
+   `https://host[:port]` pin origin, a relative path (never a URL, no dot
+   segments, no percent-escapes that could decode to a separator/dot) and
+   `GET`/`POST`; responses over the aggregate header+body budget, over the
+   header count bound, or with any `3xx` redirect are refused
+   (`REDIRECT_REFUSED`), unrelated to whether `Location` is present.
+5. **Strict untrusted-data parsing.** Duplicate JSON keys, unknown/missing
+   fields, non-finite numbers, BOM/non-UTF-8, explicit JSON depth overruns,
+   naive or UTC-overflowing timestamps, oversize payloads and ambiguous paths
+   are rejected with stable `ReasonCode`s.
+6. **Retry only `TRANSIENT_UPSTREAM`**, within `max_transient_attempts`
+   (1..3) and never past the pin-derived deadline. `429`, timeouts and unknown
+   outcomes are never retried; timeouts map to `POSSIBLY_BILLED_TIMEOUT` and
+   expired deadlines to `DEADLINE_EXCEEDED`.
+7. **429 bounded/trusted reset.** Only future `Retry-After` (seconds or
+   HTTP-date) and future usage resets are trusted, producing
+   `RATE_LIMITED.retry_at` = latest applicable reset; with no valid candidate
+   the adapter asks for a bounded backoff **and**
+   `requires_manual_check=True`. Expired resets are never trusted. Exhausted
+   usage yields `QUOTA_EXHAUSTED`. Missing usage on a `200` is always
+   `UNKNOWN` with manual review. There is no pay-as-you-go fallback.
+8. **Metadata-only `repr`.** `BrokerRequest`, `BrokerResponse`, `TaskResult`
+   and `Capability` render only counts/ids/status: no bodies, header values,
+   summary text, session ids, tokens or expiry.
+9. **No global state / no sleeping.** Clock, session factory, transport,
    policy and retry budget are injected; tests are deterministic and offline.
+   `BrokerTransport`'s injected clock must be in the same time domain as any
+   explicit caller deadline.
 
 ## Data boundary
 
 Sent to the provider (by the A04 broker, never directly): the allowlisted
-model id and the caller's `task` JSON payload, plus `content-type`,
+model id and the **projected** caller `task` JSON payload (credential-shaped
+fields and capability-token echoes already rejected), plus `content-type`,
 `user-agent` and a locally generated `x-opencode-session` header. Not sent:
 API keys/GitHub tokens (adapter never sees them), environment variables,
-capability tokens, repository secrets or host paths. Provider responses are
+capability tokens, repository secrets or host paths. The session header is not
+part of the stored request record; it is derived from the validated
+`SessionId` immediately before the broker handoff. Provider responses are
 treated as untrusted data and strictly parsed; no response text is executed
-or used as a command, path policy or authorization decision.
+or used as a command, path policy or authorization decision. The adapter
+cannot know the provider credential, so A04 must reject or redact it before
+delivering any response; the adapter additionally rejects echoes of the
+capability token it does know.
 
 ## BLOCKED: real-environment checks (must stay blocked until verified)
 

@@ -24,6 +24,7 @@ list of BLOCKED real-environment checks.
 from __future__ import annotations
 
 from ._json import (
+    MAX_JSON_DEPTH,
     MAX_PIN_BYTES,
     MAX_RESULT_BYTES,
     MAX_USAGE_BYTES,
@@ -41,6 +42,15 @@ from .client import (
     Capability,
     OpenCodeGoClient,
     mask_capability,
+)
+from .contract import (
+    MAX_TASK_DEPTH,
+    MAX_TASK_KEY_CHARS,
+    MAX_TASK_NODES,
+    MAX_TASK_STRING_CHARS,
+    is_credential_field,
+    normalize_field_name,
+    project_task,
 )
 from .config import (
     CONNECT_TIMEOUT_MAX_S,
@@ -64,6 +74,7 @@ from .errors import (
     MAX_DETAIL_CHARS,
     AuthBlocked,
     ConfigInvalid,
+    DeadlineExceeded,
     HeaderForbidden,
     LiveExecutionBlocked,
     ModelNotAllowed,
@@ -103,17 +114,22 @@ from .session import (
 )
 from .transport import (
     ALLOWED_METHODS,
+    MAX_RESPONSE_HEADERS,
+    REQUEST_HEADER_ALLOWLIST,
     BrokerRequest,
     BrokerResponse,
     BrokerTransport,
     EgressClient,
     MockTransport,
     Transport,
+    is_json_content_type,
     request_size,
+    response_size,
 )
 from .usage import (
     MAX_WINDOWS,
     REASON_OK,
+    REASON_POSSIBLY_BILLED_TIMEOUT,
     REASON_QUOTA_EXHAUSTED,
     REASON_RATE_LIMITED,
     REASON_RATE_LIMITED_NO_RESET,
@@ -151,7 +167,16 @@ __all__ = [
     "ConfigInvalid",
     "HeaderForbidden",
     "TransportTimeout",
+    "DeadlineExceeded",
     "MAX_DETAIL_CHARS",
+    # contract / projection
+    "project_task",
+    "is_credential_field",
+    "normalize_field_name",
+    "MAX_TASK_DEPTH",
+    "MAX_TASK_NODES",
+    "MAX_TASK_STRING_CHARS",
+    "MAX_TASK_KEY_CHARS",
     # config / pin
     "ProviderPin",
     "PinStatus",
@@ -187,6 +212,10 @@ __all__ = [
     "BrokerTransport",
     "MockTransport",
     "request_size",
+    "response_size",
+    "is_json_content_type",
+    "REQUEST_HEADER_ALLOWLIST",
+    "MAX_RESPONSE_HEADERS",
     "ALLOWED_METHODS",
     # usage
     "UsageWindow",
@@ -198,6 +227,7 @@ __all__ = [
     "WINDOW_KINDS",
     "MAX_WINDOWS",
     "REASON_OK",
+    "REASON_POSSIBLY_BILLED_TIMEOUT",
     "REASON_TIMEOUT",
     "REASON_RATE_LIMITED",
     "REASON_RATE_LIMITED_NO_RESET",
@@ -224,6 +254,7 @@ __all__ = [
     # strict json (internal, exported for evidence tooling)
     "strict_load_object",
     "JsonRejected",
+    "MAX_JSON_DEPTH",
     "MAX_PIN_BYTES",
     "MAX_USAGE_BYTES",
     "MAX_RESULT_BYTES",

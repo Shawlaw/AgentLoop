@@ -48,6 +48,7 @@ class ReasonCode(str, Enum):
     UNKNOWN_USAGE = "UNKNOWN_USAGE"
     CONFIG_INVALID = "CONFIG_INVALID"
     HEADER_FORBIDDEN = "HEADER_FORBIDDEN"
+    DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
 
 
 def _sanitize(detail: str) -> str:
@@ -108,6 +109,7 @@ PossiblyBilledTimeout = _subclass(ReasonCode.POSSIBLY_BILLED_TIMEOUT)
 UnknownUsage = _subclass(ReasonCode.UNKNOWN_USAGE)
 ConfigInvalid = _subclass(ReasonCode.CONFIG_INVALID)
 HeaderForbidden = _subclass(ReasonCode.HEADER_FORBIDDEN)
+DeadlineExceeded = _subclass(ReasonCode.DEADLINE_EXCEEDED)
 
 
 class LiveExecutionBlocked(PinUnverified):
@@ -155,4 +157,5 @@ __all__ = [
     "ConfigInvalid",
     "HeaderForbidden",
     "TransportTimeout",
+    "DeadlineExceeded",
 ]

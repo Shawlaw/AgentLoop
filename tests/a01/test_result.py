@@ -70,6 +70,31 @@ class TaskResultPositiveTests(unittest.TestCase):
             TaskResult.parse(support.json_bytes(payload), SESSION),
         )
 
+    def test_repr_is_metadata_only(self) -> None:
+        result = TaskResult.parse(
+            result_bytes(
+                summary="canary-summary-text",
+                files_changed=["src/agent_loop/providers/opencode_go/errors.py"],
+            ),
+            SESSION,
+        )
+        rendered = repr(result)
+        self.assertIn("status=completed", rendered)
+        self.assertIn("summary_chars=", rendered)
+        self.assertIn("files_changed=1", rendered)
+        self.assertNotIn("canary-summary-text", rendered)
+        self.assertNotIn(support.SESSION_VALUE, rendered)
+        self.assertNotIn("errors.py", rendered)
+
+    def test_secret_inside_accepted_field_is_not_exposed_by_repr(self) -> None:
+        # The adapter cannot know an arbitrary provider-side secret, but an
+        # accepted summary must at least never leak through repr.
+        result = TaskResult.parse(
+            result_bytes(summary=f"provider echoed {support.CANARY_API_KEY}"), SESSION
+        )
+        self.assertIn(support.CANARY_API_KEY, result.summary)
+        self.assertNotIn(support.CANARY_API_KEY, repr(result))
+
 
 class TaskResultNegativeTests(unittest.TestCase):
     def assert_violation(self, payload: object, fragment: str | None = None) -> None:
@@ -182,6 +207,22 @@ class TaskResultNegativeTests(unittest.TestCase):
         self.assert_violation(b"\xff\xfe", "encoding")
         self.assert_violation(b"\xef\xbb\xbf" + result_bytes(), "bom")
         self.assert_violation(json.dumps(support.result_object(summary=float("nan"))), "non_finite")
+
+    def test_rejects_excessive_json_depth(self) -> None:
+        deep = "[" * 40 + "]" * 40
+        with self.assertRaises(ProtocolViolation) as caught:
+            TaskResult.parse('{"usage": ' + deep + "}", SESSION)
+        self.assertIn("depth", caught.exception.detail)
+
+    def test_rejects_overflowing_reset_timestamp(self) -> None:
+        payload = result_bytes(
+            usage=support.usage_object(
+                [support.window("five_hour", 1, 2, "9999-12-31T23:59:59-23:59")]
+            )
+        )
+        with self.assertRaises(ProtocolViolation) as caught:
+            TaskResult.parse(payload, SESSION)
+        self.assertIn("reset_at", caught.exception.detail)
 
     def test_rejects_oversized_payload(self) -> None:
         with self.assertRaises(ProtocolViolation) as caught:

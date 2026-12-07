@@ -144,6 +144,19 @@ class TaskResult:
         object.__setattr__(self, "model", model)
         object.__setattr__(self, "session_id", session_id)
 
+    def __repr__(self) -> str:
+        # Metadata only: summary text may echo provider-side material and the
+        # session identifier is correlation data, so neither is rendered.
+        return (
+            "TaskResult("
+            f"status={self.status.value},"
+            f"model={self.model},"
+            f"summary_chars={len(self.summary)},"
+            f"files_changed={len(self.files_changed)},"
+            f"usage_windows={len(self.usage.windows)}"
+            ")"
+        )
+
     @classmethod
     def from_object(
         cls, obj: object, *, expected_session: SessionId | str

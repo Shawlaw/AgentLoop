@@ -2,9 +2,9 @@
 
 Everything here is synthetic.  The SHA-256 used by the fake "verified" pin is
 computed from a local canary string; it is *not* the OpenCode CLI digest and
-must never be copied into ``PIN.json``.  The strings named ``CANARY_*`` are
-placeholder secrets used only to prove that the adapter never forwards or
-prints them.
+must never be copied into ``PIN.json``.  The ``CANARY_*`` values are
+placeholder secrets used only to prove that the adapter rejects or filters
+credential material; they are never real credentials.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from agent_loop.providers.opencode_go import (
+    BrokerRequest,
     BrokerResponse,
     Capability,
     ProviderPin,
@@ -27,14 +28,15 @@ FIXED_NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
 #: Synthetic digest of a local canary - never a real CLI checksum.
 SYNTHETIC_SHA256 = hashlib.sha256(b"a01-synthetic-cli-canary").hexdigest()
 SYNTHETIC_CLI_VERSION = "0.0.0-a01-synthetic"
-CANARY_API_KEY = "canary-api-key-not-a-real-credential-0001"
-CANARY_CAPABILITY_TOKEN = "canary-capability-token-0001"
+CANARY_API_KEY = "synthetic-canary-api-material-a01-0001"
+CANARY_CAPABILITY_TOKEN = "synthetic-canary-capability-a01-0001"
 
 MODEL = "opencode-go/mock-model"
 OTHER_MODEL = "opencode-go/other-model"
 ORIGIN = "https://broker.test.invalid"
 OTHER_ORIGIN = "https://other.test.invalid"
 SESSION_VALUE = "deterministic-session-0001"
+USER_AGENT = "agent-loop-test/1"
 
 
 class FixedClock:
@@ -45,6 +47,19 @@ class FixedClock:
 
     def __call__(self) -> datetime:
         return self.moment
+
+
+class ManualClock:
+    """Callable clock whose time the test advances explicitly."""
+
+    def __init__(self, moment: datetime = FIXED_NOW) -> None:
+        self.moment = moment
+
+    def __call__(self) -> datetime:
+        return self.moment
+
+    def advance(self, **kwargs: float) -> None:
+        self.moment = self.moment + timedelta(**kwargs)
 
 
 def pin_mapping(**overrides: object) -> dict[str, object]:
@@ -165,7 +180,12 @@ def success_response(
     return BrokerResponse(status=200, headers={"content-type": content_type}, body=body)
 
 
-def response(status: int, *, body: bytes | str = b"", headers: dict[str, str] | None = None) -> BrokerResponse:
+def response(
+    status: int,
+    *,
+    body: bytes | str = b"",
+    headers: dict[str, str] | None = None,
+) -> BrokerResponse:
     if isinstance(body, str):
         body = body.encode("utf-8")
     return BrokerResponse(status=status, headers=headers or {}, body=body)
@@ -175,3 +195,69 @@ def valid_payload(**task_overrides: object) -> dict[str, object]:
     task: dict[str, object] = {"prompt": "do work", "task_id": "task-1"}
     task.update(task_overrides)
     return {"model": MODEL, "task": task}
+
+
+def request_headers(**overrides: str) -> dict[str, str]:
+    headers = {"content-type": "application/json", "user-agent": USER_AGENT}
+    headers.update(overrides)
+    return headers
+
+
+def broker_request(
+    *,
+    session: SessionId | None = None,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"{}",
+    **overrides: object,
+) -> BrokerRequest:
+    values: dict[str, object] = {
+        "origin": ORIGIN,
+        "method": "POST",
+        "path": "/inference",
+        "headers": request_headers() if headers is None else headers,
+        "body": body,
+        "session": session_id() if session is None else session,
+    }
+    values.update(overrides)
+    return BrokerRequest(**values)  # type: ignore[arg-type]
+
+
+class RecordingEgress:
+    """Synthetic broker adapter recording the exact forwarded arguments.
+
+    ``on_send`` may mutate the injected clock (to simulate a slow egress) and
+    its return value is delivered as the egress result.
+    """
+
+    def __init__(self, result: object = (200, {}, b""), on_send: Any = None) -> None:
+        self.result = result
+        self.on_send = on_send
+        self.calls: list[dict[str, object]] = []
+
+    def send(
+        self,
+        origin: str,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        connect_timeout_s: float,
+        deadline: datetime,
+    ) -> object:
+        self.calls.append(
+            {
+                "origin": origin,
+                "method": method,
+                "path": path,
+                "headers": dict(headers),
+                "body": body,
+                "connect_timeout_s": connect_timeout_s,
+                "deadline": deadline,
+            }
+        )
+        if self.on_send is not None:
+            self.on_send()
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
