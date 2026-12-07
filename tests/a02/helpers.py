@@ -487,6 +487,7 @@ def make_issue_metadata(
     issue_number: int = ISSUE_NUMBER,
     actor_id: int = MAINTAINER_ACTOR_ID,
     login: str = "maintainer-alice",
+    node_id: str = NODE_ID,
     state: str = "open",
     labels: Sequence[str] = (),
 ) -> IssueMetadata:
@@ -496,6 +497,7 @@ def make_issue_metadata(
         issue_id=issue_id,
         issue_number=issue_number,
         author=ActorIdentity(actor_id=actor_id, login=login),
+        node_id=node_id,
         state=state,
         labels=tuple(labels),
     )

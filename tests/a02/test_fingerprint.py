@@ -8,6 +8,7 @@ from dataclasses import replace
 from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.fingerprint import (
     EditRecord,
+    VersionBinding,
     HistoryExpectation,
     IssueHistoryRead,
     MAX_EDITS,
@@ -25,6 +26,7 @@ from .helpers import (
     expectation_for,
     fingerprint_for,
     fixture_read,
+    make_body,
     make_edited_read,
     make_read,
     timestamp,
@@ -554,6 +556,62 @@ class PaginationStrictnessTest(unittest.TestCase):
         self._reject(replace(read, page_count=2, pages=two_pages))
 
 
+class ActiveVersionTest(unittest.TestCase):
+    """A02-R3-04: each observation is compared with the active window version."""
+
+    def setUp(self) -> None:
+        self.base = make_edited_read(2)
+        self.binding = VersionBinding(
+            self.base.body_sha256, self.base.edit_ids_in_order
+        )
+
+    def test_unchanged_version_accepted(self) -> None:
+        fingerprint = read_consensus(
+            ScriptedReader([self.base, self.base]),
+            expectation_for(self.base),
+            active=self.binding,
+        )
+        self.assertEqual(fingerprint.fingerprint_sha256, fingerprint_for(self.base).fingerprint_sha256)
+
+    def test_changed_body_detected_on_first_observation(self) -> None:
+        changed = make_edited_read(2, body=b"changed body")
+        reader = ScriptedReader([changed, changed])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(changed), active=self.binding)
+        # The first validated observation already disagreed; no second read.
+        self.assertEqual(reader.calls, 1)
+
+    def test_extended_edit_history_detected_on_first_observation(self) -> None:
+        changed = make_edited_read(3, body=make_body())
+        reader = ScriptedReader([changed, changed])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(changed), active=self.binding)
+        self.assertEqual(reader.calls, 1)
+
+    def test_drift_not_lost_after_timeout(self) -> None:
+        changed = make_edited_read(2, body=b"changed body")
+        reader = ScriptedReader([changed, TimeoutError("slow")])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(
+                reader, expectation_for(changed), max_attempts=2, active=self.binding
+            )
+        self.assertEqual(reader.calls, 1)
+
+    def test_binding_validation(self) -> None:
+        with self.assertRaises(IntakeError):
+            VersionBinding("not-a-digest", ())
+        with self.assertRaises(IntakeError):
+            VersionBinding("0" * 64, ("bad\nid",))
+
+    def test_binding_type_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            read_consensus(
+                ScriptedReader([self.base, self.base]),
+                expectation_for(self.base),
+                active="binding",  # type: ignore[arg-type]
+            )
+
+
 class TimestampHelperTest(unittest.TestCase):
     def test_parse_utc(self) -> None:
         parsed = parse_utc_timestamp("2026-12-01T18:00:00+08:00")
@@ -562,6 +620,23 @@ class TimestampHelperTest(unittest.TestCase):
     def test_parse_with_microseconds_and_z(self) -> None:
         parsed = parse_utc_timestamp("2026-12-01T10:00:00.250000Z")
         self.assertEqual(canonical_timestamp(parsed), "2026-12-01T10:00:00.250000Z")
+
+    def test_utc_conversion_overflow_mapped_to_history_reason(self) -> None:
+        # Away from UTC by +14h, the minimum year underflows when converted to
+        # UTC: this must be a fixed history diagnostic, never OverflowError.
+        with self.assertRaises(IntakeError) as ctx:
+            parse_utc_timestamp("0001-01-01T00:00:00+14:00")
+        self.assertIs(ctx.exception.reason, IntakeReason.EDIT_HISTORY_INCONSISTENT)
+        self.assertEqual(ctx.exception.detail, "timestamp")
+
+    def test_overflow_in_read_is_consistent_rejection(self) -> None:
+        read = make_edited_read(2, created_at="0001-01-01T00:00:00+14:00")
+        with self.assertRaises(IntakeError) as ctx:
+            read_consensus(
+                ScriptedReader([read, read]), expectation_for(read), max_attempts=1
+            )
+        self.assertIs(ctx.exception.reason, IntakeReason.EDIT_HISTORY_INCONSISTENT)
+        self.assertEqual(ctx.exception.detail, "created_at")
 
     def test_naive_and_invalid_rejected(self) -> None:
         for value in ("2026-12-01T10:00:00", "2026-12-01", "2026-13-01T10:00:00Z", "", None, 1):

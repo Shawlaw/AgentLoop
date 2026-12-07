@@ -1,17 +1,17 @@
-"""A02 freshness tests: tracker-owned windows, proven rounds, injected clock."""
+"""A02 freshness tests: tracker-internal rounds, injected clock, fixed diagnostics."""
 
 from __future__ import annotations
 
 import inspect
 import unittest
 
-from agent_loop.intake.authorization import (
-    AuthorizationDecision,
-    AuthorizationRecord,
-    MemoryLedger,
-)
+from agent_loop.intake.authorization import MemoryLedger
 from agent_loop.intake.errors import IntakeError, IntakeReason
-from agent_loop.intake.fingerprint import read_consensus
+from agent_loop.intake.fingerprint import (
+    HistoryFingerprint,
+    IssueHistoryRead,
+    read_consensus,
+)
 from agent_loop.intake.freshness import (
     MAX_REVALIDATE_AFTER_S,
     MAX_VALIDITY_S,
@@ -31,11 +31,11 @@ from agent_loop.intake.freshness import (
     window_is_valid,
     window_remaining,
 )
+from agent_loop.intake.identity import trusted_config_fingerprint
 
 from .helpers import (
     ISSUE_NUMBER,
-    REPO_FULL_NAME,
-    REPO_ID,
+    NODE_ID,
     expect_reason,
     expectation_for,
     fingerprint_for,
@@ -44,7 +44,6 @@ from .helpers import (
     make_bundle,
     make_edited_read,
     make_issue_metadata,
-    make_task,
     make_trusted_config,
 )
 
@@ -66,8 +65,10 @@ class FakeClock:
 class StaticReader:
     def __init__(self, read) -> None:  # noqa: ANN001
         self._read = read
+        self.calls = 0
 
     def read(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+        self.calls += 1
         return self._read
 
 
@@ -98,31 +99,53 @@ class AdvancingReader(StaticReader):
         return self._read
 
 
+class StaticIssueReader:
+    def __init__(self, meta) -> None:  # noqa: ANN001
+        self._meta = meta
+
+    def read_issue(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+        return self._meta
+
+
+class ScriptedIssueReader:
+    def __init__(self, outcomes) -> None:  # noqa: ANN001
+        self._outcomes = list(outcomes)
+        self.calls = 0
+
+    def read_issue(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+        index = min(self.calls, len(self._outcomes) - 1)
+        self.calls += 1
+        outcome = self._outcomes[index]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
 class Harness:
     def __init__(self, *, clock: FakeClock | None = None) -> None:
         self.clock = clock if clock is not None else FakeClock()
         self.config = make_trusted_config()
         self.tracker = FreshnessTracker(self.clock)
         self.meta = make_issue_metadata()
+        self.issue_reader = StaticIssueReader(self.meta)
+        self.read = make_edited_read(2, body=make_body())
         self.verified, self.fingerprint = make_bundle(trusted=self.config)
         self.record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=self.verified.task_id
+            fingerprint=self.fingerprint,
+            task_id=self.verified.task_id,
         )
         self.ledger = MemoryLedger()
         self.ledger.append(self.record, None)
 
-    def read(self, **kwargs):  # noqa: ANN003, ANN201
-        return make_edited_read(2, body=make_body(), **kwargs)
-
-    def round(self, reader=None, **kwargs):  # noqa: ANN001, ANN003, ANN201
+    def round(self, reader=None, issue_reader=None, ledger=None, **kwargs):  # noqa: ANN001, ANN003, ANN201
         return run_round(
             self.tracker,
-            reader=reader if reader is not None else StaticReader(self.read()),
-            expected=expectation_for(self.read()),
-            ledger=self.ledger,
+            reader=reader if reader is not None else StaticReader(self.read),
+            expected=expectation_for(self.read),
+            ledger=ledger if ledger is not None else self.ledger,
             verified=self.verified,
-            issue_meta=self.meta,
             trusted=self.config,
+            issue_reader=issue_reader if issue_reader is not None else self.issue_reader,
             **kwargs,
         )
 
@@ -141,8 +164,8 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertEqual(window.valid_until, MAX_VALIDITY_S)
         self.assertEqual(window.authorization_revision, 1)
         self.assertEqual(window.fingerprint_sha256, self.h.fingerprint.fingerprint_sha256)
+        self.assertEqual(window.policy_fingerprint, trusted_config_fingerprint(self.h.config))
         self.assertIs(self.h.tracker.current_window(), window)
-        self.assertEqual(self.h.tracker.now(), 0.0)
 
     def test_revalidation_due_at_thirty_seconds(self) -> None:
         self.h.round()
@@ -160,17 +183,42 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertEqual(window_remaining(window, 59.5), 0.5)
         self.assertEqual(window_remaining(window, 60.0), 0.0)
 
-    def test_drift_invalidates_immediately(self) -> None:
+    def test_drift_against_active_window_invalidates_before_second_read(self) -> None:
         self.h.round()
-        # First read agrees with the ledger, second read observes another version:
-        # the double read itself detects the change.
-        reader = ScriptedReader([self.h.read(), make_edited_read(2, body=b"changed body")])
+        changed = make_edited_read(2, body=b"changed body")
+        reader = ScriptedReader([changed, changed])
         outcome = self.h.round(reader=reader)
         self.assertTrue(outcome.invalidated)
         self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        # The very first validated observation disagreed with the window version:
+        # no second read was requested, so no later timeout can hide it.
+        self.assertEqual(reader.calls, 1)
         self.assertIsNone(self.h.tracker.current_window())
 
-    def test_authorization_revocation_invalidates(self) -> None:
+    def test_changed_first_observation_then_timeout_preserves_drift(self) -> None:
+        self.h.round()
+        changed = make_edited_read(2, body=b"changed body")
+        reader = ScriptedReader([changed, TimeoutError("slow"), TimeoutError("slow")])
+        outcome = self.h.round(reader=reader)
+        self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertEqual(reader.calls, 1)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_drift_never_hidden_by_later_stable_retry(self) -> None:
+        self.h.round()
+        changed = make_edited_read(2, body=b"changed body")
+        reader = ScriptedReader([changed, self.h.read, self.h.read])
+        outcome = self.h.round(reader=reader)
+        self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertEqual(reader.calls, 1)
+
+    def test_two_read_disagreement_drift_without_window(self) -> None:
+        reader = ScriptedReader([self.h.read, make_edited_read(2, body=b"other")])
+        outcome = self.h.round(reader=reader)
+        self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertEqual(reader.calls, 2)
+
+    def test_authorization_revocation_cannot_be_cached(self) -> None:
         self.h.round()
         self.h.ledger.revoke(self.h.record.key, 1, 1.0)
         outcome = self.h.round()
@@ -211,7 +259,6 @@ class RoundLifecycleTest(unittest.TestCase):
         import dataclasses
 
         invalid = make_edited_read(2, body=make_body())
-        # A truthy non-bool pagination flag is malformed history.
         bad_pages = tuple(
             dataclasses.replace(page, has_next_page=1) for page in invalid.pages
         )
@@ -221,23 +268,53 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertTrue(outcome.invalidated)
         self.assertIs(outcome.reason, IntakeReason.EDIT_HISTORY_INCONSISTENT)
 
-    def test_drift_is_immediate_and_not_retried(self) -> None:
-        first = make_edited_read(2, body=make_body())
-        different = make_edited_read(2, body=b"other body")
-        reader = ScriptedReader([first, different, TimeoutError("later")])
-        with self.assertRaises(IntakeError) as ctx:
-            read_consensus(reader, expectation_for(first), max_attempts=2)
-        self.assertIs(ctx.exception.reason, IntakeReason.HISTORY_DRIFT)
-        # Two reads proved the change; no retry may obscure it.
-        self.assertEqual(reader.calls, 2)
-
-    def test_drift_preserved_in_round_outcome(self) -> None:
-        first = make_edited_read(2, body=make_body())
-        different = make_edited_read(2, body=b"other body")
-        reader = ScriptedReader([first, different, TimeoutError("later")])
+    def test_out_of_range_timestamp_invalidates_and_clears_window(self) -> None:
+        window = self.h.round().window
+        self.assertIsNotNone(window)
+        overflow = make_edited_read(2, body=make_body(), created_at="0001-01-01T00:00:00+14:00")
+        reader = ScriptedReader([overflow])
         outcome = self.h.round(reader=reader)
         self.assertTrue(outcome.invalidated)
-        self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertIs(outcome.reason, IntakeReason.EDIT_HISTORY_INCONSISTENT)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_issue_closed_between_rounds_invalidates(self) -> None:
+        window = self.h.round().window
+        self.assertIsNotNone(window)
+        closed = make_issue_metadata(state="closed")
+        outcome = self.h.round(issue_reader=StaticIssueReader(closed))
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.ISSUE_NOT_OPEN)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_issue_metadata_failure_invalidates(self) -> None:
+        window = self.h.round().window
+        self.assertIsNotNone(window)
+        outcome = self.h.round(
+            issue_reader=ScriptedIssueReader([RuntimeError("SECRET-CANARY")])
+        )
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertEqual(outcome.detail, "issue_metadata_mismatch")
+        self.assertNotIn("SECRET-CANARY", repr(outcome))
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_issue_metadata_for_another_node_invalidates(self) -> None:
+        outcome = self.h.round(
+            issue_reader=StaticIssueReader(make_issue_metadata(node_id="I_kwDOOtherNode"))
+        )
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_issue_author_change_invalidates(self) -> None:
+        outcome = self.h.round(
+            issue_reader=StaticIssueReader(
+                make_issue_metadata(actor_id=12345, login="random-user")
+            )
+        )
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
         self.assertIsNone(self.h.tracker.current_window())
 
     def test_no_window_authority_operations_reject(self) -> None:
@@ -248,12 +325,41 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertFalse(self.h.tracker.should_accept_late_result(1))
         self.assertTrue(self.h.tracker.revalidation_due())
 
+    def test_round_is_not_reentrant(self) -> None:
+        captured: list[IntakeError] = []
+
+        class ReentrantReader:
+            def __init__(self, harness: Harness) -> None:
+                self._h = harness
+
+            def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead:
+                try:
+                    self._h.tracker.run_round(
+                        reader=StaticReader(self._h.read),
+                        expected=expectation_for(self._h.read),
+                        ledger=self._h.ledger,
+                        verified=self._h.verified,
+                        trusted=self._h.config,
+                        issue_reader=self._h.issue_reader,
+                    )
+                except IntakeError as exc:
+                    captured.append(exc)
+                return self._h.read
+
+        outcome = self.h.round(reader=ReentrantReader(self.h))
+        self.assertTrue(captured)
+        for error in captured:
+            self.assertIs(error.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        # The nested attempt is rejected before touching state; the outer round
+        # itself still completes normally.
+        self.assertTrue(outcome.extended)
+        self.assertIsNotNone(self.h.tracker.current_window())
+
 
 class DeadlineTest(unittest.TestCase):
     def test_exact_deadline_rejected(self) -> None:
         h = Harness()
-        # Two reads, 30 s each: completion exactly at started_at + 60 -> stale.
-        reader = AdvancingReader(h.read(), h.clock, 30.0)
+        reader = AdvancingReader(h.read, h.clock, 30.0)
         outcome = h.round(reader=reader)
         self.assertFalse(outcome.extended)
         self.assertTrue(outcome.invalidated)
@@ -262,12 +368,12 @@ class DeadlineTest(unittest.TestCase):
 
     def test_just_before_deadline_accepted(self) -> None:
         h = Harness()
-        reader = AdvancingReader(h.read(), h.clock, 29.999)
+        reader = AdvancingReader(h.read, h.clock, 29.999)
         outcome = h.round(reader=reader)
         self.assertTrue(outcome.extended)
         self.assertLess(outcome.completed_at, MAX_VALIDITY_S)
 
-    def test_deadline_is_exclusive_at_boundary(self) -> None:
+    def test_deadline_is_exclusive_boundary(self) -> None:
         token = RoundToken(round_id=1, started_at=0.0, tracker_nonce="x")
         self.assertFalse(window_is_valid(None, 0.0))
         self.assertEqual(revalidate_due_at(token), MAX_REVALIDATE_AFTER_S)
@@ -294,26 +400,21 @@ class DeadlineTest(unittest.TestCase):
             FreshnessTracker(clock, max_validity_s=0.0)
 
     def test_external_oversized_window_rejected(self) -> None:
-        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
-            AuthorizationWindow(
-                round_id=1,
-                started_at=0.0,
-                valid_until=MAX_VALIDITY_S + 1.0,
-                fingerprint_sha256="0" * 64,
-                body_sha256="0" * 64,
-                edit_ids=(),
-                authorization_revision=1,
-            )
-        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
-            AuthorizationWindow(
-                round_id=1,
-                started_at=10.0,
-                valid_until=10.0,
-                fingerprint_sha256="0" * 64,
-                body_sha256="0" * 64,
-                edit_ids=(),
-                authorization_revision=1,
-            )
+        for kwargs in (
+            {"started_at": 0.0, "valid_until": MAX_VALIDITY_S + 1.0},
+            {"started_at": 10.0, "valid_until": 10.0},
+        ):
+            with self.subTest(**kwargs):
+                with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+                    AuthorizationWindow(
+                        round_id=1,
+                        fingerprint_sha256="0" * 64,
+                        body_sha256="0" * 64,
+                        edit_ids=(),
+                        authorization_revision=1,
+                        policy_fingerprint="0" * 64,
+                        **kwargs,
+                    )
 
 
 class AuthorityOperationsTest(unittest.TestCase):
@@ -330,8 +431,6 @@ class AuthorityOperationsTest(unittest.TestCase):
         later = self.h.tracker.issue_capability("worker", 1, 30.0)
         self.assertEqual(later.issued_at, 20.0)
         self.assertEqual(later.expires_at, 50.0)
-        self.assertEqual(later.ttl, 30.0)
-        # Requested TTL longer than remaining validity is capped.
         capped = self.h.tracker.issue_capability("worker", 1, 1_000.0)
         self.assertEqual(capped.expires_at, MAX_VALIDITY_S)
 
@@ -364,16 +463,27 @@ class AuthorityOperationsTest(unittest.TestCase):
         self.h.clock.set(MAX_VALIDITY_S)
         self.assertFalse(self.h.tracker.should_accept_late_result(1))
 
-    def test_no_timestamp_or_window_parameters(self) -> None:
+    def test_no_timestamp_window_token_or_decision_parameters(self) -> None:
         for method in (
             self.h.tracker.issue_capability,
             self.h.tracker.accept,
             self.h.tracker.should_accept_late_result,
-            self.h.tracker.complete_round,
+            self.h.tracker.run_round,
+            run_round,
         ):
             parameters = inspect.signature(method).parameters
-            for forbidden in ("now", "timestamp", "window", "at"):
-                self.assertNotIn(forbidden, parameters, msg=method.__name__)
+            for forbidden in (
+                "now",
+                "timestamp",
+                "window",
+                "at",
+                "token",
+                "fingerprint",
+                "decision",
+                "reader_reads",
+                "issue_meta",
+            ):
+                self.assertNotIn(forbidden, parameters, msg=getattr(method, "__name__", str(method)))
 
     def test_restart_drops_window_until_new_round(self) -> None:
         self.h.tracker.restart()
@@ -383,6 +493,8 @@ class AuthorityOperationsTest(unittest.TestCase):
             self.h.tracker.accept("worker", 1)
         self.assertFalse(self.h.tracker.should_accept_late_result(1))
         self.assertTrue(self.h.tracker.revalidation_due())
+        outcome = self.h.round()
+        self.assertTrue(outcome.extended)
 
     def test_unbound_window_cannot_issue_capability(self) -> None:
         unbound = AuthorizationWindow(
@@ -393,6 +505,7 @@ class AuthorityOperationsTest(unittest.TestCase):
             body_sha256="0" * 64,
             edit_ids=(),
             authorization_revision=None,
+            policy_fingerprint="0" * 64,
         )
         with expect_reason(IntakeReason.CAPABILITY_REVOKED):
             _mint_capability("worker", 1, unbound, 0.0, 5.0)
@@ -404,11 +517,25 @@ class AuthorityOperationsTest(unittest.TestCase):
         self.assertFalse(result_is_timely(None, 1, 0.0))
 
 
-class RoundProofTest(unittest.TestCase):
+class InternalEvidenceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.h = Harness()
 
-    def test_evidence_minted_by_tracker(self) -> None:
+    def test_no_public_completion_api(self) -> None:
+        for name in ("complete_round", "begin_round", "pending_round", "_complete_round"):
+            self.assertFalse(
+                hasattr(FreshnessTracker, name),
+                msg=f"caller-facing completion API {name} still exists",
+            )
+
+    def test_module_round_requires_protected_issue_reader(self) -> None:
+        parameters = inspect.signature(run_round).parameters
+        self.assertIn("issue_reader", parameters)
+        self.assertIn("verified", parameters)
+        self.assertIn("trusted", parameters)
+        self.assertIn("ledger", parameters)
+
+    def test_evidence_is_tracker_minted_and_bound(self) -> None:
         outcome = self.h.round()
         evidence = outcome.evidence
         self.assertIsInstance(evidence, RoundVerification)
@@ -417,11 +544,9 @@ class RoundProofTest(unittest.TestCase):
         self.assertEqual(evidence.authorization_revision, 1)
         self.assertEqual(evidence.completed_at, 0.0)
         self.assertEqual(evidence.fingerprint_sha256, self.h.fingerprint.fingerprint_sha256)
-
-    def test_hand_assembled_evidence_rejected(self) -> None:
+        self.assertEqual(evidence.policy_fingerprint, trusted_config_fingerprint(self.h.config))
         with self.assertRaises(TypeError):
             RoundVerification()  # type: ignore[call-arg]
-        outcome = self.h.round()
         import copy
 
         with self.assertRaises(TypeError):
@@ -429,141 +554,42 @@ class RoundProofTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             copy.deepcopy(outcome.evidence)
 
-    def test_single_double_read_proof_required(self) -> None:
-        token = self.h.tracker.begin_round()
-        decision = self._decision()
-        outcome = self.h.tracker.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=1,
-            decision=decision,
+    def test_evidence_binds_tracker_instance(self) -> None:
+        first = self.h.round()
+        other_tracker = FreshnessTracker(FakeClock())
+        other = Harness()
+        other.tracker = other_tracker
+        second = other.round()
+        self.assertNotEqual(
+            first.evidence.tracker_nonce, second.evidence.tracker_nonce
         )
-        self.assertTrue(outcome.invalidated)
-        self.assertEqual(outcome.detail, "consensus_unproven")
+        self.assertEqual(first.evidence.tracker_nonce, self.h.tracker._nonce)
+
+    def test_issue_metadata_invalid_state_rejected(self) -> None:
+        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+            make_issue_metadata(state="archived")
+
+    def test_cached_allow_after_revoke_cannot_renew(self) -> None:
+        first = self.h.round()
+        self.assertTrue(first.extended)
+        self.h.ledger.revoke(self.h.record.key, 1, 1.0)
+        second = self.h.round()
+        self.assertFalse(second.extended)
+        self.assertIs(second.reason, IntakeReason.AUTHORIZATION_REVOKED)
         self.assertIsNone(self.h.tracker.current_window())
 
-    def test_bare_ok_decision_rejected(self) -> None:
-        token = self.h.tracker.begin_round()
-        record = make_authorization_record(
-            fingerprint=fingerprint_for(make_edited_read(2, body=b"other")),
-            task_id=self.h.verified.task_id,
-        )
-        fake = AuthorizationDecision(
-            ok=True, reason=None, detail="", authorization_revision=1, record=record
-        )
-        outcome = self.h.tracker.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=fake,
-        )
-        self.assertTrue(outcome.invalidated)
-        self.assertEqual(outcome.detail, "authorization_mismatch")
-
-    def test_wrong_type_decision_rejected(self) -> None:
-        token = self.h.tracker.begin_round()
-        with self.assertRaises(TypeError):
-            self.h.tracker.complete_round(
-                token,
-                fingerprint=self.h.fingerprint,
-                reader_reads=2,
-                decision=True,  # type: ignore[arg-type]
-            )
-
-    def _decision(self) -> AuthorizationDecision:
-        from agent_loop.intake.authorization import authorize
-
-        return authorize(
-            self.h.ledger,
-            verified=self.h.verified,
-            fingerprint=self.h.fingerprint,
-            issue_meta=self.h.meta,
-            trusted=self.h.config,
-            now=0.0,
-        )
-
-
-class TrackerBindingTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.h = Harness()
-        self.other_clock = FakeClock()
-        self.other = FreshnessTracker(self.other_clock)
-
-    def test_cross_tracker_replay_rejected(self) -> None:
-        token = self.h.tracker.begin_round()
-        # Both trackers observe the same clock and the same round number, so
-        # only the tracker nonce distinguishes the two rounds.
-        self.other.begin_round()
-        decision = self._decision()
-        outcome = self.other.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=decision,
-        )
-        self.assertEqual(outcome.detail, "stale_round")
-        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
-        self.assertFalse(outcome.extended)
-        self.assertIsNone(self.other.current_window())
-
-    def test_duplicate_consumption_rejected(self) -> None:
-        outcome = self.h.round()
-        window = outcome.window
-        token = RoundToken(round_id=1, started_at=0.0, tracker_nonce=self.h.tracker._nonce)
-        replay = self.h.tracker.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=self._decision(),
-        )
-        self.assertEqual(replay.detail, "stale_round")
-        self.assertIs(self.h.tracker.current_window(), window)
-
-    def test_begin_round_twice_orphans_first_token(self) -> None:
-        first = self.h.tracker.begin_round()
-        self.h.tracker.begin_round()
-        outcome = self.h.tracker.complete_round(
-            first,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=self._decision(),
-        )
-        self.assertEqual(outcome.detail, "stale_round")
-
-    def test_restart_invalidates_pending_round(self) -> None:
-        token = self.h.tracker.begin_round()
-        self.h.tracker.restart()
-        outcome = self.h.tracker.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=self._decision(),
-        )
-        self.assertEqual(outcome.detail, "stale_round")
-
-    def test_completion_after_round_deadline_rejected(self) -> None:
-        token = self.h.tracker.begin_round()
-        self.h.clock.set(MAX_VALIDITY_S)
-        outcome = self.h.tracker.complete_round(
-            token,
-            fingerprint=self.h.fingerprint,
-            reader_reads=2,
-            decision=self._decision(),
-        )
-        self.assertTrue(outcome.invalidated)
-        self.assertEqual(outcome.detail, "round_not_timely")
-
-    def _decision(self) -> AuthorizationDecision:
-        from agent_loop.intake.authorization import authorize
-
-        return authorize(
-            self.h.ledger,
-            verified=self.h.verified,
-            fingerprint=self.h.fingerprint,
-            issue_meta=self.h.meta,
-            trusted=self.h.config,
-            now=0.0,
-        )
+    def test_hand_built_decision_has_no_entry_point(self) -> None:
+        # There is no API accepting an AuthorizationDecision: the tracker only
+        # accepts its own round inputs.
+        for name in dir(self.h.tracker):
+            if name.startswith("_"):
+                continue
+            attribute = getattr(self.h.tracker, name)
+            if callable(attribute):
+                parameters = inspect.signature(attribute).parameters
+                self.assertNotIn("decision", parameters, msg=name)
+                self.assertNotIn("fingerprint", parameters, msg=name)
+                self.assertNotIn("reader_reads", parameters, msg=name)
 
 
 class DiagnosticsCanaryTest(unittest.TestCase):
@@ -579,7 +605,6 @@ class DiagnosticsCanaryTest(unittest.TestCase):
         outcome = self.h.round(reader=reader)
         self.assertEqual(outcome.detail, "transient_read_failure")
         self.assertNotIn(self.CANARY, repr(outcome))
-        self.assertNotIn(self.CANARY, str(outcome.detail))
 
     def test_unknown_reader_exception_translated(self) -> None:
         reader = ScriptedReader([RuntimeError(self.CANARY)])
@@ -597,68 +622,16 @@ class DiagnosticsCanaryTest(unittest.TestCase):
         self.assertNotIn(self.CANARY, repr(ctx.exception))
         self.assertNotIn(self.CANARY, str(ctx.exception.as_dict()))
 
-    def test_ledger_detail_translated(self) -> None:
-        class LeakyLedger(MemoryLedger):
-            def latest(self, key):  # noqa: ANN001
-                raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, self_canary)
-
-        self_canary = self.CANARY
-        outcome = self.h.round()
-        leaky = LeakyLedger()
-        self.h.ledger = leaky
-        outcome = run_round(
-            self.h.tracker,
-            reader=StaticReader(self.h.read()),
-            expected=expectation_for(self.h.read()),
-            ledger=leaky,
-            verified=self.h.verified,
-            issue_meta=self.h.meta,
-            trusted=self.h.config,
-        )
-        self.assertTrue(outcome.invalidated)
-        self.assertEqual(outcome.detail, "invalidated_authorization_invalid")
-        self.assertNotIn(self.CANARY, repr(outcome))
-
-
-class InvalidationAuthorityOpsTest(unittest.TestCase):
-    def test_drift_invalidates_and_all_ops_reject(self) -> None:
-        h = Harness()
-        h.round()
-        reader = ScriptedReader(
-            [make_edited_read(2, body=make_body()), make_edited_read(2, body=b"other")]
-        )
-        outcome = h.round(reader=reader)
-        self.assertTrue(outcome.invalidated)
-        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
-            h.tracker.issue_capability("worker", 1, 10.0)
-        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
-            h.tracker.accept("worker", 1)
-        self.assertFalse(h.tracker.should_accept_late_result(1))
-
     def test_raw_ledger_exception_translated(self) -> None:
-        h = Harness()
-
         class ExplodingLedger(MemoryLedger):
             def latest(self, key):  # noqa: ANN001
-                raise RuntimeError(DiagnosticsCanaryTest.CANARY)
+                raise RuntimeError(self.CANARY)
 
-        exploding = ExplodingLedger()
-        outcome = run_round(
-            h.tracker,
-            reader=StaticReader(h.read()),
-            expected=expectation_for(h.read()),
-            ledger=exploding,
-            verified=h.verified,
-            issue_meta=h.meta,
-            trusted=h.config,
-        )
+        outcome = self.h.round(ledger=ExplodingLedger())
         self.assertTrue(outcome.invalidated)
-        self.assertIs(outcome.reason, IntakeReason.AUTHORIZATION_MISSING)
-        self.assertEqual(outcome.detail, "invalidated_authorization_missing")
-        self.assertNotIn(DiagnosticsCanaryTest.CANARY, repr(outcome))
-        with self.assertRaises(IntakeError) as ctx:
-            outcome.require_extended()
-        self.assertNotIn(DiagnosticsCanaryTest.CANARY, str(ctx.exception))
+        self.assertIs(outcome.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(outcome.detail, "invalidated_authorization_invalid")
+        self.assertNotIn(self.CANARY, repr(outcome))
 
 
 class WatchdogTest(unittest.TestCase):

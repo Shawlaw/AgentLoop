@@ -5,8 +5,8 @@ from __future__ import annotations
 import unittest
 
 from agent_loop.intake.authorization import MemoryLedger, authorize, verify_task_from_body
-from agent_loop.intake.envelope import parse_issue_body
-from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.envelope import MAX_BODY_BYTES, parse_issue_body
+from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.normalize import (
     MANUAL_TASK_TYPES,
     PRIORITY_HINTS,
@@ -193,6 +193,56 @@ class PrepareManualTaskTest(unittest.TestCase):
     def test_title_path_declaration_validated(self) -> None:
         with expect_reason(IntakeReason.SCOPE_DENIED):
             self._prepare(title="Fix scripts/deploy")
+
+    def test_reserved_marker_text_rejected(self) -> None:
+        cases = (
+            {"title": "add <!-- issue-task:v1 --> block"},
+            {"requirements": ["use <!-- issue-task --> here"]},
+            {"acceptance": ["see <!-- ISSUE-TASK --> docs"]},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(IntakeError) as ctx:
+                    self._prepare(**overrides)
+                self.assertIs(ctx.exception.reason, IntakeReason.FIELD_INVALID)
+                self.assertEqual(ctx.exception.detail, "rendered_body_invalid")
+
+    def test_invalid_unicode_rejected(self) -> None:
+        with self.assertRaises(IntakeError) as ctx:
+            self._prepare(title="bad \ud800 title")
+        self.assertEqual(ctx.exception.detail, "title_encoding")
+        with self.assertRaises(IntakeError) as ctx:
+            self._prepare(requirements=["bad \udfff item"])
+        self.assertEqual(ctx.exception.detail, "requirements_0_encoding")
+
+    def test_rendered_body_byte_boundary(self) -> None:
+        def items(count: int) -> list[str]:
+            return [f"{index:03d}-" + "a" * 1_996 for index in range(count)]
+
+        prepared = self._prepare(requirements=items(30), acceptance=["ok"])
+        self.assertLessEqual(len(prepared.body), MAX_BODY_BYTES)
+        parsed = parse_issue_body(prepared.body)
+        self.assertEqual(parsed.payload["requirements"], items(30))
+        self.assertEqual(parsed.payload, dict(prepared.task))
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._prepare(requirements=items(40), acceptance=["ok"])
+        self.assertIs(ctx.exception.reason, IntakeReason.FIELD_INVALID)
+        self.assertEqual(ctx.exception.detail, "body_too_large")
+
+    def test_unicode_round_trip(self) -> None:
+        title = "\u6dfb\u52a0\u7aef\u70b9 \u2014 emoji \U0001f600"
+        requirements = ["\u4f7f\u7528 src/agent_loop/intake/extra.py"]
+        acceptance = ["\u6d4b\u8bd5\u8986\u76d6 tests/a02"]
+        prepared = self._prepare(
+            title=title, requirements=requirements, acceptance=acceptance
+        )
+        self.assertLessEqual(len(prepared.body), MAX_BODY_BYTES)
+        parsed = parse_issue_body(prepared.body)
+        self.assertEqual(parsed.payload["title"], title)
+        self.assertEqual(parsed.payload["requirements"], requirements)
+        self.assertEqual(parsed.payload["acceptance"], acceptance)
+        prepared.body.decode("utf-8")
 
     def test_render_requires_valid_task(self) -> None:
         task = make_task()

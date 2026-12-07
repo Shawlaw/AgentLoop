@@ -64,6 +64,7 @@ __all__ = [
     "IssueHistoryRead",
     "MAX_EDITS",
     "PageBoundary",
+    "VersionBinding",
     "canonical_timestamp",
     "parse_utc_timestamp",
     "read_consensus",
@@ -222,6 +223,27 @@ class HistoryReader(Protocol):
 
 
 @dataclass(frozen=True)
+class VersionBinding:
+    """The version an active freshness window is bound to.
+
+    ``read_consensus`` compares every validated observation with this binding
+    *before* requesting the second read, so an observed change cannot be lost to
+    a later transient read failure.
+    """
+
+    body_sha256: str
+    edit_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.body_sha256, str) or not _DIGEST_RE.match(self.body_sha256):
+            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "binding_body_digest")
+        object.__setattr__(self, "edit_ids", tuple(self.edit_ids))
+        for edit_id in self.edit_ids:
+            if not isinstance(edit_id, str) or not _EDIT_ID_RE.match(edit_id):
+                raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "binding_edit_id")
+
+
+@dataclass(frozen=True)
 class HistoryExpectation:
     """What the protected ledger already knows about this Issue history."""
 
@@ -269,7 +291,10 @@ def parse_utc_timestamp(
     """Parse an offset-aware ISO-8601 timestamp into an exact UTC datetime.
 
     A naive timestamp (no offset) is rejected: it would silently depend on the
-    host time zone and break fingerprint determinism.
+    host time zone and break fingerprint determinism.  Conversion into UTC may
+    underflow/overflow for timestamps near the representable year range (for
+    example the minimum year with a large positive offset); that is malformed
+    history, not an internal error, and maps to a fixed diagnostic.
     """
 
     if not isinstance(value, str) or not value.strip():
@@ -279,11 +304,14 @@ def parse_utc_timestamp(
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         raise IntakeError(reason, detail) from None
     if parsed.tzinfo is None:
         raise IntakeError(reason, detail)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        raise IntakeError(reason, detail) from None
 
 
 def canonical_timestamp(value: datetime) -> str:
@@ -291,7 +319,12 @@ def canonical_timestamp(value: datetime) -> str:
 
     if not isinstance(value, datetime) or value.tzinfo is None:
         raise TypeError("canonical_timestamp requires an offset-aware datetime")
-    text = value.astimezone(timezone.utc).isoformat()
+    try:
+        text = value.astimezone(timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        raise IntakeError(
+            IntakeReason.EDIT_HISTORY_INCONSISTENT, "timestamp_conversion"
+        ) from None
     return text[:-6] + "Z" if text.endswith("+00:00") else text
 
 
@@ -539,7 +572,17 @@ def _read_once(reader: HistoryReader, expected: HistoryExpectation) -> IssueHist
         raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "reader_error") from None
     if not isinstance(read, IssueHistoryRead):
         raise _inconsistent("reader_result_type")
-    _validate_read(read, expected)
+    try:
+        _validate_read(read, expected)
+    except IntakeError:
+        raise
+    except Exception:
+        # Validation runs inside the reader boundary: an unexpected failure
+        # (e.g. a timestamp conversion that escaped its own guard) must become a
+        # fixed history diagnostic instead of escaping run_round.
+        raise IntakeError(
+            IntakeReason.EDIT_HISTORY_INCONSISTENT, "history_validation_error"
+        ) from None
     return read
 
 
@@ -547,6 +590,7 @@ def read_consensus(
     reader: HistoryReader,
     expected: HistoryExpectation,
     max_attempts: int = 2,
+    active: VersionBinding | None = None,
 ) -> HistoryFingerprint:
     """Perform two full reads per attempt and return the agreed fingerprint.
 
@@ -564,12 +608,22 @@ def read_consensus(
 
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
+    if active is not None and not isinstance(active, VersionBinding):
+        raise TypeError("active must be a VersionBinding or None")
 
     last_transient: IntakeError | None = None
     for _attempt in range(max_attempts):
         try:
             first = _read_once(reader, expected)
             first_key = first.structural_key()
+            if active is not None and (
+                first.body_sha256 != active.body_sha256
+                or first.edit_ids_in_order != active.edit_ids
+            ):
+                # A validated observation already disagrees with the version the
+                # active window is bound to: fail immediately, before a second
+                # read (which could time out) can discard the observation.
+                raise IntakeError(IntakeReason.HISTORY_DRIFT, "active_version_changed")
             first_snapshot = _freeze_read(first)
             second = _read_once(reader, expected)
         except IntakeError as exc:

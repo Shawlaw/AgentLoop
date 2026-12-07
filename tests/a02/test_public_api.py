@@ -22,6 +22,7 @@ from agent_loop.intake.fingerprint import (
     HistoryReader,
     IssueHistoryRead,
     PageBoundary,
+    VersionBinding,
 )
 from agent_loop.intake.freshness import (
     AuthorizationWindow,
@@ -29,7 +30,13 @@ from agent_loop.intake.freshness import (
     RoundToken,
     RoundVerification,
 )
-from agent_loop.intake.identity import ScannerProvenance, ScanLedgerEntry, TrustedConfig
+from agent_loop.intake.identity import (
+    IssueMetadata,
+    IssueMetadataReader,
+    ScannerProvenance,
+    ScanLedgerEntry,
+    TrustedConfig,
+)
 from agent_loop.intake.normalize import PreparedManualTask
 
 from .helpers import (
@@ -103,11 +110,13 @@ REQUIRED_PUBLIC_NAMES = {
         "validate_scanner_provenance",
         "require_scanner_provenance_fields",
         "trusted_config_fingerprint",
+        "IssueMetadataReader",
     },
     "agent_loop.intake.fingerprint": {
         "HistoryReader",
         "IssueHistoryRead",
         "PageBoundary",
+        "VersionBinding",
         "read_consensus",
         "HistoryFingerprint",
     },
@@ -340,9 +349,36 @@ class DataTypeShapeTest(unittest.TestCase):
             "started_at",
             "valid_until",
             "fingerprint_sha256",
+            "body_sha256",
+            "edit_ids",
             "authorization_revision",
+            "policy_fingerprint",
         }
         self.assertEqual(expected - fields, set())
+
+    def test_issue_metadata_requires_state_and_node(self) -> None:
+        fields = {field.name for field in dataclasses.fields(IssueMetadata)}
+        self.assertTrue({"node_id", "state"} <= fields)
+        defaults = {
+            field.name: field.default
+            for field in dataclasses.fields(IssueMetadata)
+            if field.default is not dataclasses.MISSING
+        }
+        self.assertNotIn("state", defaults)
+        self.assertNotIn("node_id", defaults)
+        with self.assertRaises(TypeError):
+            IssueMetadata(  # type: ignore[call-arg]
+                repo_full_name="Example/Repo",
+                repo_id=4242,
+                issue_id=1,
+                issue_number=7,
+                author=make_issue_metadata().author,
+                node_id="I_kwDOExampleNode",
+            )
+
+    def test_version_binding_shape(self) -> None:
+        binding = VersionBinding("0" * 64, ("edit-1",))
+        self.assertEqual(binding.edit_ids, ("edit-1",))
 
     def test_round_token_fields(self) -> None:
         fields = {field.name for field in dataclasses.fields(RoundToken)}

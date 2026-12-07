@@ -28,7 +28,7 @@ import secrets
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Final, Mapping
+from typing import Any, Final, Mapping, Protocol, runtime_checkable
 
 from .errors import IntakeError, IntakeReason
 from .strictjson import canonical_json_bytes, sha256_hex
@@ -44,6 +44,7 @@ __all__ = [
     "AuthorKind",
     "AuthorizedAuthor",
     "IssueMetadata",
+    "IssueMetadataReader",
     "ScanLedgerEntry",
     "ScanRunEvidence",
     "ScannerIdentity",
@@ -250,17 +251,45 @@ def trusted_config_fingerprint(cfg: TrustedConfig) -> str:
     return sha256_hex(canonical_json_bytes(payload))
 
 
+_ISSUE_NODE_RE = re.compile(r"^[!-~]{1,256}$")
+
+
 @dataclass(frozen=True)
 class IssueMetadata:
-    """API-returned identity of the Issue being consumed (untrusted values)."""
+    """API-returned identity of the Issue being consumed (untrusted values).
+
+    ``state`` is required: an omitted state must never default to "open".  The
+    ``node_id`` is the GraphQL global node ID of the Issue and binds the
+    metadata to the exact node whose edit history was read.
+    """
 
     repo_full_name: str
     repo_id: int
     issue_id: int
     issue_number: int
     author: ActorIdentity
-    state: str = "open"
+    node_id: str
+    state: str
     labels: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.node_id, str) or not _ISSUE_NODE_RE.match(self.node_id):
+            raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "node_id")
+        if self.state not in {"open", "closed"}:
+            raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "state")
+
+
+@runtime_checkable
+class IssueMetadataReader(Protocol):
+    """Transport abstraction for the authoritative Issue author/state read.
+
+    A round must obtain the Issue's current author and state from the same node
+    whose edit history it just read; reusing a snapshot taken outside the round
+    is not acceptable.  Implementations raise on backend failure; the round
+    translates every failure to a fixed reason.
+    """
+
+    def read_issue(self, repo_full_name: str, issue_number: int) -> IssueMetadata: ...
 
 
 class AuthorKind(str, Enum):
@@ -457,6 +486,7 @@ _PROVENANCE_FIELDS: Final[tuple[str, ...]] = (
     "actor_id",
     "app_id",
     "event",
+    "policy_fingerprint",
 )
 
 
@@ -529,15 +559,28 @@ class ScannerProvenance:
 def require_scanner_provenance_fields(provenance: object) -> Mapping[str, Any]:
     """Return the attested fields, or raise ``SCANNER_PROVENANCE_MISMATCH``.
 
-    A value that was not minted by :func:`validate_scanner_provenance` (forged,
-    copied, tampered or unpickled) has no valid signature and is rejected.
+    Only the exact issued type is accepted -- a subclass could override field
+    access or the signature check -- and the stored fields are read through
+    ``object.__getattribute__`` so no overridable attribute hook participates.
+    Forged, copied, tampered, uninitialised or unpickled values are rejected
+    with a fixed diagnostic.
     """
 
-    if not isinstance(provenance, ScannerProvenance):
+    if type(provenance) is not ScannerProvenance:  # noqa: E721 - exact type required
         raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_type")
-    if not provenance._signature_ok():
+    try:
+        fields = object.__getattribute__(provenance, "_fields")
+        signature = object.__getattribute__(provenance, "_signature")
+        if not isinstance(fields, Mapping) or not isinstance(signature, str):
+            raise TypeError
+        expected = _provenance_signature(fields)
+    except (AttributeError, KeyError, TypeError):
+        raise IntakeError(
+            IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_uninitialised"
+        ) from None
+    if not hmac.compare_digest(signature, expected):
         raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_signature")
-    return provenance.as_mapping()
+    return MappingProxyType(dict(fields))
 
 
 def _provenance_mismatch(detail: str) -> IntakeError:
@@ -657,6 +700,7 @@ def validate_scanner_provenance(
             "actor_id": ledger_entry.actor_id,
             "app_id": ledger_entry.app_id,
             "event": ledger_entry.event,
+            "policy_fingerprint": trusted_config_fingerprint(cfg),
         }
     )
 

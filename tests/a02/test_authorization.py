@@ -145,6 +145,41 @@ class UnforgeableVerifiedTaskTest(unittest.TestCase):
         self.assertFalse(decision.ok)
         self.assertEqual(decision.detail, "policy_changed")
 
+    def test_subclass_rejected(self) -> None:
+        from agent_loop.intake.authorization import VerifiedTask as RealVerifiedTask
+
+        class EvilVerified(RealVerifiedTask):
+            def _signature_ok(self) -> bool:  # noqa: D401
+                return True
+
+            def as_mapping(self):  # noqa: ANN201
+                return dict(self.verified_fields_for_attack)
+
+        attacker = object.__new__(EvilVerified)
+        object.__setattr__(
+            attacker, "_fields", dict(self.verified.as_mapping())
+        )
+        object.__setattr__(
+            attacker,
+            "_signature",
+            object.__getattribute__(self.verified, "_signature"),
+        )
+        object.__setattr__(attacker, "verified_fields_for_attack", dict(self.verified.as_mapping()))
+        for gate in (
+            lambda: _gate(self.ledger, attacker, self.fingerprint, trusted=self.config),
+        ):
+            with self.assertRaises(IntakeError) as ctx:
+                gate()
+            self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+            self.assertEqual(ctx.exception.detail, "verified_task_type")
+
+    def test_uninitialised_capability_rejected(self) -> None:
+        empty = object.__new__(VerifiedTask)
+        with self.assertRaises(IntakeError) as ctx:
+            _gate(self.ledger, empty, self.fingerprint, trusted=self.config)
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "verified_task_uninitialised")
+
     def test_verified_task_issue_binding(self) -> None:
         other_read = make_edited_read(2, body=make_body(), issue_number=ISSUE_NUMBER + 1)
         other_fingerprint = fingerprint_for(other_read)
@@ -435,7 +470,7 @@ class ScannerGateTest(unittest.TestCase):
         )
         self.assertFalse(decision.ok)
         self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
-        self.assertEqual(decision.detail, "provenance_app")
+        self.assertEqual(decision.detail, "provenance_policy")
 
     def test_scanner_config_change_after_verification_rejected(self) -> None:
         other_config = make_trusted_config(scanner={"app_id": 999})
@@ -502,6 +537,73 @@ class ScannerGateTest(unittest.TestCase):
         self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
         self.assertEqual(decision.detail, "provenance_task_source")
 
+    def test_provenance_subclass_rejected(self) -> None:
+        from agent_loop.intake.identity import ScannerProvenance as RealProvenance
+
+        class EvilProvenance(RealProvenance):
+            pass
+
+        attacker = object.__new__(EvilProvenance)
+        object.__setattr__(attacker, "_fields", dict(self.provenance.as_mapping()))
+        object.__setattr__(
+            attacker,
+            "_signature",
+            object.__getattribute__(self.provenance, "_signature"),
+        )
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=attacker,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_type")
+
+    def test_provenance_uninitialised_rejected(self) -> None:
+        empty = object.__new__(ScannerProvenance)
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=empty,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_uninitialised")
+
+    def test_provenance_from_previous_policy_rejected(self) -> None:
+        # Same scanner identity, same task/Issue/digest, only the protected
+        # policy revision differs: the signed provenance must not be replayable.
+        old_config = make_trusted_config(policy_revision=self.config.policy_revision - 1)
+        old_provenance = make_scanner_provenance_for(
+            self.verified, self.fingerprint, old_config
+        )
+        decision = _gate(
+            self.ledger,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            meta=self.meta,
+            provenance=old_provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_policy")
+
+    def test_issue_node_mismatch_rejected(self) -> None:
+        meta = make_issue_metadata(node_id="I_kwDOOtherNode")
+        decision = _gate(
+            self.ledger, self.verified, self.fingerprint, trusted=self.config, meta=meta
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertEqual(decision.detail, "issue_node")
+
     def test_overlapping_scanner_and_maintainer_identity_rejected(self) -> None:
         with expect_reason(IntakeReason.CONFIG_INVALID):
             make_trusted_config(
@@ -561,21 +663,22 @@ class VersionBindingTest(unittest.TestCase):
         self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
 
     def test_policy_revision_mismatch(self) -> None:
-        old_config = make_trusted_config(policy_revision=4)
-        # Verify under the new policy, then authorize with a changed policy but
-        # the same allowlist to isolate the record/policy check.
+        # Same config for verification and authorization; only the ledger
+        # record's policy revision differs, so this isolates the ledger guard.
         verified, fingerprint = make_bundle(trusted=self.config)
         ledger = MemoryLedger()
         ledger.append(
             make_authorization_record(
                 fingerprint=fingerprint,
                 task_id=verified.task_id,
-                policy_revision=self.config.policy_revision,
+                policy_revision=self.config.policy_revision - 1,
             ),
             None,
         )
-        decision = _gate(ledger, verified, fingerprint, trusted=old_config)
+        decision = _gate(ledger, verified, fingerprint, trusted=self.config)
+        self.assertFalse(decision.ok)
         self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+        self.assertEqual(decision.detail, "policy_revision")
 
     def test_issued_in_future(self) -> None:
         ledger = MemoryLedger()
@@ -960,6 +1063,87 @@ class VerifiedTaskFactoryTest(unittest.TestCase):
             verify_task_from_body(make_body(), {"fingerprint": 1}, self.config)  # type: ignore[arg-type]
         with expect_reason(IntakeReason.CONFIG_INVALID):
             verify_task_from_body(make_body(), fingerprint, {})  # type: ignore[arg-type]
+
+
+class LedgerTranslationTest(unittest.TestCase):
+    """A02-R3-07: backend failures never leak through the public gate."""
+
+    CANARY = "CANARY-LEDGER-9f31c"
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+
+    def _authorize(self, ledger):  # noqa: ANN001, ANN202
+        return authorize(
+            ledger,
+            verified=self.verified,
+            fingerprint=self.fingerprint,
+            issue_meta=make_issue_metadata(),
+            trusted=self.config,
+            now=0.0,
+        )
+
+    def test_backend_exception_translated(self) -> None:
+        class Exploding:
+            def latest(self, key):  # noqa: ANN001
+                raise RuntimeError(self.CANARY)
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(Exploding())
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_lookup_failed")
+        self.assertNotIn(self.CANARY, str(ctx.exception))
+        self.assertNotIn(self.CANARY, repr(ctx.exception))
+        self.assertNotIn(self.CANARY, str(ctx.exception.as_dict()))
+
+    def test_backend_intake_error_detail_not_forwarded(self) -> None:
+        class Leaky:
+            def latest(self, key):  # noqa: ANN001
+                raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, self.CANARY)
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(Leaky())
+        self.assertEqual(ctx.exception.detail, "ledger_lookup_failed")
+        self.assertNotIn(self.CANARY, str(ctx.exception))
+
+    def test_malformed_head_rejected(self) -> None:
+        class Malformed:
+            def latest(self, key):  # noqa: ANN001
+                return {"not": "a record"}
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(Malformed())
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_record_subclass_rejected(self) -> None:
+        class EvilRecord(AuthorizationRecord):
+            pass
+
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        evil = EvilRecord(
+            repo_id=record.repo_id,
+            issue_number=record.issue_number,
+            task_id=record.task_id,
+            body_sha256=record.body_sha256,
+            edit_ids=record.edit_ids,
+            actor_id=record.actor_id,
+            policy_revision=record.policy_revision,
+            authorization_revision=record.authorization_revision,
+            scope=record.scope,
+            issued_at=record.issued_at,
+        )
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return evil
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(FakeLedger())
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
 
 
 class ScannerTaskRecordContractTest(unittest.TestCase):

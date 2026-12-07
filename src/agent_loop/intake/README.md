@@ -1,4 +1,4 @@
-# agent_loop.intake — trusted Issue task intake (A02, R3)
+# agent_loop.intake — trusted Issue task intake (A02, R4)
 
 This package is the offline-testable core of the control plane's Issue consumer:
 strict v1 envelope parsing, source-specific task-ID derivation, protected
@@ -16,11 +16,11 @@ semantics remain BLOCKED (see below).
 | `envelope` | 64 KiB raw body, exactly one v1 envelope (open/close markers, strict ```` ```json ```` fence), duplicate keys, display text |
 | `schemas` | checksum-verified frozen schema snapshot (single read per schema, duplicate-manifest rejection), task/state/verdict validation, RFC 3986 and RFC 3339 format checks |
 | `taskid` | upstream task-ID (protocol array digest) and maintainer task-ID derivation and verification |
-| `identity` | trusted configuration anchors, actor/Issue-author gate, upstream allowlist, scan-run + scan-ledger consistency, unforgeable Issue-bound `ScannerProvenance` |
-| `fingerprint` | authoritative double-read history fingerprint, pagination/consistency checks, transient-vs-permanent reader failure classification |
+| `identity` | trusted configuration anchors, actor/Issue-author gate, upstream allowlist, scan-run + scan-ledger consistency, unforgeable Issue-bound `ScannerProvenance`, `IssueMetadataReader` protocol |
+| `fingerprint` | authoritative double-read history fingerprint, active-version comparison, pagination/consistency checks, transient-vs-permanent reader failure classification |
 | `authorization` | protected record + append-only CAS ledger, unforgeable `VerifiedTask`, and `authorize` — the only entry that can return an allow |
-| `freshness` | tracker-owned 30 s/60 s validity windows, one-round-per-window state machine, capabilities, watchdog |
-| `normalize` | **preparation only**: validate a manual request and render the envelope body the maintainer must approve |
+| `freshness` | tracker-owned 30 s/60 s validity windows; the tracker itself performs the round (double read + same-round Issue metadata + protected authorization) and mints the evidence |
+| `normalize` | **preparation only**: validate a manual request, render the envelope body, and prove the rendered body is consumable by the intake parser |
 
 ## Trust model
 
@@ -32,33 +32,48 @@ semantics remain BLOCKED (see below).
 * The authoritative version is the pair *(body digest, ordered edit IDs)* read
   twice. Body bytes alone are not a version: an edit-and-revert restores the
   digest and must not resurrect an old approval.
-* Machine (scanner) provenance is an opaque capability: direct construction,
-  copy/deepcopy, pickling and `dataclasses.replace` are rejected, its fields are
-  HMAC-bound, and `authorize` re-binds it to the trusted scanner identity, the
-  exact Issue, task, repository and body digest. The scanner runner actor may
-  not also be a maintainer.
+* `VerifiedTask` / `ScannerProvenance` are **exact-type capabilities**: direct
+  construction, subclasses, copy/deepcopy, pickling and `dataclasses.replace`
+  are rejected, field reads go through module-level code using
+  `object.__getattribute__` on the private slots, values are covered by a
+  process-private HMAC, and uninitialised/malformed instances map to fixed
+  reasons. `ScannerProvenance` also signs the protected configuration
+  fingerprint, so provenance minted under an earlier policy/allowlist cannot be
+  replayed.
+* Machine (scanner) provenance is re-bound by `authorize` to the trusted scanner
+  identity, the exact Issue, task, repository, body digest and current protected
+  configuration. The scanner runner actor may not also be a maintainer.
 * The execution gate consumes authoritative Issue metadata: the Issue must be
   open, its author must be a trusted maintainer or the trusted scanner actor,
-  and the author kind must match the approval kind. A trusted approval on an
-  untrusted Issue, a scanner approval on a maintainer Issue and a maintainer
-  approval on a scanner Issue are rejected.
+  the author kind must match the approval kind, and the metadata must describe
+  the same node whose history was fingerprinted (`IssueMetadata.node_id`).
+  `IssueMetadata.state` has no default.
 * `authorize` reads the protected ledger head itself (no caller-supplied
-  revision) and re-checks the verification-time policy fingerprint, so a task
-  verified against an earlier allowlist/policy/scanner identity is stale.
-* Freshness is established only by `run_round`: double read + current
-  authorization + completion on the injected tracker clock inside an exclusive
-  60 s deadline. Only explicitly transient read failures (timeout/connection,
-  or a reader-declared `EDIT_HISTORY_UNAVAILABLE`) may keep an old window
-  unrenewed; permission loss, malformed history and observed drift invalidate
-  immediately. Authority-bearing tracker operations never accept a window or a
-  timestamp from the caller, and stateless helpers have distinct names
+  revision), translates backend lookup failures and malformed head responses to
+  fixed reasons, and re-checks the verification-time policy fingerprint.
+* Freshness is established **only inside the tracker's round pipeline**:
+  `FreshnessTracker.run_round(reader, expected, ledger, verified, trusted,
+  issue_reader, ...)` performs the double read (compared with the active
+  window's bound version *before* the second read), fetches the current Issue
+  author/state for the same node *in the same round*, calls `authorize`, and
+  mints `RoundVerification` bound to the tracker, round token, fingerprint,
+  authorization revision and protected configuration fingerprint. There is no
+  public completion API accepting a fingerprint, read count, decision or token,
+  so a cached allow after revocation or a hand-built decision has no entry
+  point. Only explicitly transient read failures may keep an old window
+  unrenewed; permission loss, malformed history, observed drift, closed Issue,
+  missing/inconsistent metadata and authorization changes invalidate
+  immediately.
+* Authority-bearing tracker operations never accept a window or a timestamp
+  from the caller. Stateless helpers have distinct names
   (`window_is_valid`, `window_remaining`, `capability_deadline`,
   `result_is_timely`).
-* Diagnostics are fixed identifiers. Reader and ledger error text is
-  translated at the boundary and never appears in an `IntakeError`, a
-  `RoundOutcome`, a decision, a `repr` or an audit record.
+* Diagnostics are fixed identifiers. Reader, ledger and Issue-reader error text
+  is translated at the boundary and never appears in an `IntakeError`, a
+  `RoundOutcome`, a decision, a `repr`, a `require_extended` exception or an
+  audit record.
 
-## Public API (R3)
+## Public API (R4)
 
 ```python
 trusted  = TrustedConfig(...)                 # validated anchors, overlap-free
@@ -69,44 +84,51 @@ decision = authorize(ledger, verified=verified, fingerprint=fingerprint,
                      issue_meta=issue_meta, trusted=trusted, now=monotonic_now,
                      scanner_provenance=provenance_or_none, paths=paths)
 outcome  = run_round(tracker, reader=reader, expected=expected, ledger=ledger,
-                     verified=verified, issue_meta=issue_meta, trusted=trusted,
+                     verified=verified, trusted=trusted,
+                     issue_reader=issue_reader,
                      paths=paths, scanner_provenance=provenance_or_none)
 prepared = prepare_manual_task(...)           # preparation only; no authority
 body     = render_manual_issue_body(task)     # maintainer posts this
 ```
 
-Key invariants enforced by tests (482 cases):
+Key invariants enforced by tests (513 cases):
 
-* `VerifiedTask`/`ScannerProvenance`/`RoundVerification` cannot be constructed,
-  copied, deep-copied, pickled or `dataclasses.replace`-d; field rewrites fail
-  attestation/authorization.
+* `VerifiedTask`/`ScannerProvenance`/`RoundVerification` reject construction,
+  subclasses, copying, pickling and replacement; field rewrites fail
+  attestation/authorization; uninitialised instances yield fixed reasons.
+* There is no public round-completion API: renewal requires the tracker's own
+  double read + same-round Issue metadata + protected authorization.
+* `read_consensus(..., active=VersionBinding(...))` compares every validated
+  observation with the active window's version before the second read, so a
+  changed first observation is never lost to a later timeout.
 * Every path that can return an allow goes through `authorize` →
-  `ledger.latest()` (revocation after caching is rejected on the next call).
-* `complete_round` is tracker-bound, single-pending-round, single-use, measured
-  on the injected clock with an exclusive deadline; cross-tracker replay,
-  duplicate consumption, stale tokens and completion at the deadline fail.
+  `ledger.latest()`; backend failures and malformed records are fixed reasons.
+* Issue metadata requires explicit `state` and the fingerprint node ID.
 * Pagination: each page carries the node identity (typed ints), creation time,
   body digest, edit timing and connection counts; cursors must advance, an
   empty continuation page is rejected, and a deletion flag is mandatory.
-* URI values are checked as raw strings before `urlsplit` (controls, spaces,
-  non-ASCII) and ports accept ASCII digits only.
+* URI values are checked as raw strings before `urlsplit` and ports accept ASCII
+  digits only.
+* Every successful manual preparation is re-parsed by the intake parser (size
+  limit, reserved-marker grammar, UTF-8) before it is returned.
 * `run_tests.py tests/a02` is the acceptance command.
 
 ## Deviations from the brief (documented)
 
-* `authorize(...)` is keyword-only and needs `issue_meta`, `trusted` and `now`;
-  there is no public `evaluate(record, verified, fingerprint, now, trusted,
-  ledger_head_revision)` anymore — that signature allowed caller-authoritative
-  ledger heads and caller-supplied task mappings.
-* `FreshnessTracker.complete_round(token, *, fingerprint=None, reader_reads=0,
-  decision=None, failure=None, invalidate=None)` replaces the older
-  `(token, fingerprint, ok)` form. It is meant to be driven by `run_round`.
-* `normalize_manual_issue(...)`/`ManualIssueMeta` were removed: manual flow is
-  `prepare_manual_task` (preparation) → maintainer posts `render_manual_issue_body`
-  → `verify_task_from_body` + `authorize`. Independent title/requirements
-  arguments can never reach the execution gate.
-* `read_consensus(..., max_attempts=2)` counts complete double reads; drift is
-  rejected immediately (never retried), only transient failures are retried.
+* `authorize(...)` is keyword-only and needs `issue_meta` (including
+  `node_id`/`state`), `trusted` and `now`; there is no public
+  `evaluate(record, verified, fingerprint, now, trusted, ledger_head_revision)`.
+* `FreshnessTracker.complete_round`/`begin_round` were removed: the tracker's
+  `run_round` performs the whole round, and the module-level `run_round` is a
+  thin delegate.
+* `normalize_manual_issue(...)`/`ManualIssueMeta` were removed: the manual flow
+  is `prepare_manual_task` (preparation) → maintainer posts
+  `render_manual_issue_body` → `verify_task_from_body` + `authorize`.
+* `read_consensus(..., max_attempts=2, active=None)` counts complete double
+  reads; drift is rejected immediately (never retried); only transient failures
+  are retried; `active` binds the comparison to the active window version.
+* `IssueMetadata.state` and `IssueMetadata.node_id` are required; there is no
+  "open by default".
 * `page_boundary.created_at` is required and `edit_record.deleted` is required.
 
 ## BLOCKED (real environment / authorization missing)
@@ -125,17 +147,15 @@ Key invariants enforced by tests (482 cases):
 
 ## Known limitations / remaining risks
 
-* `VerifiedTask`, `ScannerProvenance` and `RoundVerification` are opaque at the
-  Python API level (private constructors, copy/pickle/replace rejection, HMAC
-  over the fields) but not a process security boundary: code that imports the
-  module's private names can forge values. Real isolation belongs to A04/A05.
+* The exact-type + HMAC capability checks are Python API-level protections (a
+  caller that imports private module names could forge values); real isolation
+  belongs to A04/A05.
 * `authorize` still takes `now` as a caller-supplied monotonic value; it can only
-  make the issued-at check stricter, and the freshness window is measured by the
+  make the issued-at check stricter, and round timing is measured by the
   tracker's own clock.
-* `prepare_manual_task` scanning of path declarations is intentionally
-  conservative: any slash-containing token in title/requirements/acceptance must
-  be inside the approved scope. This may reject prose that mentions repository
-  paths outside the scope.
+* Preparation scanning of path declarations is intentionally conservative: any
+  slash-containing token in title/requirements/acceptance must be inside the
+  approved scope. Reserved-marker text is rejected before publication.
 * Self-implemented `uri`/`date-time` checkers must be re-validated if jsonschema
   gains official checkers or the dependency set changes.
 * Cross-process clock domains for `remaining_from_receiver_start` require A04

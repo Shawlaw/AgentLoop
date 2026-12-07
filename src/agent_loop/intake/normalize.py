@@ -37,7 +37,7 @@ from types import MappingProxyType
 from typing import Any, Final, Iterable, Mapping
 
 from .authorization import scope_denial, validate_requested_path, validate_scope
-from .envelope import CLOSE_MARKER, OPEN_MARKER
+from .envelope import CLOSE_MARKER, MAX_BODY_BYTES, OPEN_MARKER, parse_issue_body
 from .errors import IntakeError, IntakeReason
 from .identity import AuthorKind, IssueMetadata, TrustedConfig, validate_issue_author
 from .schemas import validate_task
@@ -99,6 +99,11 @@ def _clean_text(value: object, *, field: str, max_length: int) -> str:
         # Invisible format characters have no legitimate use in a task request
         # and would let two "identical" strings differ.
         raise IntakeError(IntakeReason.FIELD_INVALID, f"{field}_format_character")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogates cannot be rendered into a UTF-8 Issue body.
+        raise IntakeError(IntakeReason.FIELD_INVALID, f"{field}_encoding") from None
     cleaned = _CONTROL_RE.sub(" ", value)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     if not cleaned:
@@ -241,4 +246,13 @@ def prepare_manual_task(
         "acceptance": clean_acceptance,
     }
     validate_task(task)
-    return PreparedManualTask(task=task, body=render_manual_issue_body(task))
+    body = render_manual_issue_body(task)
+    if len(body) > MAX_BODY_BYTES:
+        raise IntakeError(IntakeReason.FIELD_INVALID, "body_too_large")
+    try:
+        # A successful preparation must always be consumable by the strict
+        # intake parser (single envelope, reserved-marker grammar, UTF-8, size).
+        parse_issue_body(body)
+    except IntakeError:
+        raise IntakeError(IntakeReason.FIELD_INVALID, "rendered_body_invalid") from None
+    return PreparedManualTask(task=task, body=body)

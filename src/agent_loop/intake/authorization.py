@@ -564,14 +564,30 @@ class VerifiedTask:
         return instance
 
 
-def _require_verified_task(verified: object) -> Mapping[str, Any]:
-    """Return the attested fields, or raise for forged/copied/tampered values."""
+def _require_verified_task(verified: object) -> dict[str, Any]:
+    """Return the attested fields, or raise for forged/copied/tampered values.
 
-    if not isinstance(verified, VerifiedTask):
+    Only the exact issued type is accepted: a subclass could override field
+    access, ``as_mapping`` or the signature check, so all reads go through
+    ``object.__getattribute__`` on the private slots.  Uninitialised or malformed
+    instances map to a fixed ``verified_task_uninitialised`` reason.
+    """
+
+    if type(verified) is not VerifiedTask:  # noqa: E721 - exact type required
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_type")
-    if not verified._signature_ok():
+    try:
+        fields = object.__getattribute__(verified, "_fields")
+        signature = object.__getattribute__(verified, "_signature")
+        if not isinstance(fields, Mapping) or not isinstance(signature, str):
+            raise TypeError
+        expected = _verified_task_signature(fields)
+    except (AttributeError, KeyError, TypeError):
+        raise IntakeError(
+            IntakeReason.AUTHORIZATION_INVALID, "verified_task_uninitialised"
+        ) from None
+    if not hmac.compare_digest(signature, expected):
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_signature")
-    return verified.as_mapping()
+    return dict(fields)
 
 
 def verify_task_from_body(
@@ -694,6 +710,10 @@ def _scanner_binding_detail(
 
     scanner = trusted.scanner
     provenance_fields = require_scanner_provenance_fields(provenance)
+    if provenance_fields["policy_fingerprint"] != trusted_config_fingerprint(trusted):
+        # The attestation was minted under a different protected configuration
+        # (policy revision / allowlist / maintainer set / scanner identity).
+        return "provenance_policy"
     if provenance_fields["actor_id"] != scanner.runner_actor_id:
         return "provenance_actor"
     if provenance_fields["app_id"] != scanner.app_id:
@@ -777,9 +797,17 @@ def authorize(
     check_time = _require_finite(now, "now")
 
     key = LedgerKey(repo_id=trusted.repo_id, issue_number=fingerprint.issue_number)
-    head = ledger.latest(key)
+    try:
+        head = ledger.latest(key)
+    except IntakeError:
+        # A backend detail is never forwarded: callers get a fixed diagnostic.
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_lookup_failed") from None
+    except Exception:
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_lookup_failed") from None
     if head is None:
         raise IntakeError(IntakeReason.AUTHORIZATION_MISSING, "no_record")
+    if type(head) is not AuthorizationRecord:  # noqa: E721 - exact type required
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
 
     # --- authoritative Issue identity / author / state -------------------
     if issue_meta.repo_id != trusted.repo_id:
@@ -788,6 +816,10 @@ def authorize(
         return _deny(head, IntakeReason.REPOSITORY_MISMATCH, "issue_repo_name")
     if issue_meta.issue_number != fingerprint.issue_number:
         return _deny(head, IntakeReason.HISTORY_DRIFT, "issue_number")
+    if issue_meta.node_id != fingerprint.node_id:
+        # The author/state metadata must describe the same node whose history
+        # was fingerprinted; a snapshot for another node is not authority.
+        return _deny(head, IntakeReason.HISTORY_DRIFT, "issue_node")
     if verified_fields["issue_number"] != fingerprint.issue_number:
         return _deny(head, IntakeReason.HISTORY_DRIFT, "verified_task_issue")
     if issue_meta.state != "open":
