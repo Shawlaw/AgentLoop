@@ -371,6 +371,44 @@ class ScannerProvenanceTest(unittest.TestCase):
         with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
             validate_scanner_provenance(record, run, ledger_entry, self.config)
 
+    def test_matching_body_digests_with_trailing_newline_are_rejected(self) -> None:
+        digest = make_ledger_entry().body_sha256
+        self._expect_mismatch(ledger={"body_sha256": digest + "\n"})
+
+    def test_matching_source_shas_with_trailing_newline_are_rejected(self) -> None:
+        sha = make_run_evidence().head_sha + "\n"
+        self._expect_mismatch(run={"head_sha": sha}, ledger={"source_sha": sha})
+
+    def test_matching_unhashable_events_are_rejected(self) -> None:
+        event = [make_run_evidence().event]
+        self._expect_mismatch(run={"event": event}, ledger={"event": event})
+
+    def test_matching_task_ids_with_trailing_newline_are_rejected(self) -> None:
+        task_id = make_ledger_entry().task_id + "\n"
+        self._expect_mismatch(ledger={"task_id": task_id})
+
+    def test_text_subclasses_are_rejected_before_provenance_comparison(self) -> None:
+        class StringValue(str):
+            pass
+
+        run = make_run_evidence()
+        ledger = make_ledger_entry()
+        record = make_scanner_record()
+        for subject, raw, names in (
+            ("run", run, ("workflow_path", "workflow_ref", "head_sha", "event", "conclusion")),
+            ("ledger", ledger, (
+                "workflow_path", "workflow_ref", "source_sha", "event",
+                "task_id", "target_repository", "body_sha256",
+            )),
+            ("record", record, ("task_id", "target_repository", "body_sha256", "source_sha")),
+        ):
+            for name in names:
+                with self.subTest(subject=subject, field=name):
+                    overrides = {subject: {name: StringValue(getattr(raw, name))}}
+                    if subject == "ledger" and hasattr(record, name):
+                        overrides["record"] = {name: getattr(record, name)}
+                    self._expect_mismatch(**overrides)
+
     def test_type_failures(self) -> None:
         ledger_entry = make_ledger_entry()
         record = make_scanner_record(ledger=ledger_entry)

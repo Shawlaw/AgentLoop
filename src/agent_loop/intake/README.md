@@ -96,6 +96,7 @@ semantics remain BLOCKED (see below).
 
 ```python
 trusted  = TrustedConfig(...)                 # validated anchors, overlap-free
+fingerprint = read_consensus(reader, expected) # attested Issue history
 verified = verify_task_from_body(raw_body, fingerprint, trusted)  # capability
 record   = AuthorizationRecord(...)           # approval
 ledger.append(record, expected_prev_revision)
@@ -110,13 +111,17 @@ prepared = prepare_manual_task(...)           # preparation only; no authority
 body     = render_manual_issue_body(task)     # maintainer posts this
 ```
 
-Key invariants enforced by tests (549 cases):
+Key invariants enforced by the A02 suite
 
 * `VerifiedTask`/`ScannerProvenance`/`RoundVerification` reject construction,
   subclasses, copying, pickling and replacement; field rewrites fail
   attestation/authorization; uninitialised instances yield fixed reasons.
+* `authorize` verifies a process-local attestation over the full history
+  fingerprint minted by `read_consensus` before using it to bind approval.
 * There is no public round-completion API: renewal requires the tracker's own
   double read + same-round Issue metadata + protected authorization.
+* A failed completion clock read invalidates the current reservation and its
+  capabilities. Completion from a cancelled round preserves newer state.
 * `read_consensus(..., active=VersionBinding(...))` compares every validated
   observation with the active window's version before the second read, so a
   changed first observation is never lost to a later timeout.

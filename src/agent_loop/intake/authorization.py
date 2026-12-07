@@ -52,7 +52,7 @@ from typing import Any, Final, Iterable, Mapping, Protocol, Sequence, runtime_ch
 
 from .envelope import parse_issue_body
 from .errors import IntakeError, IntakeReason, LedgerConflict
-from .fingerprint import HistoryFingerprint
+from .fingerprint import HistoryFingerprint, _require_consensus_fingerprint
 from .identity import (
     AuthorKind,
     IssueMetadata,
@@ -892,13 +892,13 @@ def authorize(
     Reads the protected ledger head internally, enforces the authoritative Issue
     author/state gate (and that the author kind matches the approval kind),
     re-checks the verified task against the *current* protected anchors, then
-    evaluates version, revocation, policy, revision and scope.  A missing
-    record raises ``AUTHORIZATION_MISSING``; malformed capabilities raise.
+    evaluates the attested history version, revocation, policy, revision and
+    scope. A missing record raises ``AUTHORIZATION_MISSING``; malformed
+    capabilities raise.
     """
 
     verified_fields = _require_verified_task(verified)
-    if not isinstance(fingerprint, HistoryFingerprint):
-        raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
+    fingerprint = _require_consensus_fingerprint(fingerprint)
     if not isinstance(trusted, TrustedConfig):
         raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
     issue_meta = _snapshot_issue_metadata(issue_meta)

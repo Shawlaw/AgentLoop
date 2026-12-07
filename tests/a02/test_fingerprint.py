@@ -586,10 +586,12 @@ class ActiveVersionTest(unittest.TestCase):
         self.assertEqual(reader.calls, 1)
 
     def test_extended_edit_history_detected_on_first_observation(self) -> None:
-        changed = make_edited_read(3, body=make_body())
-        reader = ScriptedReader([changed, changed])
+        changed = make_edited_read(3, body=DEFAULT_BODY)
+        self.assertEqual(changed.body_sha256, self.binding.body_sha256)
+        self.assertEqual(changed.edit_ids_in_order[:-1], self.binding.edit_ids)
+        reader = ScriptedReader([changed, TimeoutError("slow")])
         with expect_reason(IntakeReason.HISTORY_DRIFT):
-            read_consensus(reader, expectation_for(changed), active=self.binding)
+            read_consensus(reader, expectation_for(self.base), active=self.binding)
         self.assertEqual(reader.calls, 1)
 
     def test_drift_not_lost_after_timeout(self) -> None:

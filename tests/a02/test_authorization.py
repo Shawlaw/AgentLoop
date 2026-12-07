@@ -711,6 +711,19 @@ class VersionBindingTest(unittest.TestCase):
         self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
         self.assertEqual(decision.detail, "edit_ids")
 
+    def test_reconstructed_fingerprint_cannot_authorize(self) -> None:
+        unsigned = dataclasses.replace(self.fingerprint)
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            _gate(self.ledger, self.verified, unsigned, trusted=self.config)
+
+    def test_tampered_consensus_fingerprint_cannot_restore_old_approval(self) -> None:
+        reverted = fingerprint_for(make_edited_read(3, body=make_body()))
+        self.assertEqual(reverted.body_sha256, self.fingerprint.body_sha256)
+        self.assertNotEqual(reverted.edit_ids, self.fingerprint.edit_ids)
+        object.__setattr__(reverted, "edit_ids", self.fingerprint.edit_ids)
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            _gate(self.ledger, self.verified, reverted, trusted=self.config)
+
     def test_task_id_mismatch(self) -> None:
         ledger = MemoryLedger()
         ledger.append(

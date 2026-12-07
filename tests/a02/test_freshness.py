@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event, current_thread
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from agent_loop.intake.authorization import MemoryLedger
 from agent_loop.intake.errors import IntakeError, IntakeReason
@@ -255,6 +256,77 @@ class RoundLifecycleTest(unittest.TestCase):
         outcome = self.h.round()
         self.assertTrue(outcome.invalidated)
         self.assertIs(outcome.reason, IntakeReason.AUTHORIZATION_REVOKED)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_completion_clock_failure_after_revocation_clears_window(self) -> None:
+        clock = TriggerClock()
+        h = Harness(clock=clock)
+        self.assertTrue(h.round().extended)
+        capability = h.tracker.issue_capability("worker", 1, 30.0)
+        clock.advance(1.0)
+        h.ledger.revoke(h.record.key, 1, 1.0)
+
+        def fail_clock() -> None:
+            raise RuntimeError("CANARY-COMPLETION-CLOCK")
+
+        clock.arm(fail_clock, fire_at=clock.calls + 3)
+        outcome = h.round()
+
+        self.assertEqual(clock.fired, 1)
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_UNVERIFIED)
+        self.assertEqual(outcome.detail, "completion_clock_failed")
+        self.assertTrue(outcome.invalidated)
+        self.assertIsNone(outcome.window)
+        self.assertIsNone(h.tracker.current_window())
+        self.assertFalse(h.tracker.should_accept_late_result(capability))
+        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+            h.tracker.accept("worker", 1)
+        self.assertIs(h.round().reason, IntakeReason.AUTHORIZATION_REVOKED)
+
+    def test_nonfinite_completion_clock_after_metadata_failure_clears_window(self) -> None:
+        h = Harness()
+        self.assertTrue(h.round().extended)
+        with patch.object(h.clock, "now", side_effect=[0.0, float("nan")]):
+            outcome = h.round(issue_reader=ScriptedIssueReader([ValueError("bad metadata")]))
+
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_UNVERIFIED)
+        self.assertEqual(outcome.detail, "completion_clock_failed")
+        self.assertTrue(outcome.invalidated)
+        self.assertIsNone(h.tracker.current_window())
+        self.assertTrue(h.round().extended)
+
+    def test_completion_clock_failure_preserves_newer_round(self) -> None:
+        clock = TriggerClock()
+        h = Harness(clock=clock)
+        self.assertTrue(h.round().extended)
+        newer_windows = []
+
+        def renew_then_fail() -> None:
+            h.tracker.restart()
+            newer_windows.append(h.round().require_extended())
+            raise RuntimeError("stale clock read failed")
+
+        clock.arm(renew_then_fail, fire_at=clock.calls + 2)
+        outcome = h.round(reader=ScriptedReader([PermissionError("denied")]))
+
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        self.assertFalse(outcome.invalidated)
+        self.assertIs(outcome.window, newer_windows[0])
+        self.assertIs(h.tracker.current_window(), newer_windows[0])
+        self.assertGreater(h.tracker.accept("worker", 1), 0.0)
+
+    def test_extended_edit_history_invalidates_before_second_round_read(self) -> None:
+        self.assertTrue(self.h.round().extended)
+        changed = make_edited_read(3, body=make_body())
+        self.assertEqual(changed.body_sha256, self.h.read.body_sha256)
+        self.assertEqual(changed.edit_ids_in_order[:-1], self.h.read.edit_ids_in_order)
+        reader = ScriptedReader([changed, TimeoutError("slow")])
+
+        outcome = self.h.round(reader=reader)
+
+        self.assertEqual(reader.calls, 1)
+        self.assertIs(outcome.reason, IntakeReason.HISTORY_DRIFT)
+        self.assertTrue(outcome.invalidated)
         self.assertIsNone(self.h.tracker.current_window())
 
     def test_transient_timeout_keeps_window_unrenewed(self) -> None:

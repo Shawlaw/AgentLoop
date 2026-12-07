@@ -173,6 +173,10 @@ FORBIDDEN_IMPORTS = {
 
 
 class PublicApiTest(unittest.TestCase):
+    def test_readme_does_not_hardcode_acceptance_case_count(self) -> None:
+        readme = (PACKAGE_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertNotRegex(readme, r"Key invariants enforced by tests \(\d+ cases\)")
+
     def test_required_reasons_exist(self) -> None:
         missing = REQUIRED_REASONS - {member.name for member in IntakeReason}
         self.assertEqual(missing, set())

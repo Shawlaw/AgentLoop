@@ -47,9 +47,12 @@ transiently: the final result is ``HISTORY_DRIFT``.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
-from dataclasses import dataclass, replace
+import secrets
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from typing import Any, Final, Mapping, Protocol, runtime_checkable
 
@@ -79,6 +82,7 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _EDIT_ID_RE = re.compile(r"^[!-~]{1,128}$")
 _NODE_ID_RE = re.compile(r"^[!-~]{1,256}$")
 _CURSOR_RE = re.compile(r"^[!-~]{1,512}$")
+_HISTORY_ATTESTATION_KEY: Final[bytes] = secrets.token_bytes(32)
 
 #: Fixed diagnostic identifiers for reader failures.  The reader never controls
 #: the text that reaches an ``IntakeError`` or a ``RoundOutcome``.
@@ -267,7 +271,7 @@ class HistoryExpectation:
 
 @dataclass(frozen=True)
 class HistoryFingerprint:
-    """The authoritative, double-read version of an Issue body.
+    """The version of an Issue body, attested by a successful double read.
 
     ``deleted_flags`` mirrors the observed per-edit deletion flags.  Every
     accepted fingerprint has all-``False`` flags because a deleted/hidden edit
@@ -291,6 +295,42 @@ class HistoryFingerprint:
     @property
     def has_edits(self) -> bool:
         return self.total_count > 0
+
+
+def _fingerprint_attestation(fingerprint: HistoryFingerprint) -> bytes:
+    payload = {}
+    scalar_types = (str, int, bool, type(None))
+    for definition in fields(HistoryFingerprint):
+        value = getattr(fingerprint, definition.name)
+        # Only immutable, exact builtins may participate in the signature and
+        # in authorization comparisons after the signature is verified.
+        if type(value) is tuple:
+            if len(value) > MAX_EDITS or any(type(item) not in scalar_types for item in value):
+                raise _inconsistent("fingerprint_fields")
+        elif type(value) not in scalar_types:
+            raise _inconsistent("fingerprint_fields")
+        payload[definition.name] = value
+    return hmac.new(
+        _HISTORY_ATTESTATION_KEY, canonical_json_bytes(payload), hashlib.sha256
+    ).digest()
+
+
+def _require_consensus_fingerprint(fingerprint: object) -> HistoryFingerprint:
+    if type(fingerprint) is not HistoryFingerprint:
+        raise _inconsistent("fingerprint_type")
+    try:
+        attestation = getattr(fingerprint, "_attestation", None)
+        if type(attestation) is not bytes or len(attestation) != hashlib.sha256().digest_size:
+            raise _inconsistent("fingerprint_attestation")
+        # Use the verified snapshot throughout authorization, including after
+        # calls into the ledger, which may outlive the caller's original value.
+        snapshot = replace(fingerprint)
+        matches = hmac.compare_digest(attestation, _fingerprint_attestation(snapshot))
+    except (AttributeError, IntakeError, OverflowError, TypeError, ValueError):
+        raise _inconsistent("fingerprint_attestation") from None
+    if not matches:
+        raise _inconsistent("fingerprint_attestation")
+    return snapshot
 
 
 def parse_utc_timestamp(
@@ -541,7 +581,7 @@ def _build_fingerprint(read: IssueHistoryRead) -> HistoryFingerprint:
         "page_count": read.page_count,
         "total_count": read.total_count,
     }
-    return HistoryFingerprint(
+    fingerprint = HistoryFingerprint(
         node_id=read.node_id,
         repo_id=read.repo_id,
         issue_number=read.issue_number,
@@ -555,6 +595,9 @@ def _build_fingerprint(read: IssueHistoryRead) -> HistoryFingerprint:
         total_count=read.total_count,
         fingerprint_sha256=sha256_hex(canonical_json_bytes(payload)),
     )
+    # Keep the process-local proof out of the public dataclass fields.
+    object.__setattr__(fingerprint, "_attestation", _fingerprint_attestation(fingerprint))
+    return fingerprint
 
 
 def _freeze_read(read: IssueHistoryRead) -> IssueHistoryRead:

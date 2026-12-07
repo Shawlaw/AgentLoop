@@ -120,6 +120,7 @@ _DETAIL_AUTHORIZATION = "authorization_mismatch"
 _DETAIL_DRIFT = "fingerprint_changed"
 _DETAIL_ROUND_BUSY = "round_in_progress"
 _DETAIL_ISSUE_METADATA = "issue_metadata_mismatch"
+_DETAIL_COMPLETION_CLOCK = "completion_clock_failed"
 
 
 @runtime_checkable
@@ -686,16 +687,38 @@ class FreshnessTracker:
             self._window = window
             return True
 
-    def _cancelled(self, token: RoundToken) -> RoundOutcome:
+    def _cancelled(self, token: RoundToken, completed_at: float) -> RoundOutcome:
         return RoundOutcome(
             round_id=token.round_id,
-            completed_at=_clock_now(self._clock),
+            completed_at=completed_at,
             window=self.current_window(),
             extended=False,
             fingerprint_changed=False,
             invalidated=False,
             reason=IntakeReason.FRESHNESS_ROUND_INVALID,
             detail=_DETAIL_CANCELLED,
+        )
+
+    def _completion_time(self) -> float | None:
+        try:
+            return _clock_now(self._clock)
+        except Exception:
+            return None
+
+    def _finish_clock_failure(self, token: RoundToken) -> RoundOutcome:
+        # Use the last known round timestamp for diagnostics. Only the owner of
+        # the current reservation can clear the window and its capabilities.
+        if not self._commit(token, None):
+            return self._cancelled(token, token.started_at)
+        return RoundOutcome(
+            round_id=token.round_id,
+            completed_at=token.started_at,
+            window=None,
+            extended=False,
+            fingerprint_changed=False,
+            invalidated=True,
+            reason=IntakeReason.FRESHNESS_UNVERIFIED,
+            detail=_DETAIL_COMPLETION_CLOCK,
         )
 
     def _finish_transient(
@@ -711,9 +734,11 @@ class FreshnessTracker:
                 return self._finish_invalid(token, IntakeReason.CONFIG_INVALID)
             if previous.policy_fingerprint != policy_fingerprint:
                 return self._finish_invalid(token, IntakeReason.AUTHORIZATION_STALE)
-        completed_at = _clock_now(self._clock)
+        completed_at = self._completion_time()
+        if completed_at is None:
+            return self._finish_clock_failure(token)
         if not self._commit(token, previous):
-            return self._cancelled(token)
+            return self._cancelled(token, completed_at)
         return RoundOutcome(
             round_id=token.round_id,
             completed_at=completed_at,
@@ -725,10 +750,14 @@ class FreshnessTracker:
             detail=_DETAIL_TRANSIENT,
         )
 
-    def _finish_invalid(self, token: RoundToken, reason: IntakeReason) -> RoundOutcome:
-        completed_at = _clock_now(self._clock)
+    def _finish_invalid(
+        self, token: RoundToken, reason: IntakeReason, detail: str | None = None
+    ) -> RoundOutcome:
+        completed_at = self._completion_time()
+        if completed_at is None:
+            return self._finish_clock_failure(token)
         if not self._commit(token, None):
-            return self._cancelled(token)
+            return self._cancelled(token, completed_at)
         return RoundOutcome(
             round_id=token.round_id,
             completed_at=completed_at,
@@ -737,22 +766,7 @@ class FreshnessTracker:
             fingerprint_changed=True,
             invalidated=True,
             reason=reason,
-            detail=_invalidate_detail(reason),
-        )
-
-    def _finish_metadata_invalid(self, token: RoundToken) -> RoundOutcome:
-        completed_at = _clock_now(self._clock)
-        if not self._commit(token, None):
-            return self._cancelled(token)
-        return RoundOutcome(
-            round_id=token.round_id,
-            completed_at=completed_at,
-            window=None,
-            extended=False,
-            fingerprint_changed=True,
-            invalidated=True,
-            reason=IntakeReason.ISSUE_METADATA_INVALID,
-            detail=_DETAIL_ISSUE_METADATA,
+            detail=detail if detail is not None else _invalidate_detail(reason),
         )
 
     def _finish_success(
@@ -763,12 +777,14 @@ class FreshnessTracker:
         trusted: TrustedConfig,
         previous: AuthorizationWindow | None,
     ) -> RoundOutcome:
-        completed_at = _clock_now(self._clock)
+        completed_at = self._completion_time()
+        if completed_at is None:
+            return self._finish_clock_failure(token)
         deadline = token.started_at + self._max_validity_s
         if not (token.started_at <= completed_at < deadline):
             # Measured on the injected clock, exclusive at the deadline.
             if not self._commit(token, None):
-                return self._cancelled(token)
+                return self._cancelled(token, completed_at)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -791,7 +807,7 @@ class FreshnessTracker:
             or record.repo_id != fingerprint.repo_id
         ):
             if not self._commit(token, None):
-                return self._cancelled(token)
+                return self._cancelled(token, completed_at)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -806,7 +822,7 @@ class FreshnessTracker:
         policy_fingerprint = trusted_config_fingerprint(trusted)
         if previous is not None and previous.fingerprint_sha256 != fingerprint.fingerprint_sha256:
             if not self._commit(token, None):
-                return self._cancelled(token)
+                return self._cancelled(token, completed_at)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -835,7 +851,7 @@ class FreshnessTracker:
         except IntakeError:
             # Translate a construction failure before committing any state.
             if not self._commit(token, None):
-                return self._cancelled(token)
+                return self._cancelled(token, completed_at)
             return RoundOutcome(
                 round_id=token.round_id,
                 completed_at=completed_at,
@@ -863,7 +879,7 @@ class FreshnessTracker:
             }
         )
         if not self._commit(token, window):
-            return self._cancelled(token)
+            return self._cancelled(token, completed_at)
         return RoundOutcome(
             round_id=token.round_id,
             completed_at=completed_at,
@@ -932,14 +948,18 @@ class FreshnessTracker:
             # Covers method lookup failures, backend failures and incomplete or
             # malformed metadata: extraction and validation happen inside the
             # reader boundary and the active window is invalidated.
-            return self._finish_metadata_invalid(token)
+            return self._finish_invalid(
+                token, IntakeReason.ISSUE_METADATA_INVALID, _DETAIL_ISSUE_METADATA
+            )
         if (
             issue_meta.node_id != fingerprint.node_id
             or issue_meta.issue_number != fingerprint.issue_number
             or issue_meta.repo_id != fingerprint.repo_id
             or issue_meta.repo_full_name != expected.repo_full_name
         ):
-            return self._finish_metadata_invalid(token)
+            return self._finish_invalid(
+                token, IntakeReason.ISSUE_METADATA_INVALID, _DETAIL_ISSUE_METADATA
+            )
 
         try:
             decision = authorize(

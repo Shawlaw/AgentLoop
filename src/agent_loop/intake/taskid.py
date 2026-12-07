@@ -65,7 +65,7 @@ _REF_PREFIXES: Final[tuple[str, ...]] = ("refs/heads/", "refs/tags/")
 def validate_repository(value: object) -> str:
     """Validate a ``owner/name`` repository full name (case preserved)."""
 
-    if not isinstance(value, str) or not _REPOSITORY_RE.match(value) or len(value) > 140:
+    if not isinstance(value, str) or not _REPOSITORY_RE.fullmatch(value) or len(value) > 140:
         raise IntakeError(IntakeReason.TASK_ID_INVALID, "invalid_repository_name")
     owner, _, name = value.partition("/")
     if owner in {".", ".."} or name in {".", ".."}:
@@ -226,4 +226,4 @@ def compute_maintainer_task_id(repo_id: int, issue_number: int) -> str:
 def is_task_id(value: object) -> bool:
     """Return whether ``value`` has the shape of a computed task ID."""
 
-    return isinstance(value, str) and bool(_TASK_ID_RE.match(value))
+    return isinstance(value, str) and bool(_TASK_ID_RE.fullmatch(value))

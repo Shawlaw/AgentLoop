@@ -758,6 +758,38 @@ def validate_scanner_provenance(
     ):
         if not _is_positive_int(value):
             raise _provenance_mismatch(detail)
+    for value, pattern, detail in (
+        (run_evidence.workflow_path, _WORKFLOW_PATH_RE, "workflow_path"),
+        (ledger_entry.workflow_path, _WORKFLOW_PATH_RE, "ledger_workflow_path"),
+        (run_evidence.head_sha, _SHA_RE, "head_sha"),
+        (ledger_entry.source_sha, _SHA_RE, "ledger_source_sha"),
+        (record.source_sha, _SHA_RE, "source_sha"),
+        (run_evidence.event, _EVENT_RE, "event"),
+        (ledger_entry.event, _EVENT_RE, "ledger_event"),
+        (record.body_sha256, _DIGEST_RE, "body_digest"),
+        (ledger_entry.body_sha256, _DIGEST_RE, "ledger_body_digest_format"),
+    ):
+        if type(value) is not str or not pattern.fullmatch(value):
+            raise _provenance_mismatch(detail)
+    for value, validate, detail in (
+        (run_evidence.workflow_ref, validate_ref, "workflow_ref"),
+        (ledger_entry.workflow_ref, validate_ref, "ledger_workflow_ref"),
+        (record.target_repository, validate_repository, "target_repository"),
+        (ledger_entry.target_repository, validate_repository, "ledger_target_repository"),
+    ):
+        if type(value) is not str:
+            raise _provenance_mismatch(detail)
+        try:
+            validate(value)
+        except IntakeError:
+            raise _provenance_mismatch(detail) from None
+    if type(run_evidence.conclusion) is not str or run_evidence.conclusion != "success":
+        raise _provenance_mismatch("conclusion")
+    if type(ledger_entry.task_id) is not str or not is_task_id(ledger_entry.task_id):
+        raise _provenance_mismatch("ledger_task_id")
+    if type(record.task_id) is not str or not is_task_id(record.task_id):
+        raise _provenance_mismatch("task_id")
+
     if run_evidence.source_repo_id != scanner.repo_id:
         raise _provenance_mismatch("source_repo_id")
     if ledger_entry.source_repo_id != scanner.repo_id:
@@ -782,8 +814,6 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("ledger_run_id")
     if run_evidence.run_attempt != ledger_entry.run_attempt:
         raise _provenance_mismatch("ledger_run_attempt")
-    if not isinstance(run_evidence.head_sha, str) or not _SHA_RE.match(run_evidence.head_sha):
-        raise _provenance_mismatch("head_sha")
     if run_evidence.head_sha != ledger_entry.source_sha:
         raise _provenance_mismatch("ledger_source_sha")
     if actor_id != scanner.runner_actor_id:
@@ -798,16 +828,12 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("ledger_event")
     if run_evidence.event not in scanner.allowed_events:
         raise _provenance_mismatch("event")
-    if run_evidence.conclusion != "success":
-        raise _provenance_mismatch("conclusion")
     if not _is_positive_int(run_evidence.issue_number):
         raise _provenance_mismatch("issue_number")
     if not _is_positive_int(ledger_entry.target_issue_number):
         raise _provenance_mismatch("target_issue_number")
     if run_evidence.issue_number != ledger_entry.target_issue_number:
         raise _provenance_mismatch("ledger_issue_number")
-    if not is_task_id(ledger_entry.task_id):
-        raise _provenance_mismatch("ledger_task_id")
     if record.task_id != ledger_entry.task_id:
         raise _provenance_mismatch("task_id")
     if record.target_repository != ledger_entry.target_repository:
@@ -816,13 +842,9 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("target_repository_trusted")
     if ledger_entry.target_repo_id != cfg.repo_id:
         raise _provenance_mismatch("target_repo_id")
-    if not isinstance(record.body_sha256, str) or not _DIGEST_RE.match(record.body_sha256):
-        raise _provenance_mismatch("body_digest")
     if record.body_sha256 != ledger_entry.body_sha256:
         raise _provenance_mismatch("ledger_body_digest")
-    if not isinstance(ledger_entry.body_sha256, str) or not _DIGEST_RE.match(ledger_entry.body_sha256):
-        raise _provenance_mismatch("ledger_body_digest_format")
-    if not isinstance(record.source_sha, str) or record.source_sha != ledger_entry.source_sha:
+    if record.source_sha != ledger_entry.source_sha:
         raise _provenance_mismatch("source_sha")
 
     return ScannerProvenance._issue(
