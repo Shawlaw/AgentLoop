@@ -47,6 +47,28 @@ class ClassSkipFixture(unittest.TestCase):
 NESTED_IMPORT_FAILURE = """import this_module_does_not_exist  # noqa: F401
 """
 
+DECORATOR_SKIP_TEST = """import unittest
+
+
+class AllSkippedFixture(unittest.TestCase):
+    @unittest.skip("synthetic skip")
+    def test_a(self) -> None:
+        self.assertTrue(True)
+
+    @unittest.skip("synthetic skip")
+    def test_b(self) -> None:
+        self.assertTrue(True)
+"""
+
+SYNTAX_ERROR_TEST = """def broken(:
+    pass
+"""
+
+IMPORT_TIME_SYSTEM_EXIT = """import sys
+
+sys.exit(3)
+"""
+
 
 def write_fixture(path: pathlib.Path, text: str) -> pathlib.Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,6 +156,48 @@ class EmptySelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("no tests selected", result.stdout)
         self.assertNotIn("ran=1", result.stdout)
+
+    def test_fully_decorator_skipped_suite_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = write_fixture(pathlib.Path(tmp) / "test_all_skipped.py", DECORATOR_SKIP_TEST)
+            result = run_runner(str(target))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("without running any test body", result.stdout)
+
+    def test_syntax_error_in_explicit_file_is_invalid_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = write_fixture(pathlib.Path(tmp) / "test_syntax_error.py", SYNTAX_ERROR_TEST)
+            result = run_runner(str(target))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("invalid test selection", result.stdout)
+
+    def test_system_exit_during_import_is_invalid_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = write_fixture(pathlib.Path(tmp) / "test_import_exit.py", IMPORT_TIME_SYSTEM_EXIT)
+            result = run_runner(str(target))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("invalid test selection", result.stdout)
+
+    def test_module_origin_mismatch_is_rejected(self) -> None:
+        # A same-named package would shadow the explicitly selected module file;
+        # the runner must refuse instead of running the package's tests.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            selected = base / "shadowed.py"
+            selected.write_text("", encoding="utf-8")
+            package = base / "shadowed"
+            package.mkdir()
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            import run_tests  # noqa: PLC0415
+            sys.path.insert(0, str(base))
+            try:
+                with self.assertRaises(run_tests.InvalidSelectionError):
+                    run_tests._assert_spec_origin("shadowed", selected)
+            finally:
+                sys.path.remove(str(base))
+                sys.modules.pop("shadowed", None)
 
     def test_default_discovery_without_tests_is_rejected(self) -> None:
         if str(ROOT) not in sys.path:

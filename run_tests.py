@@ -7,15 +7,16 @@ Usage:
     python run_tests.py tests.a01        # dotted module or package names
 
 Exit codes:
-    0  every selected test passed and at least one test ran
+    0  at least one test body ran and every selected test passed
     1  at least one test failed or errored
-    2  invalid selection, or a selection/execution that ran zero tests
+    2  invalid selection, or an execution in which no test body ran
 
 The runner intentionally depends on nothing outside the standard library.
-It refuses to report success for a selection or execution that runs no
-tests, so a typo in a path or package name cannot produce a green CI job.
-Some suites import ``jsonschema``; install the pinned contract dependencies
-first with ``pip install --require-hashes -r requirements-contract.txt``.
+It refuses to report success unless at least one test body actually ran, so
+an empty selection, a typo, an unimportable file or a fully skipped suite
+cannot produce a green CI job. Some suites import ``jsonschema``; install the
+pinned contract dependencies first with
+``pip install --require-hashes -r requirements-contract.txt``.
 """
 
 from __future__ import annotations
@@ -94,18 +95,43 @@ def _discover(path: pathlib.Path, pattern: str = "test*.py") -> "tuple[unittest.
     return suite, list(loader.errors)
 
 
+def _module_name_for_in_tree_file(path: pathlib.Path) -> str:
+    relative = path.relative_to(ROOT)
+    parts = list(relative.parts)
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts[-1] = parts[-1][:-3]
+    return ".".join(parts)
+
+
+def _assert_spec_origin(module_name: str, path: pathlib.Path) -> None:
+    """Reject a module name that resolves to a different file/package.
+
+    ``unittest`` import resolution may prefer a package over the explicitly
+    selected module file; the runner must never execute a sibling package just
+    because it shares the basename.
+    """
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, AttributeError, ValueError) as exc:
+        raise InvalidSelectionError([str(path)], f"cannot import {module_name}: {exc!r}") from exc
+    if spec is None or spec.origin is None:
+        raise InvalidSelectionError([str(path)], f"no module spec for {module_name}")
+    origin = pathlib.Path(spec.origin).resolve()
+    if origin != path.resolve():
+        raise InvalidSelectionError(
+            [str(path)], f"module {module_name} resolves to {origin}, not the selected file"
+        )
+
+
 def _load_file(path: pathlib.Path) -> "tuple[unittest.TestSuite, list[str]]":
     """Load exactly one file; never discover siblings or nested packages."""
-    if path.is_relative_to(ROOT):
-        relative = path.relative_to(ROOT)
-        parts = list(relative.parts)
-        if parts[-1] == "__init__.py":
-            parts = parts[:-1]
-        else:
-            parts[-1] = parts[-1][:-3]
-        loader = unittest.TestLoader()
-        return loader.loadTestsFromName(".".join(parts)), list(loader.errors)
     loader = unittest.TestLoader()
+    if path.is_relative_to(ROOT):
+        module_name = _module_name_for_in_tree_file(path)
+        _assert_spec_origin(module_name, path)
+        return loader.loadTestsFromName(module_name), list(loader.errors)
     module_name = "_agentloop_target_{}".format(abs(hash(str(path))) & 0xFFFFFFFF)
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
@@ -166,19 +192,24 @@ def main(argv: list[str]) -> int:
     except InvalidSelectionError as exc:
         print(f"ERROR: invalid test selection: {exc}")
         return EXIT_NO_TESTS
-    except (ImportError, AttributeError, ValueError) as exc:
+    except SystemExit:
+        print("ERROR: invalid test selection: target raised SystemExit while being imported")
+        return EXIT_NO_TESTS
+    except BaseException as exc:  # noqa: BLE001 - selection must fail closed on any import-time error
         print(f"ERROR: invalid test selection: {exc!r}")
         return EXIT_NO_TESTS
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    skipped = len(result.skipped)
+    executed = result.testsRun - skipped
     print(
-        "\nran={} failures={} errors={} skipped={}".format(
-            result.testsRun, len(result.failures), len(result.errors), len(result.skipped)
+        "\nran={} failures={} errors={} skipped={} executed={}".format(
+            result.testsRun, len(result.failures), len(result.errors), skipped, executed
         )
     )
-    if result.testsRun == 0:
+    if result.testsRun == 0 or executed <= 0:
         if not result.wasSuccessful():
             return EXIT_FAILURES
-        print("ERROR: test execution completed without running any test")
+        print("ERROR: test execution completed without running any test body (empty or fully skipped suite)")
         return EXIT_NO_TESTS
     return EXIT_OK if result.wasSuccessful() else EXIT_FAILURES
 
