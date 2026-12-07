@@ -349,6 +349,9 @@ class DataTypeShapeTest(unittest.TestCase):
             "started_at",
             "valid_until",
             "fingerprint_sha256",
+            "node_id",
+            "repo_id",
+            "issue_number",
             "body_sha256",
             "edit_ids",
             "authorization_revision",
@@ -377,12 +380,15 @@ class DataTypeShapeTest(unittest.TestCase):
             )
 
     def test_version_binding_shape(self) -> None:
-        binding = VersionBinding("0" * 64, ("edit-1",))
+        binding = VersionBinding("I_kwDOExampleNode", 4242, 7, "0" * 64, ("edit-1",))
         self.assertEqual(binding.edit_ids, ("edit-1",))
+        self.assertEqual(binding.node_id, "I_kwDOExampleNode")
 
     def test_round_token_fields(self) -> None:
         fields = {field.name for field in dataclasses.fields(RoundToken)}
-        self.assertEqual({"round_id", "started_at", "tracker_nonce"} - fields, set())
+        self.assertEqual(
+            {"round_id", "started_at", "tracker_nonce", "generation"} - fields, set()
+        )
 
     def test_prepared_manual_task_fields(self) -> None:
         fields = {field.name for field in dataclasses.fields(PreparedManualTask)}

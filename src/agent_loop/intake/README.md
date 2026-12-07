@@ -35,9 +35,10 @@ semantics remain BLOCKED (see below).
 * `VerifiedTask` / `ScannerProvenance` are **exact-type capabilities**: direct
   construction, subclasses, copy/deepcopy, pickling and `dataclasses.replace`
   are rejected, field reads go through module-level code using
-  `object.__getattribute__` on the private slots, values are covered by a
-  process-private HMAC, and uninitialised/malformed instances map to fixed
-  reasons. `ScannerProvenance` also signs the protected configuration
+  `object.__getattribute__` on the private slots, signatures are format-checked
+  (ASCII hex, fixed length) before comparison, values are covered by a
+  process-private HMAC, and uninitialised/corrupt instances map to fixed reasons
+  (`*_uninitialised` / `*_corrupt`). `ScannerProvenance` also signs the protected configuration
   fingerprint, so provenance minted under an earlier policy/allowlist cannot be
   replayed.
 * Machine (scanner) provenance is re-bound by `authorize` to the trusted scanner
@@ -48,22 +49,32 @@ semantics remain BLOCKED (see below).
   the author kind must match the approval kind, and the metadata must describe
   the same node whose history was fingerprinted (`IssueMetadata.node_id`).
   `IssueMetadata.state` has no default.
-* `authorize` reads the protected ledger head itself (no caller-supplied
-  revision), translates backend lookup failures and malformed head responses to
-  fixed reasons, and re-checks the verification-time policy fingerprint.
+* `authorize` resolves and calls the protected ledger head itself (method lookup
+  and call are both inside the translation boundary), validates the exact-type
+  head's required fields by reconstructing a trusted record, translates backend
+  lookup failures and malformed heads to fixed reasons, validates the candidate
+  path collection type (explicit empty list/tuple is kept; `None`, strings,
+  mappings and other iterables are `SCOPE_DENIED`), and re-checks the
+  verification-time policy fingerprint.
 * Freshness is established **only inside the tracker's round pipeline**:
   `FreshnessTracker.run_round(reader, expected, ledger, verified, trusted,
   issue_reader, ...)` performs the double read (compared with the active
-  window's bound version *before* the second read), fetches the current Issue
-  author/state for the same node *in the same round*, calls `authorize`, and
-  mints `RoundVerification` bound to the tracker, round token, fingerprint,
+  window's bound version *and Issue identity* before the second read), fetches
+  and validates the current Issue author/state for the same node *in the same
+  round* (inside the reader exception boundary), calls `authorize`, and mints
+  `RoundVerification` bound to the tracker, round token/generation, fingerprint,
   authorization revision and protected configuration fingerprint. There is no
-  public completion API accepting a fingerprint, read count, decision or token,
-  so a cached allow after revocation or a hand-built decision has no entry
-  point. Only explicitly transient read failures may keep an old window
-  unrenewed; permission loss, malformed history, observed drift, closed Issue,
-  missing/inconsistent metadata and authorization changes invalidate
-  immediately.
+  public completion API accepting a fingerprint, read count, decision or token.
+  A tracker restart during a read bumps the generation and invalidates the
+  in-flight token: the canceled round can neither install nor clear a window,
+  and cannot overwrite a newer round's state. Only explicitly transient read
+  failures may keep an old window unrenewed; permission loss, malformed history,
+  observed drift, closed Issue, missing/inconsistent metadata and authorization
+  changes invalidate immediately.
+* Late results are accepted only with the exact `Capability` this tracker
+  issued (registry-checked ID), from the **current** window's round, inside both
+  the capability's own deadline and the current window. After a same-revision
+  renewal, results from the previous window's capability are rejected.
 * Authority-bearing tracker operations never accept a window or a timestamp
   from the caller. Stateless helpers have distinct names
   (`window_is_valid`, `window_remaining`, `capability_deadline`,
@@ -91,7 +102,7 @@ prepared = prepare_manual_task(...)           # preparation only; no authority
 body     = render_manual_issue_body(task)     # maintainer posts this
 ```
 
-Key invariants enforced by tests (513 cases):
+Key invariants enforced by tests (530 cases):
 
 * `VerifiedTask`/`ScannerProvenance`/`RoundVerification` reject construction,
   subclasses, copying, pickling and replacement; field rewrites fail
@@ -109,8 +120,10 @@ Key invariants enforced by tests (513 cases):
   empty continuation page is rejected, and a deletion flag is mandatory.
 * URI values are checked as raw strings before `urlsplit` and ports accept ASCII
   digits only.
-* Every successful manual preparation is re-parsed by the intake parser (size
-  limit, reserved-marker grammar, UTF-8) before it is returned.
+* The public renderer validates the plain `dict` it will serialize (mapping
+  proxies are converted first) and proves the output consumable by the intake
+  parser (UTF-8, 64 KiB limit, reserved-marker grammar); every successful manual
+  preparation therefore round-trips.
 * `run_tests.py tests/a02` is the acceptance command.
 
 ## Deviations from the brief (documented)
@@ -126,7 +139,8 @@ Key invariants enforced by tests (513 cases):
   `render_manual_issue_body` → `verify_task_from_body` + `authorize`.
 * `read_consensus(..., max_attempts=2, active=None)` counts complete double
   reads; drift is rejected immediately (never retried); only transient failures
-  are retried; `active` binds the comparison to the active window version.
+  are retried; `active` binds the comparison to the active window's version and
+  Issue identity (node/repository/number).
 * `IssueMetadata.state` and `IssueMetadata.node_id` are required; there is no
   "open by default".
 * `page_boundary.created_at` is required and `edit_record.deleted` is required.

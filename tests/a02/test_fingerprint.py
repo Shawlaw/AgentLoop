@@ -562,7 +562,11 @@ class ActiveVersionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.base = make_edited_read(2)
         self.binding = VersionBinding(
-            self.base.body_sha256, self.base.edit_ids_in_order
+            self.base.node_id,
+            self.base.repo_id,
+            self.base.issue_number,
+            self.base.body_sha256,
+            self.base.edit_ids_in_order,
         )
 
     def test_unchanged_version_accepted(self) -> None:
@@ -597,11 +601,34 @@ class ActiveVersionTest(unittest.TestCase):
             )
         self.assertEqual(reader.calls, 1)
 
+    def _node_changed(self) -> "IssueHistoryRead":
+        read = self.base
+        pages = tuple(replace(page, node_id="I_kwDOOtherNode") for page in read.pages)
+        return replace(read, node_id="I_kwDOOtherNode", pages=pages)
+
+    def test_node_change_detected_on_first_observation(self) -> None:
+        changed = self._node_changed()
+        reader = ScriptedReader([changed, changed])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(changed), active=self.binding)
+        self.assertEqual(reader.calls, 1)
+
+    def test_node_change_then_timeout_preserves_drift(self) -> None:
+        changed = self._node_changed()
+        reader = ScriptedReader([changed, TimeoutError("slow")])
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(
+                reader, expectation_for(changed), max_attempts=2, active=self.binding
+            )
+        self.assertEqual(reader.calls, 1)
+
     def test_binding_validation(self) -> None:
         with self.assertRaises(IntakeError):
-            VersionBinding("not-a-digest", ())
+            VersionBinding("", 1, 1, "not-a-digest", ())
         with self.assertRaises(IntakeError):
-            VersionBinding("0" * 64, ("bad\nid",))
+            VersionBinding("node", 1, 1, "0" * 64, ("bad\nid",))
+        with self.assertRaises(IntakeError):
+            VersionBinding("node", True, 1, "0" * 64, ())
 
     def test_binding_type_rejected(self) -> None:
         with self.assertRaises(TypeError):

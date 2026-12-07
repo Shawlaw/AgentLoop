@@ -228,13 +228,24 @@ class VersionBinding:
 
     ``read_consensus`` compares every validated observation with this binding
     *before* requesting the second read, so an observed change cannot be lost to
-    a later transient read failure.
+    a later transient read failure.  The binding includes the Issue identity
+    (node, repository and number): a different node with the same body digest and
+    edit IDs is a different authoritative version.
     """
 
+    node_id: str
+    repo_id: int
+    issue_number: int
     body_sha256: str
     edit_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.node_id, str) or not _NODE_ID_RE.match(self.node_id):
+            raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "binding_node_id")
+        for field_name in ("repo_id", "issue_number"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, f"binding_{field_name}")
         if not isinstance(self.body_sha256, str) or not _DIGEST_RE.match(self.body_sha256):
             raise IntakeError(IntakeReason.FRESHNESS_UNVERIFIED, "binding_body_digest")
         object.__setattr__(self, "edit_ids", tuple(self.edit_ids))
@@ -617,7 +628,10 @@ def read_consensus(
             first = _read_once(reader, expected)
             first_key = first.structural_key()
             if active is not None and (
-                first.body_sha256 != active.body_sha256
+                first.node_id != active.node_id
+                or first.repo_id != active.repo_id
+                or first.issue_number != active.issue_number
+                or first.body_sha256 != active.body_sha256
                 or first.edit_ids_in_order != active.edit_ids
             ):
                 # A validated observation already disagrees with the version the

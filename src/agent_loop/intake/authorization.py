@@ -92,6 +92,7 @@ __all__ = [
 ]
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
 _EDIT_ID_RE = re.compile(r"^[!-~]{1,128}$")
 _MAX_PATH_LENGTH: Final[int] = 1_024
 _MAX_SCOPE_LENGTH: Final[int] = 512
@@ -243,6 +244,21 @@ def scope_covers(scope: Sequence[str], path: str) -> bool:
     return scope_denial(scope, path) is None
 
 
+def _normalize_path_collection(paths: object) -> tuple[str, ...]:
+    """Validate the candidate-path collection itself.
+
+    ``None``, strings/bytes and mappings are malformed (not "no candidate
+    paths"); the explicit empty list/tuple keeps its meaning.  Other iterables
+    (generators, sets) are rejected as ambiguous.
+    """
+
+    if paths is None or isinstance(paths, (str, bytes, bytearray)) or isinstance(paths, Mapping):
+        raise IntakeError(IntakeReason.SCOPE_DENIED, "paths_collection")
+    if not isinstance(paths, (list, tuple)):
+        raise IntakeError(IntakeReason.SCOPE_DENIED, "paths_collection")
+    return tuple(paths)
+
+
 def require_scope(record: AuthorizationRecord, paths: Iterable[str]) -> tuple[str, ...]:
     """Validate and authorize candidate paths against the record's scope.
 
@@ -251,7 +267,9 @@ def require_scope(record: AuthorizationRecord, paths: Iterable[str]) -> tuple[st
     is rejected exactly like any other out-of-scope path.
     """
 
-    normalized = tuple(validate_requested_path(path) for path in paths)
+    normalized = tuple(
+        validate_requested_path(path) for path in _normalize_path_collection(paths)
+    )
     for path in normalized:
         denial = scope_denial(record.scope, path)
         if denial is not None:
@@ -578,14 +596,28 @@ def _require_verified_task(verified: object) -> dict[str, Any]:
     try:
         fields = object.__getattribute__(verified, "_fields")
         signature = object.__getattribute__(verified, "_signature")
-        if not isinstance(fields, Mapping) or not isinstance(signature, str):
-            raise TypeError
-        expected = _verified_task_signature(fields)
-    except (AttributeError, KeyError, TypeError):
+    except (AttributeError, KeyError):
         raise IntakeError(
             IntakeReason.AUTHORIZATION_INVALID, "verified_task_uninitialised"
         ) from None
-    if not hmac.compare_digest(signature, expected):
+    except TypeError:
+        raise IntakeError(
+            IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt"
+        ) from None
+    if not isinstance(fields, Mapping) or not isinstance(signature, str):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt")
+    if not _SIGNATURE_RE.match(signature):
+        # A malformed signature is rejected before compare_digest (which raises
+        # on non-ASCII input) with a fixed diagnostic.
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt")
+    try:
+        expected = _verified_task_signature(fields)
+        matched = hmac.compare_digest(signature, expected)
+    except (IntakeError, TypeError, UnicodeError, ValueError):
+        raise IntakeError(
+            IntakeReason.AUTHORIZATION_INVALID, "verified_task_corrupt"
+        ) from None
+    if not matched:
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_signature")
     return dict(fields)
 
@@ -668,6 +700,55 @@ class AuthorizationDecision:
         if not self.ok:
             raise IntakeError(self.reason or IntakeReason.AUTHORIZATION_MISSING, self.detail)
         return self.record
+
+
+_RECORD_FIELDS: Final[tuple[str, ...]] = (
+    "repo_id",
+    "issue_number",
+    "task_id",
+    "body_sha256",
+    "edit_ids",
+    "actor_id",
+    "policy_revision",
+    "authorization_revision",
+    "scope",
+    "issued_at",
+    "revoked_at",
+)
+
+
+def _validated_record(head: object) -> AuthorizationRecord:
+    """Return a validated copy of the exact-type ledger head.
+
+    An exact-type but uninitialised or field-corrupted record (for example one
+    built with ``object.__new__``) raises ``AttributeError`` on field access;
+    that is a malformed head, not an internal error, and maps to a fixed
+    diagnostic.  The returned copy re-runs all record validators, so subsequent
+    decisions only ever use validated values.
+    """
+
+    if type(head) is not AuthorizationRecord:  # noqa: E721 - exact type required
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
+    try:
+        values = {name: object.__getattribute__(head, name) for name in _RECORD_FIELDS}
+    except (AttributeError, TypeError, KeyError):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid") from None
+    try:
+        return AuthorizationRecord(
+            repo_id=values["repo_id"],
+            issue_number=values["issue_number"],
+            task_id=values["task_id"],
+            body_sha256=values["body_sha256"],
+            edit_ids=tuple(values["edit_ids"]),
+            actor_id=values["actor_id"],
+            policy_revision=values["policy_revision"],
+            authorization_revision=values["authorization_revision"],
+            scope=tuple(values["scope"]),
+            issued_at=values["issued_at"],
+            revoked_at=values["revoked_at"],
+        )
+    except (IntakeError, TypeError, ValueError, KeyError):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid") from None
 
 
 def _allow(record: AuthorizationRecord) -> AuthorizationDecision:
@@ -785,8 +866,6 @@ def authorize(
     record raises ``AUTHORIZATION_MISSING``; malformed capabilities raise.
     """
 
-    if not hasattr(ledger, "latest"):
-        raise IntakeError(IntakeReason.LEDGER_INVALID, "ledger_type")
     verified_fields = _require_verified_task(verified)
     if not isinstance(fingerprint, HistoryFingerprint):
         raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
@@ -795,10 +874,14 @@ def authorize(
     if not isinstance(issue_meta, IssueMetadata):
         raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "meta_type")
     check_time = _require_finite(now, "now")
+    candidate_paths = _normalize_path_collection(paths)
 
     key = LedgerKey(repo_id=trusted.repo_id, issue_number=fingerprint.issue_number)
     try:
-        head = ledger.latest(key)
+        latest = getattr(ledger, "latest", None)
+        if not callable(latest):
+            raise TypeError
+        head = latest(key)
     except IntakeError:
         # A backend detail is never forwarded: callers get a fixed diagnostic.
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_lookup_failed") from None
@@ -806,8 +889,7 @@ def authorize(
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_lookup_failed") from None
     if head is None:
         raise IntakeError(IntakeReason.AUTHORIZATION_MISSING, "no_record")
-    if type(head) is not AuthorizationRecord:  # noqa: E721 - exact type required
-        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "ledger_record_invalid")
+    head = _validated_record(head)
 
     # --- authoritative Issue identity / author / state -------------------
     if issue_meta.repo_id != trusted.repo_id:
@@ -893,13 +975,12 @@ def authorize(
         # Same body bytes but a different edit history (edit + revert) must not
         # resurrect an old approval.
         return _deny(head, IntakeReason.DIGEST_MISMATCH, "edit_ids")
-    if paths:
-        for path in paths:
-            try:
-                normalized = validate_requested_path(path)
-            except IntakeError as exc:
-                return _deny(head, IntakeReason.SCOPE_DENIED, exc.detail)
-            denial = scope_denial(head.scope, normalized)
-            if denial is not None:
-                return _deny(head, IntakeReason.SCOPE_DENIED, denial)
+    for path in candidate_paths:
+        try:
+            normalized = validate_requested_path(path)
+        except IntakeError as exc:
+            return _deny(head, IntakeReason.SCOPE_DENIED, exc.detail)
+        denial = scope_denial(head.scope, normalized)
+        if denial is not None:
+            return _deny(head, IntakeReason.SCOPE_DENIED, denial)
     return _allow(head)

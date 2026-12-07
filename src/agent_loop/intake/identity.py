@@ -556,6 +556,9 @@ class ScannerProvenance:
         return instance
 
 
+_SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def require_scanner_provenance_fields(provenance: object) -> Mapping[str, Any]:
     """Return the attested fields, or raise ``SCANNER_PROVENANCE_MISMATCH``.
 
@@ -571,14 +574,28 @@ def require_scanner_provenance_fields(provenance: object) -> Mapping[str, Any]:
     try:
         fields = object.__getattribute__(provenance, "_fields")
         signature = object.__getattribute__(provenance, "_signature")
-        if not isinstance(fields, Mapping) or not isinstance(signature, str):
-            raise TypeError
-        expected = _provenance_signature(fields)
-    except (AttributeError, KeyError, TypeError):
+    except (AttributeError, KeyError):
         raise IntakeError(
             IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_uninitialised"
         ) from None
-    if not hmac.compare_digest(signature, expected):
+    except TypeError:
+        raise IntakeError(
+            IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt"
+        ) from None
+    if not isinstance(fields, Mapping) or not isinstance(signature, str):
+        raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt")
+    if not _SIGNATURE_RE.match(signature):
+        # A malformed signature must be rejected before ``compare_digest``
+        # (which raises on non-ASCII input) and with a fixed diagnostic.
+        raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt")
+    try:
+        expected = _provenance_signature(fields)
+        matched = hmac.compare_digest(signature, expected)
+    except (IntakeError, TypeError, UnicodeError, ValueError):
+        raise IntakeError(
+            IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_corrupt"
+        ) from None
+    if not matched:
         raise IntakeError(IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_signature")
     return MappingProxyType(dict(fields))
 

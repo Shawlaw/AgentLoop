@@ -171,16 +171,32 @@ def _check_declarations(scope: tuple[str, ...], fields: Mapping[str, Iterable[st
 def render_manual_issue_body(task: Mapping[str, Any]) -> bytes:
     """Render the single v1 envelope body a maintainer must approve.
 
-    The body embeds the full task object, so the approved bytes (and their
-    history fingerprint) bind every executable field.
+    The mapping is first converted to a plain ``dict`` so exactly the object that
+    will be serialized is validated (a mapping proxy is not a JSON object for the
+    schema validator).  The rendered bytes are then proven consumable by the
+    intake parser: UTF-8 encodability, the 64 KiB body limit and the envelope /
+    reserved-marker grammar are all enforced before the body is returned.
     """
 
     if not isinstance(task, Mapping):
         raise IntakeError(IntakeReason.FIELD_INVALID, "task_type")
-    validate_task(task)
-    payload = json.dumps(dict(task), indent=2, ensure_ascii=False, sort_keys=True)
-    body = f"{OPEN_MARKER}\n```json\n{payload}\n```\n{CLOSE_MARKER}\n"
-    return body.encode("utf-8")
+    plain = dict(task)
+    validate_task(plain)
+    try:
+        payload = json.dumps(plain, indent=2, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        raise IntakeError(IntakeReason.FIELD_INVALID, "task_serialization") from None
+    try:
+        body = f"{OPEN_MARKER}\n```json\n{payload}\n```\n{CLOSE_MARKER}\n".encode("utf-8")
+    except UnicodeEncodeError:
+        raise IntakeError(IntakeReason.FIELD_INVALID, "body_encoding") from None
+    if len(body) > MAX_BODY_BYTES:
+        raise IntakeError(IntakeReason.FIELD_INVALID, "body_too_large")
+    try:
+        parse_issue_body(body)
+    except IntakeError:
+        raise IntakeError(IntakeReason.FIELD_INVALID, "rendered_body_invalid") from None
+    return body
 
 
 def prepare_manual_task(
@@ -247,12 +263,4 @@ def prepare_manual_task(
     }
     validate_task(task)
     body = render_manual_issue_body(task)
-    if len(body) > MAX_BODY_BYTES:
-        raise IntakeError(IntakeReason.FIELD_INVALID, "body_too_large")
-    try:
-        # A successful preparation must always be consumable by the strict
-        # intake parser (single envelope, reserved-marker grammar, UTF-8, size).
-        parse_issue_body(body)
-    except IntakeError:
-        raise IntakeError(IntakeReason.FIELD_INVALID, "rendered_body_invalid") from None
     return PreparedManualTask(task=task, body=body)

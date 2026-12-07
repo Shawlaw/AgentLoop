@@ -31,7 +31,7 @@ from agent_loop.intake.freshness import (
     window_is_valid,
     window_remaining,
 )
-from agent_loop.intake.identity import trusted_config_fingerprint
+from agent_loop.intake.identity import IssueMetadata, trusted_config_fingerprint
 
 from .helpers import (
     ISSUE_NUMBER,
@@ -356,6 +356,89 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertIsNotNone(self.h.tracker.current_window())
 
 
+class RestartDuringRoundTest(unittest.TestCase):
+    """A02-R4-01: a restart cancels the in-flight round; completion state is
+    only ever updated for the currently pending token and generation."""
+
+    def setUp(self) -> None:
+        self.h = Harness()
+
+    def test_restart_during_read_cancels_round(self) -> None:
+        harness = self.h
+
+        class RestartingReader(StaticReader):
+            def __init__(self) -> None:
+                super().__init__(harness.read)
+                self._restarted = False
+
+            def read(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+                if not self._restarted:
+                    self._restarted = True
+                    harness.tracker.restart()
+                return super().read(repo_full_name, issue_number)
+
+        outcome = self.h.round(reader=RestartingReader())
+        self.assertFalse(outcome.extended)
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        self.assertEqual(outcome.detail, "round_cancelled")
+        self.assertIsNone(outcome.window)
+        self.assertIsNone(self.h.tracker.current_window())
+
+    def test_restart_during_read_cannot_overwrite_newer_round(self) -> None:
+        harness = self.h
+        nested: list[RoundOutcome] = []
+
+        class RestartThenNewRoundReader(StaticReader):
+            def __init__(self) -> None:
+                super().__init__(harness.read)
+                self._done = False
+
+            def read(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+                if not self._done:
+                    self._done = True
+                    harness.tracker.restart()
+                    nested.append(
+                        run_round(
+                            harness.tracker,
+                            reader=StaticReader(harness.read),
+                            expected=expectation_for(harness.read),
+                            ledger=harness.ledger,
+                            verified=harness.verified,
+                            trusted=harness.config,
+                            issue_reader=harness.issue_reader,
+                        )
+                    )
+                return super().read(repo_full_name, issue_number)
+
+        outcome = self.h.round(reader=RestartThenNewRoundReader())
+        self.assertEqual(len(nested), 1)
+        self.assertTrue(nested[0].extended)
+        new_window = nested[0].window
+        self.assertIsNotNone(new_window)
+        self.assertIs(outcome.reason, IntakeReason.FRESHNESS_ROUND_INVALID)
+        self.assertEqual(outcome.detail, "round_cancelled")
+        # The pre-restart round must not overwrite the newer window.
+        self.assertIs(self.h.tracker.current_window(), new_window)
+        self.assertTrue(self.h.tracker.accept("worker", 1) > 0)
+
+    def test_incomplete_issue_metadata_clears_window_and_releases_round(self) -> None:
+        self.assertTrue(self.h.round().extended)
+        incomplete = object.__new__(IssueMetadata)
+        outcome = self.h.round(issue_reader=StaticIssueReader(incomplete))
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertIsNone(self.h.tracker.current_window())
+        # The tracker is not stuck busy: a normal round succeeds again.
+        self.assertTrue(self.h.round().extended)
+
+    def test_malformed_paths_in_round_invalidate(self) -> None:
+        self.assertTrue(self.h.round().extended)
+        outcome = self.h.round(paths=None)
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.SCOPE_DENIED)
+        self.assertIsNone(self.h.tracker.current_window())
+
+
 class DeadlineTest(unittest.TestCase):
     def test_exact_deadline_rejected(self) -> None:
         h = Harness()
@@ -409,6 +492,9 @@ class DeadlineTest(unittest.TestCase):
                     AuthorizationWindow(
                         round_id=1,
                         fingerprint_sha256="0" * 64,
+                        node_id="I_kwDOExampleNode",
+                        repo_id=4242,
+                        issue_number=7,
                         body_sha256="0" * 64,
                         edit_ids=(),
                         authorization_revision=1,
@@ -457,11 +543,46 @@ class AuthorityOperationsTest(unittest.TestCase):
         with expect_reason(IntakeReason.CAPABILITY_REVOKED):
             self.h.tracker.accept("worker", 2)
 
-    def test_late_result_binding_and_expiry(self) -> None:
-        self.assertTrue(self.h.tracker.should_accept_late_result(1))
-        self.assertFalse(self.h.tracker.should_accept_late_result(2))
-        self.h.clock.set(MAX_VALIDITY_S)
+    def test_late_result_requires_issued_capability_evidence(self) -> None:
+        capability = self.h.tracker.issue_capability("worker", 1, 30.0)
+        self.assertTrue(self.h.tracker.should_accept_late_result(capability))
+        forged = Capability(
+            role="worker",
+            authorization_revision=1,
+            round_id=capability.round_id,
+            fingerprint_sha256=capability.fingerprint_sha256,
+            issued_at=capability.issued_at,
+            expires_at=capability.expires_at,
+            capability_id="0" * 32,
+        )
+        self.assertFalse(self.h.tracker.should_accept_late_result(forged))
+        self.assertFalse(self.h.tracker.should_accept_late_result(capability.capability_id))
         self.assertFalse(self.h.tracker.should_accept_late_result(1))
+        self.h.clock.set(capability.expires_at)
+        self.assertFalse(self.h.tracker.should_accept_late_result(capability))
+
+    def test_late_result_rejected_after_same_revision_renewal(self) -> None:
+        window_one = self.window
+        old_capability = self.h.tracker.issue_capability("worker", 1, 50.0)
+        self.assertTrue(self.h.tracker.should_accept_late_result(old_capability))
+        self.h.clock.advance(5.0)
+        renewed = self.h.round()
+        self.assertTrue(renewed.extended)
+        self.assertNotEqual(renewed.window.round_id, window_one.round_id)
+        # Same revision, same body, but the capability belongs to the previous
+        # window: a result dispatched under it must not be accepted.
+        self.assertFalse(self.h.tracker.should_accept_late_result(old_capability))
+        fresh = self.h.tracker.issue_capability("worker", 1, 50.0)
+        self.assertTrue(self.h.tracker.should_accept_late_result(fresh))
+
+    def test_expired_capability_rejected_while_window_still_valid(self) -> None:
+        self.h.clock.advance(5.0)
+        self.assertTrue(self.h.round().extended)
+        capability = self.h.tracker.issue_capability("worker", 1, 5.0)
+        self.assertTrue(self.h.tracker.should_accept_late_result(capability))
+        self.h.clock.set(capability.expires_at)
+        self.assertFalse(self.h.tracker.should_accept_late_result(capability))
+        self.assertTrue(self.h.tracker.accept("worker", 1) > 0)
 
     def test_no_timestamp_window_token_or_decision_parameters(self) -> None:
         for method in (
@@ -502,6 +623,9 @@ class AuthorityOperationsTest(unittest.TestCase):
             started_at=0.0,
             valid_until=10.0,
             fingerprint_sha256="0" * 64,
+            node_id="I_kwDOExampleNode",
+            repo_id=4242,
+            issue_number=7,
             body_sha256="0" * 64,
             edit_ids=(),
             authorization_revision=None,

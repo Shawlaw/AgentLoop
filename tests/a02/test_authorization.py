@@ -180,6 +180,25 @@ class UnforgeableVerifiedTaskTest(unittest.TestCase):
         self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
         self.assertEqual(ctx.exception.detail, "verified_task_uninitialised")
 
+    def test_corrupt_initialised_capability_rejected(self) -> None:
+        for bad_signature in ("\u00e9" * 64, b"\xff" * 32, 123):
+            with self.subTest(signature=repr(bad_signature)):
+                bad = object.__new__(VerifiedTask)
+                object.__setattr__(bad, "_fields", dict(self.verified.as_mapping()))
+                object.__setattr__(bad, "_signature", bad_signature)
+                with self.assertRaises(IntakeError) as ctx:
+                    _gate(self.ledger, bad, self.fingerprint, trusted=self.config)
+                self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+                self.assertEqual(ctx.exception.detail, "verified_task_corrupt")
+        unserializable = object.__new__(VerifiedTask)
+        fields = dict(self.verified.as_mapping())
+        fields["task"] = {"nested": {"value": {1, 2}}}
+        object.__setattr__(unserializable, "_fields", fields)
+        object.__setattr__(unserializable, "_signature", "0" * 64)
+        with self.assertRaises(IntakeError) as ctx:
+            _gate(self.ledger, unserializable, self.fingerprint, trusted=self.config)
+        self.assertEqual(ctx.exception.detail, "verified_task_corrupt")
+
     def test_verified_task_issue_binding(self) -> None:
         other_read = make_edited_read(2, body=make_body(), issue_number=ISSUE_NUMBER + 1)
         other_fingerprint = fingerprint_for(other_read)
@@ -626,7 +645,7 @@ class VersionBindingTest(unittest.TestCase):
         self.assertTrue(decision.ok)
         self.assertIsNone(decision.reason)
         self.assertEqual(decision.authorization_revision, 1)
-        self.assertIs(decision.require_ok(), self.record)
+        self.assertEqual(decision.require_ok(), self.record)
 
     def test_raw_mapping_rejected(self) -> None:
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
@@ -706,7 +725,7 @@ class VersionBindingTest(unittest.TestCase):
             _gate(self.ledger, self.verified, "fingerprint")  # type: ignore[arg-type]
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
             _gate(self.ledger, self.verified, self.fingerprint, trusted=self.config, now=float("nan"))
-        with expect_reason(IntakeReason.LEDGER_INVALID):
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
             _gate(object(), self.verified, self.fingerprint, trusted=self.config)
 
 
@@ -750,6 +769,12 @@ class ScopeTest(unittest.TestCase):
                     require_scope(self.record, [path])
                 with expect_reason(IntakeReason.SCOPE_DENIED):
                     validate_requested_path(path)
+
+    def test_require_scope_rejects_malformed_collection(self) -> None:
+        for paths in (None, "src/agent_loop/intake", {"src": True}):
+            with self.subTest(paths=repr(paths)):
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    require_scope(self.record, paths)
 
     def test_case_ambiguity(self) -> None:
         record = make_authorization_record(scope=("Src/Agent_Loop",))
@@ -809,6 +834,32 @@ class ScopeTest(unittest.TestCase):
             with self.subTest(scope=scope):
                 with expect_reason(IntakeReason.SCOPE_INVALID):
                     validate_scope(scope)
+
+    def test_malformed_path_collections_rejected(self) -> None:
+        for paths in (None, "", b"", {"src": True}, set(), iter(["src"]), 42):
+            with self.subTest(paths=repr(paths)):
+                with self.assertRaises(IntakeError) as ctx:
+                    _gate(
+                        self.ledger,
+                        self.verified,
+                        self.fingerprint,
+                        trusted=self.config,
+                        paths=paths,
+                    )
+                self.assertIs(ctx.exception.reason, IntakeReason.SCOPE_DENIED)
+                self.assertEqual(ctx.exception.detail, "paths_collection")
+
+    def test_empty_path_sequence_allowed(self) -> None:
+        self.assertTrue(
+            _gate(
+                self.ledger, self.verified, self.fingerprint, trusted=self.config, paths=[]
+            ).ok
+        )
+        self.assertTrue(
+            _gate(
+                self.ledger, self.verified, self.fingerprint, trusted=self.config, paths=()
+            ).ok
+        )
 
     def test_scope_normalized_to_tuple(self) -> None:
         self.assertEqual(validate_scope(["src"]), ("src",))
@@ -1085,9 +1136,11 @@ class LedgerTranslationTest(unittest.TestCase):
         )
 
     def test_backend_exception_translated(self) -> None:
+        canary = self.CANARY
+
         class Exploding:
             def latest(self, key):  # noqa: ANN001
-                raise RuntimeError(self.CANARY)
+                raise RuntimeError(canary)
 
         with self.assertRaises(IntakeError) as ctx:
             self._authorize(Exploding())
@@ -1098,9 +1151,11 @@ class LedgerTranslationTest(unittest.TestCase):
         self.assertNotIn(self.CANARY, str(ctx.exception.as_dict()))
 
     def test_backend_intake_error_detail_not_forwarded(self) -> None:
+        canary = self.CANARY
+
         class Leaky:
             def latest(self, key):  # noqa: ANN001
-                raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, self.CANARY)
+                raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, canary)
 
         with self.assertRaises(IntakeError) as ctx:
             self._authorize(Leaky())
@@ -1115,6 +1170,44 @@ class LedgerTranslationTest(unittest.TestCase):
         with self.assertRaises(IntakeError) as ctx:
             self._authorize(Malformed())
         self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_latest_lookup_failure_translated(self) -> None:
+        class BadAttribute:
+            def __getattr__(self, name: str):
+                raise RuntimeError(self_canary)
+
+        self_canary = self.CANARY
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(BadAttribute())
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_lookup_failed")
+        self.assertNotIn(self.CANARY, str(ctx.exception))
+
+    def test_incomplete_exact_type_record_rejected(self) -> None:
+        incomplete = object.__new__(AuthorizationRecord)
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return incomplete
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(FakeLedger())
+        self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+        self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_record_with_corrupt_field_rejected(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        object.__setattr__(record, "body_sha256", None)
+
+        class FakeLedger:
+            def latest(self, key):  # noqa: ANN001
+                return record
+
+        with self.assertRaises(IntakeError) as ctx:
+            self._authorize(FakeLedger())
         self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
 
     def test_record_subclass_rejected(self) -> None:

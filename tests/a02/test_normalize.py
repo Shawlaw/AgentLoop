@@ -244,6 +244,45 @@ class PrepareManualTaskTest(unittest.TestCase):
         self.assertEqual(parsed.payload["acceptance"], acceptance)
         prepared.body.decode("utf-8")
 
+    def test_render_accepts_prepared_mapping_proxy(self) -> None:
+        prepared = self._prepare()
+        rendered = render_manual_issue_body(prepared.task)
+        self.assertEqual(rendered, prepared.body)
+        self.assertEqual(parse_issue_body(rendered).payload, dict(prepared.task))
+
+    def test_render_malformed_inputs(self) -> None:
+        from unittest import mock
+
+        class ExplodingJson:
+            @staticmethod
+            def dumps(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+                raise TypeError("boom")
+
+        with mock.patch("agent_loop.intake.normalize.json", ExplodingJson):
+            with self.assertRaises(IntakeError) as ctx:
+                render_manual_issue_body(make_task())
+        self.assertEqual(ctx.exception.detail, "task_serialization")
+
+        missing = make_task()
+        missing.pop("title")
+        with self.assertRaises(IntakeError) as ctx:
+            render_manual_issue_body(missing)
+        self.assertIs(ctx.exception.reason, IntakeReason.SCHEMA_INVALID)
+
+        reserved = make_task()
+        reserved["title"] = "add <!-- issue-task --> block"
+        with self.assertRaises(IntakeError) as ctx:
+            render_manual_issue_body(reserved)
+        self.assertEqual(ctx.exception.detail, "rendered_body_invalid")
+
+        oversized = make_task()
+        oversized["requirements"] = [
+            f"{index:03d}-" + "a" * 1_996 for index in range(40)
+        ]
+        with self.assertRaises(IntakeError) as ctx:
+            render_manual_issue_body(oversized)
+        self.assertEqual(ctx.exception.detail, "body_too_large")
+
     def test_render_requires_valid_task(self) -> None:
         task = make_task()
         task["allow_merge"] = True
