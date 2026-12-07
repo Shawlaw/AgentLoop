@@ -1,0 +1,17 @@
+{
+  "status": "UNVERIFIED",
+  "reason": "A01 real-environment facts are unavailable: OpenCode CLI is not installed so its version and SHA-256 are unknown; no owner-authorized Go key exists; Go terms of use and the Extra Usage / entitlement defaults, the real inference path, model ids and usage endpoint semantics are all unconfirmed. Model ids, origin and user agent below are placeholders pending verification and MUST NOT be treated as verified allowlists.",
+  "cli_version": null,
+  "cli_sha256": null,
+  "cli_source": "https://opencode.ai/docs/cli/",
+  "model_allowlist": [
+    "opencode-go/mock-model"
+  ],
+  "allowed_origins": [
+    "https://opencode.ai"
+  ],
+  "connect_timeout_s": 10.0,
+  "max_total_s": 120.0,
+  "max_request_bytes": 262144,
+  "max_response_bytes": 1048576
+}

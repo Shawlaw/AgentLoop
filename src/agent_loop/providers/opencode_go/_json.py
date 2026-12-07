@@ -1,0 +1,102 @@
+"""Internal strict JSON decoding shared by the PIN, usage and result parsers.
+
+All provider/PIN bytes are untrusted.  ``json.loads`` alone accepts duplicate
+object keys (last one wins), non-finite floats and arbitrarily deep nesting;
+each of those turns a "reject the input" decision into an ambiguity, so this
+module rejects them before any schema logic runs.
+
+The module is intentionally private (leading underscore): public callers use
+:func:`agent_loop.providers.opencode_go.config.load_pin`,
+``UsageSnapshot.parse`` and ``TaskResult.parse``.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Final
+
+MAX_PIN_BYTES: Final = 64 * 1024
+MAX_USAGE_BYTES: Final = 64 * 1024
+MAX_RESULT_BYTES: Final = 1024 * 1024
+
+_UTF8_BOM: Final = b"\xef\xbb\xbf"
+
+
+class JsonRejected(Exception):
+    """Raised when payload is not a strictly-decodable JSON object."""
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(detail)
+
+
+def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise JsonRejected("json.duplicate_key")
+        out[key] = value
+    return out
+
+
+def _reject_constant(name: str) -> Any:
+    raise JsonRejected("json.non_finite")
+
+
+def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> dict[str, Any]:
+    """Decode ``payload`` as a UTF-8 JSON object or raise :class:`JsonRejected`.
+
+    Rejects: non str/bytes input, size over ``max_bytes``, UTF-8 BOM,
+    invalid UTF-8, JSON syntax errors, ``NaN``/``Infinity`` constants,
+    duplicate object keys at any depth and non-object top levels.
+    """
+
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive int")
+
+    if isinstance(payload, (bytes, bytearray)):
+        raw = bytes(payload)
+        if raw.startswith(_UTF8_BOM):
+            raise JsonRejected("json.bom")
+        if len(raw) > max_bytes:
+            raise JsonRejected("json.too_large")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise JsonRejected("json.encoding") from None
+    elif isinstance(payload, str):
+        try:
+            raw = payload.encode("utf-8")
+        except UnicodeEncodeError:
+            raise JsonRejected("json.encoding") from None
+        if len(raw) > max_bytes:
+            raise JsonRejected("json.too_large")
+        text = payload
+    else:
+        raise JsonRejected("json.type")
+
+    try:
+        decoded = json.loads(
+            text,
+            object_pairs_hook=_object_pairs,
+            parse_constant=_reject_constant,
+        )
+    except JsonRejected:
+        raise
+    except RecursionError:
+        raise JsonRejected("json.depth") from None
+    except ValueError:
+        raise JsonRejected("json.syntax") from None
+
+    if not isinstance(decoded, dict):
+        raise JsonRejected("json.object_required")
+    return decoded
+
+
+__all__ = [
+    "MAX_PIN_BYTES",
+    "MAX_USAGE_BYTES",
+    "MAX_RESULT_BYTES",
+    "JsonRejected",
+    "strict_load_object",
+]

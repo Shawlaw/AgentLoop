@@ -1,0 +1,394 @@
+"""Usage windows and fail-closed quota classification.
+
+Threat boundary
+---------------
+Usage data arrives from an untrusted provider response.  The adapter models it
+with a small, strict internal schema (``{"windows": [...]}``); the real Go
+usage endpoint has **not** been verified (see the package README), so the
+schema is a deliberate local contract rather than a claim about the wire.
+
+Parsing rejects unknown/missing fields, duplicate JSON keys, non-finite
+numbers, naive timestamps and non-monotonic reset times.  Classification is a
+pure function of the response status, trusted headers, usage snapshot, clock
+and policy, and it never falls back to pay-as-you-go: an unknown outcome is
+``UNKNOWN`` with ``requires_manual_check=True``, not ``OK``.
+
+Timeouts are represented by ``status=None`` and map to ``UNKNOWN`` with reason
+``timeout`` (billed-ambiguous, never auto-retried).  A ``429`` uses the latest
+applicable reset (``Retry-After`` and/or trusted usage resets); without any
+trusted reset it returns a bounded backoff **and** demands a manual check.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from enum import Enum
+from typing import Final
+
+from ._json import MAX_USAGE_BYTES, JsonRejected, strict_load_object
+from .errors import ConfigInvalid, ProtocolViolation
+
+WINDOW_KINDS: Final = ("five_hour", "weekly", "monthly")
+MAX_WINDOWS: Final = 3
+
+REASON_OK: Final = "ok"
+REASON_TIMEOUT: Final = "timeout"
+REASON_RATE_LIMITED: Final = "rate_limited"
+REASON_RATE_LIMITED_NO_RESET: Final = "rate_limited_no_reset"
+REASON_RETRY_AFTER_CLAMPED: Final = "retry_after_clamped"
+REASON_QUOTA_EXHAUSTED: Final = "quota_exhausted"
+REASON_USAGE_MISSING: Final = "usage.missing"
+
+_WINDOW_KEYS: Final = frozenset({"kind", "remaining", "limit", "reset_at"})
+_SNAPSHOT_KEYS: Final = frozenset({"windows"})
+_WINDOW_INDEX: Final = {kind: index for index, kind in enumerate(WINDOW_KINDS)}
+_RESET_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _require_utc_now(now: object, name: str) -> datetime:
+    if not isinstance(now, datetime):
+        raise ConfigInvalid(f"{name}:type")
+    offset = now.utcoffset()
+    if now.tzinfo is None or offset is None:
+        raise ConfigInvalid(f"{name}:naive")
+    return now.astimezone(timezone.utc)
+
+
+def _require_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigInvalid(f"{name}:type")
+    return value
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigInvalid(f"{name}:type")
+    return value
+
+
+def _parse_reset(value: object) -> datetime:
+    if not isinstance(value, str) or not _RESET_RE.fullmatch(value):
+        raise ProtocolViolation("usage.reset_at")
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise ProtocolViolation("usage.reset_at") from None
+    offset = moment.utcoffset()
+    if moment.tzinfo is None or offset is None:
+        raise ProtocolViolation("usage.reset_at")
+    return moment.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True, slots=True)
+class UsageWindow:
+    """One quota window: ``remaining`` of ``limit`` units until ``reset_at``."""
+
+    kind: str
+    remaining: int
+    limit: int
+    reset_at: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in _WINDOW_INDEX:
+            raise ConfigInvalid("window.kind")
+        remaining = _require_int(self.remaining, "window.remaining")
+        limit = _require_int(self.limit, "window.limit")
+        if remaining < 0 or remaining > limit:
+            raise ConfigInvalid("window.remaining")
+        if limit <= 0:
+            raise ConfigInvalid("window.limit")
+        reset_at = _require_utc_now(self.reset_at, "window.reset_at")
+        object.__setattr__(self, "reset_at", reset_at)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining == 0
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSnapshot:
+    """Strictly parsed usage for up to one window of each kind."""
+
+    windows: tuple[UsageWindow, ...]
+
+    def __post_init__(self) -> None:
+        windows = self.windows
+        if isinstance(windows, (str, bytes, bytearray)) or not isinstance(windows, (tuple, list)):
+            raise ConfigInvalid("usage.windows.type")
+        windows = tuple(windows)
+        if not 1 <= len(windows) <= MAX_WINDOWS:
+            raise ConfigInvalid("usage.windows.length")
+        if any(not isinstance(window, UsageWindow) for window in windows):
+            raise ConfigInvalid("usage.windows.item")
+        kinds = [window.kind for window in windows]
+        if len(set(kinds)) != len(kinds):
+            raise ConfigInvalid("usage.windows.duplicate_kind")
+        ordered = sorted(windows, key=lambda window: _WINDOW_INDEX[window.kind])
+        for earlier, later in zip(ordered, ordered[1:]):
+            if later.reset_at <= earlier.reset_at:
+                raise ConfigInvalid("usage.reset_order")
+        object.__setattr__(self, "windows", windows)
+
+    @property
+    def by_kind(self) -> dict[str, UsageWindow]:
+        return {window.kind: window for window in self.windows}
+
+    @property
+    def any_exhausted(self) -> bool:
+        return any(window.exhausted for window in self.windows)
+
+    def get(self, kind: str) -> UsageWindow | None:
+        for window in self.windows:
+            if window.kind == kind:
+                return window
+        return None
+
+    @classmethod
+    def from_object(
+        cls, obj: object, *, source: str = "usage"
+    ) -> UsageSnapshot:
+        """Parse an already-decoded usage object (wire schema check)."""
+
+        if not isinstance(obj, Mapping):
+            raise ProtocolViolation(f"{source}.type")
+        if set(obj.keys()) != _SNAPSHOT_KEYS:
+            raise ProtocolViolation(f"{source}.fields")
+        raw_windows = obj["windows"]
+        if not isinstance(raw_windows, list):
+            raise ProtocolViolation(f"{source}.windows.type")
+        if not 1 <= len(raw_windows) <= MAX_WINDOWS:
+            raise ProtocolViolation(f"{source}.windows.length")
+
+        parsed: list[UsageWindow] = []
+        try:
+            for raw_window in raw_windows:
+                if not isinstance(raw_window, Mapping):
+                    raise ProtocolViolation(f"{source}.window.type")
+                if set(raw_window.keys()) != _WINDOW_KEYS:
+                    raise ProtocolViolation(f"{source}.window.fields")
+                parsed.append(
+                    UsageWindow(
+                        kind=raw_window["kind"],
+                        remaining=raw_window["remaining"],
+                        limit=raw_window["limit"],
+                        reset_at=_parse_reset(raw_window["reset_at"]),
+                    )
+                )
+            ordered = tuple(
+                sorted(parsed, key=lambda window: _WINDOW_INDEX[window.kind])
+            )
+            return cls(windows=ordered)
+        except ConfigInvalid as exc:
+            raise ProtocolViolation(f"{source}.{exc.detail}") from None
+
+    @classmethod
+    def parse(
+        cls, payload: str | bytes | bytearray, *, max_bytes: int = MAX_USAGE_BYTES
+    ) -> UsageSnapshot:
+        """Strictly decode a usage snapshot from untrusted bytes/text."""
+
+        try:
+            data = strict_load_object(payload, max_bytes=max_bytes)
+        except JsonRejected as exc:
+            raise ProtocolViolation(f"usage.{exc.detail}") from None
+        return cls.from_object(data, source="usage")
+
+
+class DecisionKind(str, Enum):
+    """Outcome family for one provider response."""
+
+    OK = "OK"
+    RATE_LIMITED = "RATE_LIMITED"
+    QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
+    AUTH_BLOCKED = "AUTH_BLOCKED"
+    TRANSIENT = "TRANSIENT"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaPolicy:
+    """Bounded retry policy; values are validated so no caller can lift limits."""
+
+    bounded_backoff_s: float = 60.0
+    max_retry_after_s: float = 86400.0
+    success_requires_usage: bool = True
+
+    def __post_init__(self) -> None:
+        backoff = self.bounded_backoff_s
+        if isinstance(backoff, bool) or not isinstance(backoff, (int, float)):
+            raise ConfigInvalid("policy.bounded_backoff_s:type")
+        backoff = float(backoff)
+        if not 1.0 <= backoff <= 3600.0:
+            raise ConfigInvalid("policy.bounded_backoff_s:range")
+        ceiling = self.max_retry_after_s
+        if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)):
+            raise ConfigInvalid("policy.max_retry_after_s:type")
+        ceiling = float(ceiling)
+        if not 60.0 <= ceiling <= 604800.0:
+            raise ConfigInvalid("policy.max_retry_after_s:range")
+        if backoff > ceiling:
+            raise ConfigInvalid("policy:order")
+        object.__setattr__(self, "bounded_backoff_s", backoff)
+        object.__setattr__(self, "max_retry_after_s", ceiling)
+        _require_bool(self.success_requires_usage, "policy.success_requires_usage")
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaDecision:
+    """Pure classification result; callers map ``kind`` to an error or continue."""
+
+    kind: DecisionKind
+    retry_at: datetime | None
+    requires_manual_check: bool
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, DecisionKind):
+            raise ConfigInvalid("decision.kind")
+        if self.retry_at is not None:
+            retry_at = _require_utc_now(self.retry_at, "decision.retry_at")
+            object.__setattr__(self, "retry_at", retry_at)
+        _require_bool(self.requires_manual_check, "decision.requires_manual_check")
+        if not isinstance(self.reason, str) or not 1 <= len(self.reason) <= 120:
+            raise ConfigInvalid("decision.reason")
+
+
+def _parse_retry_after(
+    raw: object, now: datetime, policy: QuotaPolicy
+) -> tuple[datetime | None, bool]:
+    """Return ``(retry_at, clamped)``; untrusted values yield ``(None, False)``."""
+
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        return None, False
+    delay: float
+    if raw.isdigit():
+        try:
+            delay = float(raw)
+        except (ValueError, OverflowError):
+            return None, False
+    else:
+        try:
+            moment = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None, False
+        offset = moment.utcoffset()
+        if moment.tzinfo is None or offset is None:
+            return None, False
+        delay = (moment.astimezone(timezone.utc) - now).total_seconds()
+    if delay < 0:
+        delay = 0.0
+    clamped = False
+    if delay > policy.max_retry_after_s:
+        delay = policy.max_retry_after_s
+        clamped = True
+    return now + timedelta(seconds=delay), clamped
+
+
+def _retry_candidates(
+    headers: Mapping[str, str],
+    usage: UsageSnapshot | None,
+    now: datetime,
+    policy: QuotaPolicy,
+) -> tuple[list[datetime], bool]:
+    candidates: list[datetime] = []
+    clamped = False
+    parsed, was_clamped = _parse_retry_after(headers.get("retry-after"), now, policy)
+    if parsed is not None:
+        candidates.append(parsed)
+        clamped = was_clamped
+    if usage is not None:
+        candidates.extend(window.reset_at for window in usage.windows)
+    return [candidate if candidate > now else now for candidate in candidates], clamped
+
+
+def _normalize_headers(headers: object) -> dict[str, str]:
+    if not isinstance(headers, Mapping):
+        raise ConfigInvalid("classify.headers")
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ConfigInvalid("classify.headers")
+        lowered = key.lower()
+        if lowered in normalized:
+            raise ConfigInvalid("classify.headers:duplicate")
+        normalized[lowered] = value
+    return normalized
+
+
+def classify(
+    status: int | None,
+    headers: Mapping[str, str],
+    usage: UsageSnapshot | None,
+    now: datetime,
+    policy: QuotaPolicy,
+) -> QuotaDecision:
+    """Classify one provider outcome into a :class:`QuotaDecision`.
+
+    ``status=None`` means the transport timed out; ``status=200`` means the
+    call succeeded (usage is required unless ``policy.success_requires_usage``
+    is explicitly disabled).
+    """
+
+    now_utc = _require_utc_now(now, "classify.now")
+    header_map = _normalize_headers(headers)
+    if not isinstance(policy, QuotaPolicy):
+        raise ConfigInvalid("classify.policy")
+    if usage is not None and not isinstance(usage, UsageSnapshot):
+        raise ConfigInvalid("classify.usage")
+    if status is not None and (
+        isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599
+    ):
+        raise ConfigInvalid("classify.status")
+
+    if status is None:
+        return QuotaDecision(DecisionKind.UNKNOWN, None, True, REASON_TIMEOUT)
+    if status in (401, 403):
+        return QuotaDecision(DecisionKind.AUTH_BLOCKED, None, False, f"status:{status}")
+    if status == 429:
+        candidates, clamped = _retry_candidates(header_map, usage, now_utc, policy)
+        retry_at = max(candidates) if candidates else None
+        if usage is not None and usage.any_exhausted:
+            manual = clamped or retry_at is None
+            return QuotaDecision(
+                DecisionKind.QUOTA_EXHAUSTED, retry_at, manual, REASON_QUOTA_EXHAUSTED
+            )
+        if retry_at is not None:
+            reason = REASON_RETRY_AFTER_CLAMPED if clamped else REASON_RATE_LIMITED
+            return QuotaDecision(DecisionKind.RATE_LIMITED, retry_at, clamped, reason)
+        return QuotaDecision(
+            DecisionKind.RATE_LIMITED,
+            now_utc + timedelta(seconds=policy.bounded_backoff_s),
+            True,
+            REASON_RATE_LIMITED_NO_RESET,
+        )
+    if 500 <= status <= 599:
+        return QuotaDecision(DecisionKind.TRANSIENT, None, False, f"status:{status}")
+    if status == 200:
+        if usage is None and policy.success_requires_usage:
+            return QuotaDecision(DecisionKind.UNKNOWN, None, True, REASON_USAGE_MISSING)
+        return QuotaDecision(DecisionKind.OK, None, False, REASON_OK)
+    return QuotaDecision(DecisionKind.UNKNOWN, None, True, f"status:{status}")
+
+
+__all__ = [
+    "WINDOW_KINDS",
+    "MAX_WINDOWS",
+    "REASON_OK",
+    "REASON_TIMEOUT",
+    "REASON_RATE_LIMITED",
+    "REASON_RATE_LIMITED_NO_RESET",
+    "REASON_RETRY_AFTER_CLAMPED",
+    "REASON_QUOTA_EXHAUSTED",
+    "REASON_USAGE_MISSING",
+    "UsageWindow",
+    "UsageSnapshot",
+    "DecisionKind",
+    "QuotaPolicy",
+    "QuotaDecision",
+    "classify",
+]
