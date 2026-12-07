@@ -32,7 +32,6 @@ MAX_JSON_DEPTH = 24
 MAX_JSON_NODES = 4096
 MAX_JSON_STRING_CHARS = 65536
 MAX_JSON_KEY_CHARS = 256
-MAX_JSON_TOTAL_CHARS = 1 << 20
 
 
 class _DuplicateMember(ValueError):
@@ -63,7 +62,7 @@ def _finite_float(token: str) -> float:
     return value
 
 
-def _walk_bounded(value: object, *, reason: BrokerReason) -> None:
+def _walk_bounded(value: object, *, reason: BrokerReason, max_string_chars: int) -> None:
     """Iteratively bound depth, nodes, keys and strings (no recursion)."""
 
     stack: list[tuple[object, int]] = [(value, 1)]
@@ -86,15 +85,26 @@ def _walk_bounded(value: object, *, reason: BrokerReason) -> None:
             for child in current:
                 stack.append((child, depth + 1))
         elif isinstance(current, str):
-            if len(current) > MAX_JSON_STRING_CHARS:
+            if len(current) > max_string_chars:
                 raise Refused(reason, "JSON string value is too long")
         elif isinstance(current, float):
             if not math.isfinite(current):  # pragma: no cover - decoder rejects first
                 raise Refused(reason, "JSON number is not finite")
 
 
-def parse_json(data: object, *, reason: BrokerReason, max_bytes: int) -> object:
-    """Parse ``data`` strictly and return the single validated representation."""
+def parse_json(
+    data: object,
+    *,
+    reason: BrokerReason,
+    max_bytes: int,
+    max_string_chars: int = MAX_JSON_STRING_CHARS,
+) -> object:
+    """Parse ``data`` strictly and return the single validated representation.
+
+    ``max_string_chars`` lets a caller grant a larger budget to one specific
+    field (an envelope's base64 body) while every other string keeps the generic
+    ceiling; the caller must bound that field explicitly after decoding.
+    """
 
     if not isinstance(data, bytes):
         raise Refused(reason, "JSON payload must be bytes")
@@ -104,7 +114,7 @@ def parse_json(data: object, *, reason: BrokerReason, max_bytes: int) -> object:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise Refused(reason, "JSON payload is not valid UTF-8") from exc
-    if len(text) > MAX_JSON_TOTAL_CHARS:
+    if len(text) > max_bytes:
         raise Refused(reason, "JSON payload exceeds the character budget")
     try:
         parsed = json.loads(
@@ -123,7 +133,7 @@ def parse_json(data: object, *, reason: BrokerReason, max_bytes: int) -> object:
         raise Refused(reason, "JSON document exceeds the parser nesting limit") from exc
     except ValueError as exc:  # pragma: no cover - defensive
         raise Refused(reason, "JSON document is invalid") from exc
-    _walk_bounded(parsed, reason=reason)
+    _walk_bounded(parsed, reason=reason, max_string_chars=max_string_chars)
     return parsed
 
 
@@ -144,7 +154,7 @@ def canonical_json(value: object, *, reason: BrokerReason) -> bytes:
 
 
 def iter_strings(value: object) -> list[str]:
-    """Return every string in a parsed JSON document (keys excluded at depth 1)."""
+    """Return every string in a parsed JSON document, including object keys."""
 
     strings: list[str] = []
     stack: list[object] = [value]

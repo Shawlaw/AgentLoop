@@ -36,6 +36,7 @@ import re
 from dataclasses import dataclass, field
 
 from .errors import IsolationError, IsolationReason
+from .layout import ROOT_PATH, SCRATCH_PATH, mount_layout_for
 
 # --------------------------------------------------------------------------
 # Required policy vocabulary
@@ -122,8 +123,8 @@ FORBIDDEN_PATHS_REQUIRED: frozenset[str] = frozenset(
 BROKER_SOCKET_PREFIX = "/run/agent-loop/"
 
 #: Dedicated writable scratch root.  Everything writable by candidate code lives
-#: below this prefix; nothing else inside the sandbox is writable.
-SCRATCH_PATH = "/scratch"
+#: below this prefix (see :mod:`agent_loop.isolation.layout`); nothing else inside
+#: the sandbox is writable.
 
 MIN_SCRATCH_BYTES = 1 << 20
 MAX_SCRATCH_BYTES = 8 << 30
@@ -402,11 +403,9 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
         )
         return
 
-    # Only compare the socket against forbidden paths when that field itself is
-    # well formed; the filesystem check already reported a malformed field, and
-    # a raw membership test on a non-container would raise instead of refusing.
-    entries = _string_entries(spec.forbidden_paths) or ()
-
+    # Socket/forbidden conflicts are validated against the complete planned
+    # layout in :func:`_check_path_conflicts`; this check only owns the shape and
+    # location of the socket itself.
     socket = egress.broker_socket
     if not isinstance(socket, str):
         faults.append(SpecFault(IsolationReason.SPEC_INVALID, "broker_socket must be a str"))
@@ -418,10 +417,6 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
                 IsolationReason.SPEC_INVALID,
                 f"broker_socket must live below {BROKER_SOCKET_PREFIX}",
             )
-        )
-    elif any(_is_ancestor(entry, socket) for entry in entries):
-        faults.append(
-            SpecFault(IsolationReason.FORBIDDEN_MOUNT, "broker_socket collides with a forbidden path")
         )
     elif "docker.sock" in socket or "containerd.sock" in socket:
         faults.append(
@@ -445,11 +440,26 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
 
 
 def _check_path_conflicts(spec: IsolationSpec, faults: list[SpecFault]) -> None:
-    """Reject specs whose forbidden paths overlap the two live sandbox paths.
+    """Validate forbidden paths against the *complete planned* layout.
 
-    A forbidden ancestor of the broker socket would make the only allowed egress
-    impossible to mount; a forbidden ancestor of the scratch root would forbid
-    the only writable area.  Both are policy contradictions, not runtime detail.
+    Semantics (explicit, both directions):
+
+    * the entry ``/`` is the host-root **sentinel**.  It has exact-match meaning
+      only: it conflicts solely if the plan actually binds the host root, which a
+      compliant plan never does.  It is not treated as a prefix of everything;
+    * a forbidden entry must not equal, cover (ancestor) or live inside
+      (descendant) any planned host mount source - the mandatory read-only
+      runtime binds and the broker socket.  Otherwise the policy forbids what the
+      plan must mount, or claims a subtree of it is unreachable;
+    * the writable scratch root is checked in both directions: the entry must not
+      cover it (no writable area left) and must not live inside it (forbidding a
+      subtree of the only writable area contradicts the declared plan);
+    * the broker socket is checked in both directions as well.
+
+    Sandbox targets other than scratch/socket are not compared to host-path
+    forbidden entries: ``/proc`` in the forbidden set means "the *host* /proc",
+    while ``/proc`` in the plan is a fresh procfs mount, so mixing namespaces
+    would produce false conflicts.
     """
 
     entries = _string_entries(spec.forbidden_paths)
@@ -457,25 +467,44 @@ def _check_path_conflicts(spec: IsolationSpec, faults: list[SpecFault]) -> None:
     if entries is None or not isinstance(egress, AllowedEgress):
         return
     socket = egress.broker_socket
-    if isinstance(socket, str) and socket.startswith("/"):
-        for entry in entries:
-            if entry == socket:
-                continue  # already reported by the egress check
-            if _is_ancestor(entry, socket):
+    if not isinstance(socket, str) or not socket.startswith("/"):
+        return
+    try:
+        layout = mount_layout_for(socket)
+    except ValueError:  # pragma: no cover - guarded by the egress check
+        return
+    host_sources = tuple(mount.source for mount in layout if mount.source.startswith("/"))
+    for entry in entries:
+        if not entry.startswith("/"):
+            continue
+        if entry == ROOT_PATH:
+            if ROOT_PATH in host_sources:
                 faults.append(
                     SpecFault(
                         IsolationReason.FORBIDDEN_MOUNT,
-                        f"forbidden path {entry} is an ancestor of the broker socket",
+                        "host root sentinel conflicts with a planned host-root bind",
                     )
                 )
-    for entry in entries:
-        if _is_ancestor(entry, SCRATCH_PATH):
-            faults.append(
-                SpecFault(
-                    IsolationReason.FORBIDDEN_MOUNT,
-                    f"forbidden path {entry} overlaps the writable scratch root",
-                )
-            )
+            continue
+        detail: str | None = None
+        for source in host_sources:
+            if _is_ancestor(entry, source):
+                detail = f"forbidden path {entry} covers planned mount source {source}"
+                break
+            if _is_ancestor(source, entry):
+                detail = f"forbidden path {entry} lives inside planned mount source {source}"
+                break
+        if detail is None:
+            if _is_ancestor(entry, SCRATCH_PATH):
+                detail = f"forbidden path {entry} covers the writable scratch root"
+            elif _is_ancestor(SCRATCH_PATH, entry):
+                detail = f"forbidden path {entry} lives inside the writable scratch root"
+            elif _is_ancestor(entry, socket):
+                detail = f"forbidden path {entry} covers the broker socket"
+            elif _is_ancestor(socket, entry):
+                detail = f"forbidden path {entry} lives below the broker socket path"
+        if detail is not None:
+            faults.append(SpecFault(IsolationReason.FORBIDDEN_MOUNT, detail))
 
 
 #: Ordered checks.  The order is part of the contract: it decides which single

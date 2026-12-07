@@ -1,16 +1,18 @@
 """Deterministic, offline fixtures shared by the A04 test suite.
 
 Everything here is synthetic: fake clocks, a counting capability-id factory,
-fake attestors/transports, and two loopback mock servers (provider and broker).
-HTTP helpers are loopback-only with proxies and redirects disabled, so the run
-is offline by construction and a target-validation regression cannot reach a
-real host.
+fake attestors/transports, raw-byte framing servers and two loopback mock
+servers (provider and broker).  HTTP helpers build the request destination from
+a **literal** loopback address plus the trusted fixture port and reject any
+authority that is not exactly ``127.0.0.1:<port>``; proxies and redirects are
+disabled, so the suite is offline by construction.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import socketserver
 import threading
 import urllib.error
 import urllib.parse
@@ -85,6 +87,35 @@ class FakeClock:
     def calls(self) -> int:
         with self._lock:
             return self._calls
+
+
+class BlockingClock:
+    """Clock that blocks inside the caller's lock until the test releases it.
+
+    Used to prove that the trusted timestamp is sampled *inside* the budget
+    lock: the test can advance the wall clock while the spend is waiting.
+    """
+
+    def __init__(self, now: int = EPOCH) -> None:
+        self.now = now
+        self._called = threading.Event()
+        self._release = threading.Event()
+        self._lock = threading.Lock()
+
+    def __call__(self) -> int:
+        self._called.set()
+        if not self._release.wait(timeout=5):
+            raise RuntimeError("blocking clock was never released")
+        with self._lock:
+            return self.now
+
+    def wait_until_called(self, timeout: float = 5.0) -> bool:
+        return self._called.wait(timeout)
+
+    def advance_and_release(self, seconds: int) -> None:
+        with self._lock:
+            self.now += seconds
+        self._release.set()
 
 
 class CountingIdFactory:
@@ -184,6 +215,7 @@ class FakeAttestor:
             dns_resolvers=(),
             metadata_reachable=False,
             host_loopback_reachable=False,
+            ipv6_disabled=True,
         )
         self.resources = ResourceState(
             scratch_bytes=spec.scratch_bytes,
@@ -265,6 +297,25 @@ def make_credential(secret: str = SECRET, *, scheme: str = "Bearer") -> Provider
     return ProviderCredential(header_name="Authorization", secret=secret, scheme=scheme)
 
 
+def make_egress_response(
+    body: bytes = b'{"ok":true}',
+    *,
+    status: int = 200,
+    headers: tuple[tuple[str, str], ...] = (),
+    chunked: bool = False,
+    content_type: str = "application/json",
+) -> EgressResponse:
+    """Build a provider response with valid HTTP framing by default."""
+
+    pairs: list[tuple[str, str]] = [("content-type", content_type)]
+    pairs.extend(headers)
+    if chunked:
+        pairs.append(("transfer-encoding", "chunked"))
+    else:
+        pairs.append(("content-length", str(len(body))))
+    return EgressResponse(status=status, headers=tuple(pairs), body=body)
+
+
 class FakeEgress:
     """Injected broker transport with a policy-derived config and recorded calls."""
 
@@ -273,18 +324,20 @@ class FakeEgress:
         policy: BrokerPolicy,
         response: EgressResponse | None = None,
         error: Exception | None = None,
+        *,
+        mode: str = "mock",
     ) -> None:
         self.policy = policy
-        self.response = response or EgressResponse(
-            status=200,
-            headers=(("content-type", "application/json"),),
-            body=b'{"ok":true}',
-        )
+        self.response = response or make_egress_response()
         self.error = error
+        self._mode = mode
         self.calls: list[dict[str, object]] = []
 
     def config(self) -> EgressConfig:
         return EgressConfig.from_policy(self.policy)
+
+    def mode(self) -> str:
+        return self._mode
 
     def send(
         self,
@@ -327,6 +380,7 @@ def make_harness(
     *,
     policy: BrokerPolicy | None = None,
     clock: FakeClock | None = None,
+    broker_clock: object | None = None,
     credential: ProviderCredential | None = None,
     egress: FakeEgress | None = None,
     response: EgressResponse | None = None,
@@ -334,6 +388,7 @@ def make_harness(
 ) -> BrokerHarness:
     policy = policy or make_policy()
     clock = clock or FakeClock()
+    broker_clock = broker_clock if broker_clock is not None else clock
     credential = credential or make_credential()
     origin = sorted(policy.allowed_origins)[0]
     transport = egress if egress is not None else FakeEgress(policy, response=response)
@@ -349,8 +404,9 @@ def make_harness(
         issuer,
         secrets,
         transport,
-        clock=clock,
+        clock=broker_clock,  # type: ignore[arg-type]
         max_events=max_events,
+        allow_mock_egress=True,
     )
     return BrokerHarness(
         broker=broker,
@@ -421,15 +477,27 @@ def _loopback_opener() -> urllib.request.OpenerDirector:
     )
 
 
-def _loopback_url(url: str, expected_port: int) -> None:
+def canonical_loopback_url(url: str, expected_port: int) -> str:
+    """Return the literal ``127.0.0.1:<port>`` URL or refuse the target.
+
+    The complete authority must match the fixture exactly: userinfo, a different
+    port, an uppercase host or any other netloc spelling is rejected before a
+    request object is created.
+    """
+
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
-        raise AssertionError("test HTTP client only talks to 127.0.0.1 fixtures")
-    if parsed.port != expected_port:
-        raise AssertionError("test HTTP client target port does not match the fixture")
+    authority = f"127.0.0.1:{expected_port}"
+    if parsed.scheme != "http":
+        raise AssertionError("test HTTP client only talks plain http to loopback fixtures")
+    if parsed.netloc != authority:
+        raise AssertionError("test HTTP client authority must equal the loopback fixture")
+    if parsed.query or parsed.fragment:
+        raise AssertionError("test HTTP client rejects query/fragment")
+    path = parsed.path or "/"
+    return f"http://{authority}{path}"
 
 
-def _read_response(response, status: int) -> tuple[int, dict[str, object]]:  # type: ignore[no-untyped-def]
+def _read_http_response(response, status: int) -> tuple[int, dict[str, object]]:  # type: ignore[no-untyped-def]
     return status, json.loads(response.read().decode("utf-8"))
 
 
@@ -440,19 +508,21 @@ def post_raw(
     expected_port: int,
     timeout: float = 10.0,
     content_type: str = "application/json",
+    opener: urllib.request.OpenerDirector | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """POST raw bytes to a loopback fixture with proxies and redirects disabled."""
+    """POST raw bytes to the loopback fixture (proxies and redirects disabled)."""
 
-    _loopback_url(url, expected_port)
+    destination = canonical_loopback_url(url, expected_port)
     request = urllib.request.Request(
-        url,
+        destination,
         data=raw,
         method="POST",
         headers={"Content-Type": content_type},
     )
+    active_opener = opener if opener is not None else _loopback_opener()
     try:
-        with _loopback_opener().open(request, timeout=timeout) as response:
-            return _read_response(response, int(response.status))
+        with active_opener.open(request, timeout=timeout) as response:
+            return _read_http_response(response, int(response.status))
     except urllib.error.HTTPError as exc:
         decoded: dict[str, object] = {}
         try:
@@ -469,7 +539,7 @@ def post_json(
     expected_port: int,
     timeout: float = 10.0,
 ) -> tuple[int, dict[str, object]]:
-    """POST JSON to a loopback fixture; reject any non-loopback target."""
+    """POST JSON to the loopback fixture; reject any non-loopback target."""
 
     return post_raw(
         url,
@@ -477,6 +547,128 @@ def post_json(
         expected_port=expected_port,
         timeout=timeout,
     )
+
+
+# --------------------------------------------------------------------------
+# Raw-byte framing fixtures
+# --------------------------------------------------------------------------
+
+
+class _RawResponseHandler(socketserver.BaseRequestHandler):
+    server: "RawResponseServer"
+
+    def handle(self) -> None:
+        self.request.settimeout(5)
+        received = b""
+        while b"\r\n\r\n" not in received:
+            chunk = self.request.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        # Drain the declared request body before closing, otherwise the peer can
+        # observe a reset instead of our prepared response bytes.
+        marker = received.find(b"\r\n\r\n")
+        if marker >= 0:
+            head = received[:marker].lower()
+            body = received[marker + 4 :]
+            declared = 0
+            for line in head.split(b"\r\n"):
+                if line.startswith(b"content-length:"):
+                    value = line.split(b":", 1)[1].strip()
+                    if value.isdigit():
+                        declared = int(value)
+            pending = max(0, declared - len(body))
+            self.request.settimeout(0.5)
+            while pending > 0:
+                try:
+                    extra = self.request.recv(min(pending, 65536))
+                except TimeoutError:
+                    break
+                if not extra:
+                    break
+                pending -= len(extra)
+            self.request.settimeout(5)
+        try:
+            self.request.sendall(self.server.payload)
+        finally:
+            try:
+                self.request.shutdown(1)  # SHUT_WR: half-close so the client sees EOF
+            except OSError:
+                pass
+
+
+class RawResponseServer:
+    """Loopback server that writes one prepared byte sequence verbatim.
+
+    Used to assert HTTP framing handling against raw socket bytes, independent
+    of ``http.server``'s own parsing.
+    """
+
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self._server: socketserver.ThreadingTCPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "RawResponseServer":
+        if self._server is not None:
+            raise RuntimeError("raw response server is already running")
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _RawResponseHandler)
+        server.daemon_threads = True
+        server.payload = self.payload  # type: ignore[attr-defined]
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+            name="a04-raw-response",
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        server, thread = self._server, self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=5)
+
+    def __enter__(self) -> "RawResponseServer":
+        return self.start()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.stop()
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            raise RuntimeError("raw response server is not running")
+        return int(self._server.server_address[1])
+
+
+def raw_http_exchange(
+    port: int, raw_request: bytes, *, timeout: float = 10.0
+) -> bytes:
+    """Send raw bytes to a loopback server and return everything it sends back."""
+
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("port must be a loopback fixture port")
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
+        connection.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = connection.recv(65536)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+    return b"".join(chunks)
 
 
 # --------------------------------------------------------------------------
@@ -505,8 +697,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib signature
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
-        self._record(body)
         provider: MockProviderServer = self.server.provider  # type: ignore[attr-defined]
+        self._record(body)
         if self.path == "/v1/chat/completions":
             try:
                 model = json.loads(body.decode("utf-8")).get("model", "")
@@ -540,6 +732,10 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/echo-auth":
             self._json(200, {"authorization": self.headers.get("Authorization", "")})
+            return
+        if self.path == "/v1/echo-raw-key":
+            authorization = self.headers.get("Authorization", "")
+            self._json(200, {"token": authorization.split(" ", 1)[-1]})
             return
         if self.path == "/v1/echo-scheme-key":
             self._json(200, {"nested": {"list": ["prefix", self.headers.get("Authorization", "")]}})
@@ -576,7 +772,7 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         data = json.dumps(payload, sort_keys=True).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Set-Cookie", "a04=should-not-reach-adapter")
+        self.send_header("Set-Cookie", "a04=sanitized-fixture")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -667,6 +863,7 @@ def canary_env_name() -> str:
 
 __all__ = [
     "BROKER_SOCKET",
+    "BlockingClock",
     "BrokerHarness",
     "CountingCorrelationFactory",
     "CountingIdFactory",
@@ -675,8 +872,10 @@ __all__ = [
     "FakeClock",
     "FakeEgress",
     "MockProviderServer",
+    "RawResponseServer",
     "SECRET",
     "canary_env_name",
+    "canonical_loopback_url",
     "capability_payload",
     "complete_mounts",
     "expected_mounts",
@@ -684,10 +883,12 @@ __all__ = [
     "make_cgroup",
     "make_credential",
     "make_egress",
+    "make_egress_response",
     "make_envelope",
     "make_harness",
     "make_policy",
     "make_spec",
     "post_json",
     "post_raw",
+    "raw_http_exchange",
 ]

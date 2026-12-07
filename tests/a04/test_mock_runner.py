@@ -296,5 +296,55 @@ class ConstructionTests(unittest.TestCase):
             runner.run(SandboxAction(ActionKind.FORK))  # type: ignore[arg-type]
 
 
+class ActionValidationTests(RunnerTestCase):
+    """Malformed actions are stable refusals and never change budget state."""
+
+    def test_boolean_write_size_refused_without_budget_change(self) -> None:
+        outcome = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/a.bin", size=True)]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.ACTION_INVALID)
+        follow_up = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/b.bin", size=self.plan.scratch_bytes)]
+        )[0]
+        self.assertEqual(follow_up.verdict, Verdict.ALLOWED)
+
+    def test_negative_write_size_refused_without_budget_change(self) -> None:
+        outcome = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/a.bin", size=-5)]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.ACTION_INVALID)
+        self.assertEqual(
+            self.runner.run(
+                [SandboxAction(ActionKind.WRITE_FILE, "/scratch/c.bin", size=1)]
+            )[0].verdict,
+            Verdict.ALLOWED,
+        )
+
+    def test_unknown_action_kind_refused_stably(self) -> None:
+        outcome = self.runner.run(
+            [SandboxAction("exec", "/bin/sh")]  # type: ignore[arg-type]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.ACTION_INVALID)
+        self.assertIsNone(outcome.kind)
+        self.assertIn("exec", outcome.kind_label)
+        record = json.dumps(outcome.as_record(), sort_keys=True)
+        self.assertIn("ACTION_INVALID", json.dumps(self.runner.render_events()))
+
+    def test_non_string_target_refused_stably(self) -> None:
+        outcome = self.runner.run(
+            [SandboxAction(ActionKind.READ_FILE, 7)]  # type: ignore[arg-type]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.ACTION_INVALID)
+
+    def test_fork_budget_unchanged_by_invalid_actions(self) -> None:
+        for _ in range(3):
+            self.runner.run([SandboxAction(ActionKind.FORK, size=True)])  # type: ignore[arg-type]
+        outcomes = self.runner.run(
+            [SandboxAction(ActionKind.FORK) for _ in range(self.plan.cgroup.pids_max)]
+        )
+        self.assertTrue(all(outcome.verdict is Verdict.ALLOWED for outcome in outcomes))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

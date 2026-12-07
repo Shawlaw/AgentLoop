@@ -1,16 +1,21 @@
-"""Sandbox specification, attestation, canary and mock-runner surface (A04).
+"""Sandbox specification, layout, attestation, canary and mock-runner surface (A04).
 
 The package is the *isolation* half of ADR-0001 D1:
 
+* :mod:`agent_loop.isolation.layout` - the single shared mount-layout vocabulary
+  used by the policy validator, the plan builder and the attestor;
 * :mod:`agent_loop.isolation.spec` - frozen, validated isolation policy;
 * :mod:`agent_loop.isolation.planner` - deterministic launcher plan, exact mount
-  layout and explicit launcher obligations derived from that policy
-  (descriptive, never executed here);
+  layout, explicit child-mount restrictions and launcher obligations derived
+  from that policy (descriptive, never executed here);
 * :mod:`agent_loop.isolation.attestor` - runtime environment attestation
-  (identity, namespaces, capabilities, seccomp, full mount layout, kernel
-  resource limits, network reachability) with a fail-closed live attestor;
-* :mod:`agent_loop.isolation.canary` - synthetic canaries and leak scanning;
-* :mod:`agent_loop.isolation.mock_runner` - declarative negative-action runner.
+  (identity, namespaces, capabilities, seccomp, full mount layout, domain-checked
+  kernel resource limits, IPv6/DNS/metadata network evidence) with a fail-closed
+  live attestor;
+* :mod:`agent_loop.isolation.canary` - synthetic canaries with full-fragment
+  detection and redaction;
+* :mod:`agent_loop.isolation.mock_runner` - declarative negative-action runner
+  that validates action fields before dispatch.
 
 Nothing in this package establishes, or claims to establish, a real hosted
 runner or VM boundary.  That is BLOCKED; see ``README.md``.
@@ -22,7 +27,6 @@ from .attestor import (
     AttestationIncomplete,
     CapabilityState,
     EnvironmentAttestor,
-    ExpectedMount,
     Finding,
     HOST_SOCKET_PATHS,
     IsolationReport,
@@ -30,6 +34,8 @@ from .attestor import (
     MountInfo,
     NamespaceState,
     NetworkState,
+    RESOURCE_OBSERVATION_MAX,
+    RESOURCE_OBSERVATION_MIN,
     ResourceState,
     SeccompState,
     UidState,
@@ -44,6 +50,22 @@ from .canary import (
     REDACTION,
 )
 from .errors import IsolationError, IsolationReason
+from .layout import (
+    DEV_SOURCE,
+    DEV_TARGET,
+    ExpectedMount,
+    MINIMAL_READONLY_BINDS,
+    PROC_SOURCE,
+    PROC_TARGET,
+    ROOT_PATH,
+    SCRATCH_PATH,
+    SCRATCH_TMP_PATH,
+    TMPFS_SOURCE,
+    WORKSPACE_PATH,
+    mount_layout_for,
+    planned_host_sources,
+    planned_sandbox_paths,
+)
 from .mock_runner import (
     ActionKind,
     ActionOutcome,
@@ -55,15 +77,10 @@ from .mock_runner import (
 )
 from .planner import (
     ENV_ALLOWLIST,
-    ExpectedMount as ExpectedMountPlan,
     LauncherObligation,
-    MINIMAL_READONLY_BINDS,
-    ROOT_PATH,
     SAFE_ENV,
-    SCRATCH_TMP_PATH,
     SECCOMP_FD,
     SHELL_BINARIES,
-    WORKSPACE_PATH,
     WRAPPER_BIN,
     SandboxPlan,
     expected_mount_layout,
@@ -80,7 +97,6 @@ from .spec import (
     KNOWN_NAMESPACES,
     REQUIRED_CAPABILITIES_TO_DROP,
     REQUIRED_NAMESPACES,
-    SCRATCH_PATH,
     SpecFault,
     find_faults,
     validate,
@@ -98,10 +114,11 @@ __all__ = [
     "CanaryToken",
     "CapabilityState",
     "CgroupLimits",
+    "DEV_SOURCE",
+    "DEV_TARGET",
     "ENV_ALLOWLIST",
     "EnvironmentAttestor",
     "ExpectedMount",
-    "ExpectedMountPlan",
     "FORBIDDEN_PATHS_REQUIRED",
     "Finding",
     "HOST_SOCKET_PATHS",
@@ -120,9 +137,13 @@ __all__ = [
     "MountInfo",
     "NamespaceState",
     "NetworkState",
+    "PROC_SOURCE",
+    "PROC_TARGET",
     "REDACTION",
     "REQUIRED_CAPABILITIES_TO_DROP",
     "REQUIRED_NAMESPACES",
+    "RESOURCE_OBSERVATION_MAX",
+    "RESOURCE_OBSERVATION_MIN",
     "ROOT_PATH",
     "ResourceState",
     "RunnerEvent",
@@ -135,6 +156,7 @@ __all__ = [
     "SandboxPlan",
     "SeccompState",
     "SpecFault",
+    "TMPFS_SOURCE",
     "UidState",
     "Verdict",
     "WORKSPACE_PATH",
@@ -142,6 +164,9 @@ __all__ = [
     "expected_mount_layout",
     "find_faults",
     "launcher_obligations",
+    "mount_layout_for",
+    "planned_host_sources",
+    "planned_sandbox_paths",
     "plan_sandbox",
     "validate",
     "verify_environment",

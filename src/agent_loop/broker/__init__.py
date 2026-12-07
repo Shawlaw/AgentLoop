@@ -3,19 +3,23 @@
 The package is the *broker* half of ADR-0001 D1:
 
 * :mod:`agent_loop.broker.policy` - exact origins, routes, models and limits;
-* :mod:`agent_loop.broker.wire` - the single path/header grammar shared by route
-  definitions, request validation and the transport boundary;
+* :mod:`agent_loop.broker.wire` - the single path/header grammar plus strict
+  response framing validation (singleton headers, strict content-length,
+  transfer codings);
 * :mod:`agent_loop.broker.jsonstrict` - strict, bounded JSON parsing and the one
   canonical serialisation the broker forwards;
 * :mod:`agent_loop.broker.capability` - short-lived role/task/session/revision
-  bound capabilities with budgets, revocation and non-authorizing correlation
-  ids;
-* :mod:`agent_loop.broker.egress` - target validation plus the TLS transport
-  (mandatory certificate/hostname checks, policy-derived budget, monotonic
-  deadline) and the loopback-only plaintext transport used by tests;
+  bound capabilities with whole-string id matching, a registry-only
+  ``CapabilityRecord`` for audit, budgets sampled inside the budget lock, and a
+  non-authorizing correlation id;
+* :mod:`agent_loop.broker.egress` - policy-enforcing target validation plus the
+  TLS-only production transport (private verifying context, eager connect,
+  absolute monotonic deadline, strict response framing) and the explicit
+  loopback mock construction path used by tests;
 * :mod:`agent_loop.broker.server` - the broker itself (credential injection,
-  strict re-parsing, response sanitisation, bounded audit events) and the
-  loopback mock server used by the integration tests.
+  strict re-parsing, canonical-bytes leak scanning, bounded framing-checked mock
+  server, audit events built only from registry records) and the loopback mock
+  server used by the integration tests.
 
 No production credential, host key or provider account is used anywhere in this
 package.  Real provider egress with a real key is BLOCKED; see ``README.md``.
@@ -23,7 +27,13 @@ package.  Real provider egress with a real key is BLOCKED; see ``README.md``.
 
 from __future__ import annotations
 
-from .capability import ALLOWED_ROLES, Capability, CapabilityIssuer, MAX_CAPABILITIES
+from .capability import (
+    ALLOWED_ROLES,
+    Capability,
+    CapabilityIssuer,
+    CapabilityRecord,
+    MAX_CAPABILITIES,
+)
 from .egress import (
     DEFAULT_MAX_RESPONSE_BYTES,
     EgressClient,
@@ -32,7 +42,7 @@ from .egress import (
     EgressTransport,
     HttpEgressClient,
     LOOPBACK_HOST,
-    LoopbackPlaintextTransport,
+    LoopbackMockTransport,
     TLSConnectionTransport,
     ValidatedTarget,
     is_redirect,
@@ -58,6 +68,8 @@ from .server import (
     BrokerRequest,
     BrokerResponse,
     CALLER_HEADER_ALLOWLIST,
+    InboundProtocolError,
+    InboundTimeout,
     MAX_ENVELOPE_BYTES,
     MAX_EVENTS_DEFAULT,
     MIN_SECRET_CHARS,
@@ -69,6 +81,7 @@ from .server import (
     SecretProvider,
     StaticSecretProvider,
     VIOLATION_REASONS,
+    read_bounded_body,
 )
 from .wire import (
     MAX_PATH_CHARS,
@@ -79,6 +92,7 @@ from .wire import (
     route_matches,
     validate_path,
     validate_request_headers,
+    validate_response_framing,
     validate_response_headers,
     validate_route_pattern,
     validate_transport_headers,
@@ -96,14 +110,17 @@ __all__ = [
     "CALLER_HEADER_ALLOWLIST",
     "Capability",
     "CapabilityIssuer",
+    "CapabilityRecord",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "EgressClient",
     "EgressConfig",
     "EgressResponse",
     "EgressTransport",
     "HttpEgressClient",
+    "InboundProtocolError",
+    "InboundTimeout",
     "LOOPBACK_HOST",
-    "LoopbackPlaintextTransport",
+    "LoopbackMockTransport",
     "MAX_CAPABILITIES",
     "MAX_CAPABILITY_TTL_LIMIT_S",
     "MAX_ENVELOPE_BYTES",
@@ -136,9 +153,11 @@ __all__ = [
     "iter_strings",
     "parse_json",
     "path_segments",
+    "read_bounded_body",
     "route_matches",
     "validate_path",
     "validate_request_headers",
+    "validate_response_framing",
     "validate_response_headers",
     "validate_route_pattern",
     "validate_target",

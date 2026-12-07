@@ -35,47 +35,50 @@ def _pairs(argv: tuple[str, ...], flag: str) -> tuple[tuple[str, str], ...]:
 
 
 def _argv_mount_layout(argv: tuple[str, ...]) -> tuple[ExpectedMount, ...]:
-    """Independently reconstruct the mount layout from argv tokens."""
+    """Independently reconstruct the mount layout from actual argv options.
 
+    Read-only is derived from the explicit ``--remount-ro <target>`` options, not
+    assumed from the mount flag, so a plan that forgets to remount ``/proc`` or
+    ``/dev`` no longer compares equal to the expected layout.
+    """
+
+    remounted: set[str] = {
+        argv[index + 1]
+        for index, token in enumerate(argv)
+        if token == "--remount-ro" and index + 1 < len(argv)
+    }
     layout: list[ExpectedMount] = []
-    remount_root_ro = ("--remount-ro", ROOT_PATH) in tuple(zip(argv, argv[1:]))
+
+    def record(source: str, target: str, fstype: str, *, force_ro: bool = False) -> None:
+        layout.append(
+            ExpectedMount(
+                source=source,
+                target=target,
+                readonly=force_ro or target in remounted,
+                fstype=fstype,
+            )
+        )
+
     index = 0
     while index < len(argv):
         token = argv[index]
         if token == "--tmpfs":
-            target = argv[index + 1]
-            layout.append(
-                ExpectedMount(
-                    source="tmpfs",
-                    target=target,
-                    readonly=target == ROOT_PATH and remount_root_ro,
-                    fstype="tmpfs",
-                )
-            )
+            record("tmpfs", argv[index + 1], "tmpfs")
             index += 2
             continue
         if token == "--ro-bind":
-            layout.append(
-                ExpectedMount(source=argv[index + 1], target=argv[index + 2], readonly=True, fstype="none")
-            )
+            record(argv[index + 1], argv[index + 2], "none", force_ro=True)
             index += 3
             continue
         if token == "--bind":
-            layout.append(
-                ExpectedMount(
-                    source=argv[index + 1], target=argv[index + 2], readonly=False, fstype="none"
-                )
-            )
+            record(argv[index + 1], argv[index + 2], "none")
             index += 3
             continue
         if token in {"--proc", "--dev"}:
-            layout.append(
-                ExpectedMount(
-                    source="proc" if token == "--proc" else "tmpfs",
-                    target=argv[index + 1],
-                    readonly=True,
-                    fstype="proc" if token == "--proc" else "tmpfs",
-                )
+            record(
+                "proc" if token == "--proc" else "tmpfs",
+                argv[index + 1],
+                "proc" if token == "--proc" else "tmpfs",
             )
             index += 2
             continue
@@ -118,10 +121,15 @@ class WrapperArgumentTests(unittest.TestCase):
             with self.subTest(flag=forbidden):
                 self.assertNotIn(forbidden, self.argv)
 
-    def test_root_is_a_tmpfs_remounted_read_only(self) -> None:
+    def test_root_and_child_mounts_are_remounted_read_only(self) -> None:
         tmpfs_targets = [self.argv[index + 1] for index, token in enumerate(self.argv) if token == "--tmpfs"]
         self.assertEqual(tmpfs_targets[0], ROOT_PATH)
-        self.assertIn(("--remount-ro", ROOT_PATH), tuple(zip(self.argv, self.argv[1:])))
+        remounted = {
+            self.argv[index + 1]
+            for index, token in enumerate(self.argv)
+            if token == "--remount-ro"
+        }
+        self.assertEqual(remounted, {ROOT_PATH, "/proc", "/dev"})
         remount_at = self.argv.index("--remount-ro")
         for mount_flag in ("--ro-bind", "--bind", "--proc", "--dev"):
             if mount_flag in self.argv:
@@ -198,6 +206,25 @@ class MountLayoutTests(unittest.TestCase):
         writable = {mount.target for mount in self.plan.mount_layout if not mount.readonly}
         self.assertEqual(writable, {"/scratch", BROKER_SOCKET})
 
+    def test_child_mount_remounts_are_encoded_in_argv(self) -> None:
+        remount_flags = [
+            self.plan.argv[index + 1]
+            for index, token in enumerate(self.plan.argv)
+            if token == "--remount-ro"
+        ]
+        self.assertEqual(remount_flags, ["/proc", "/dev", ROOT_PATH])
+
+    def test_missing_child_remount_breaks_the_derived_layout(self) -> None:
+        argv = list(self.plan.argv)
+        index = argv.index("--remount-ro")
+        del argv[index : index + 4]  # drop "--remount-ro /proc --remount-ro /dev"
+        mutated = dataclasses.replace(self.plan, argv=tuple(argv))
+        derived = _argv_mount_layout(mutated.argv)
+        self.assertNotEqual(derived, self.plan.mount_layout)
+        readonly_by_target = {mount.target: mount.readonly for mount in derived}
+        self.assertFalse(readonly_by_target["/proc"])
+        self.assertFalse(readonly_by_target["/dev"])
+
 
 class EnvironmentTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -237,8 +264,34 @@ class LauncherObligationTests(unittest.TestCase):
     def test_obligations_cover_every_non_argv_limit(self) -> None:
         self.assertEqual(
             self.plan.obligation_names,
-            {"privilege", "cgroup", "timeout", "root", "scratch", "mounts", "broker_socket"},
+            {
+                "privilege",
+                "cgroup",
+                "timeout",
+                "root",
+                "scratch",
+                "mounts",
+                "network",
+                "broker_socket",
+            },
         )
+
+    def test_network_obligation_declares_ipv6_dns_metadata_denial(self) -> None:
+        network = {
+            obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations
+        }["network"]
+        self.assertEqual(network["deny_ipv6"], "true")
+        self.assertEqual(network["deny_dns"], "true")
+        self.assertEqual(network["deny_metadata"], "true")
+        self.assertEqual(network["no_default_route"], "true")
+
+    def test_mounts_obligation_declares_child_remounts(self) -> None:
+        mounts = {
+            obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations
+        }["mounts"]
+        for key in ("root_remount_ro", "proc_remount_ro", "dev_remount_ro"):
+            self.assertEqual(mounts[key], "true")
+        self.assertIn("proc->/proc:ro", mounts["layout"])
 
     def test_cgroup_obligation_matches_the_spec(self) -> None:
         cgroup = {obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations}["cgroup"]

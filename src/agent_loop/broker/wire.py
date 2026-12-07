@@ -27,6 +27,7 @@ again at the transport boundary.
 
 from __future__ import annotations
 
+import re
 import string
 
 from .errors import BrokerReason, Refused
@@ -133,6 +134,14 @@ MAX_RESPONSE_HEADERS = 32
 MAX_RESPONSE_HEADER_NAME_BYTES = 64
 MAX_RESPONSE_HEADER_VALUE_BYTES = 2048
 MAX_RESPONSE_HEADER_TOTAL_BYTES = 8192
+
+#: Response headers that must appear at most once.
+SINGLETON_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {"content-length", "content-type", "transfer-encoding", "date", "x-request-id"}
+)
+
+_CONTENT_LENGTH = re.compile(r"(0|[1-9][0-9]{0,17})")
+_TRANSFER_CODINGS = frozenset({"chunked"})
 
 _TOKEN = frozenset(string.ascii_lowercase + string.digits + "!#$%&'*+-.^_`|~")
 _PRINTABLE = frozenset(chr(code) for code in range(0x20, 0x7F))
@@ -265,6 +274,47 @@ def validate_transport_headers(pairs: object) -> tuple[tuple[str, str], ...]:
     return tuple(validated)
 
 
+def validate_response_framing(headers: tuple[tuple[str, str], ...]) -> int | None:
+    """Validate HTTP response framing and return the declared body length.
+
+    Returns ``None`` for a legal chunked response (length is implicit), otherwise
+    the exact number of body bytes the peer declared.  Refuses duplicate
+    singleton headers, conflicting ``Content-Length``/``Transfer-Encoding``,
+    unsupported transfer codings, missing framing and non-strict lengths (sign,
+    whitespace, leading zeros, fractions, hex).
+    """
+
+    if not isinstance(headers, tuple):
+        raise Refused(BrokerReason.RESPONSE_INVALID, "provider headers are malformed")
+    names = [name for name, _value in headers]
+    for singleton in SINGLETON_RESPONSE_HEADERS:
+        if names.count(singleton) > 1:
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID,
+                f"duplicate singleton response header {singleton}",
+            )
+    transfer_values = [value for name, value in headers if name == "transfer-encoding"]
+    length_values = [value for name, value in headers if name == "content-length"]
+    if transfer_values and length_values:
+        raise Refused(
+            BrokerReason.RESPONSE_INVALID,
+            "response has both content-length and transfer-encoding",
+        )
+    if transfer_values:
+        coding = transfer_values[0].strip().lower()
+        if coding not in _TRANSFER_CODINGS:
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID, "unsupported response transfer-encoding"
+            )
+        return None
+    if not length_values:
+        raise Refused(BrokerReason.RESPONSE_INVALID, "response has no length framing")
+    raw = length_values[0]
+    if _CONTENT_LENGTH.fullmatch(raw) is None:
+        raise Refused(BrokerReason.RESPONSE_INVALID, "content-length is not a strict decimal")
+    return int(raw)
+
+
 def validate_secret_header_name(name: object) -> str:
     """Validate the header name the broker injects (trusted configuration)."""
 
@@ -285,10 +335,12 @@ __all__ = [
     "MAX_RESPONSE_HEADERS",
     "MAX_RESPONSE_HEADER_TOTAL_BYTES",
     "MAX_SEGMENT_CHARS",
+    "SINGLETON_RESPONSE_HEADERS",
     "path_segments",
     "route_matches",
     "validate_path",
     "validate_request_headers",
+    "validate_response_framing",
     "validate_response_headers",
     "validate_route_pattern",
     "validate_secret_header_name",

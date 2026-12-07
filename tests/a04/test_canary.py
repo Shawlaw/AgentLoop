@@ -97,7 +97,18 @@ class DetectionTests(unittest.TestCase):
     def test_detects_truncated_marker_echo(self) -> None:
         hits = self.canary.scan_text(f"prefix echo {self.canary.marker_stem} truncated")
         self.assertEqual(len(hits), 1)
-        self.assertIsNone(hits[0].kind)
+
+    def test_detects_fragments_longer_than_the_stem(self) -> None:
+        value = self.canary.provider_key()
+        stem = len(self.canary.marker_stem)
+        for length in (stem + 1, stem + 10, len(value) - 1):
+            with self.subTest(length=length):
+                fragment = value[:length]
+                text = f"echo {fragment} end"
+                self.assertTrue(self.canary.scan_text(text))
+                occurrences = self.canary._occurrences(text)
+                self.assertEqual(len(occurrences), 1)
+                self.assertEqual(occurrences[0][1], length)
 
     def test_scan_bytes_detects_utf8_payload(self) -> None:
         payload = f"token={self.canary.provider_key()}".encode("utf-8")
@@ -149,11 +160,33 @@ class AssertionTests(unittest.TestCase):
         self.assertIn(REDACTION, redacted)
         self.assertEqual(self.canary.scan_text(redacted), ())
 
+    def test_redaction_removes_the_whole_truncated_fragment(self) -> None:
+        value = self.canary.provider_key()
+        stem = len(self.canary.marker_stem)
+        for length in (stem + 8, stem + 16):
+            with self.subTest(length=length):
+                fragment = value[:length]
+                tail = fragment[stem:]
+                redacted = self.canary.redact_text(f"before {fragment} after")
+                self.assertNotIn(tail, redacted)
+                self.assertEqual(self.canary.scan_text(redacted), ())
+
     def test_redaction_covers_truncated_marker(self) -> None:
         text = f"echo says {self.canary.marker_stem} and stops"
         redacted = self.canary.redact_text(text)
         self.assertIn(REDACTION, redacted)
         self.assertEqual(self.canary.scan_text(redacted), ())
+
+    def test_redaction_covers_every_truncation_length(self) -> None:
+        stem = len(self.canary.marker_stem)
+        values = (self.canary.provider_key(), self.canary.socket_path(), self.canary.token_files()[0][1])
+        for value in values:
+            for length in (stem, stem + 1, stem + 10, len(value) - 1, len(value)):
+                with self.subTest(length=length, value_kind=value.split("-")[0]):
+                    redacted = self.canary.redact_text(f"before {value[:length]} after")
+                    self.assertNotIn("A04CANARY", redacted)
+                    self.assertEqual(self.canary.scan_text(redacted), ())
+                    self.assertEqual(self.canary.scan_bytes(redacted.encode("utf-8")), ())
 
 
 class PositiveControlTests(unittest.TestCase):

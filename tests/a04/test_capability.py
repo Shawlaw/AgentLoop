@@ -154,7 +154,42 @@ class IssueTests(_IssuerTestCase):
 class CheckTests(_IssuerTestCase):
     def test_valid_capability_checks(self) -> None:
         capability = self.issue()
-        self.assertEqual(self.issuer.check(capability, EPOCH + 10), capability)
+        record = self.issuer.check(capability, EPOCH + 10)
+        self.assertEqual(record.capability, capability)
+        self.assertNotEqual(record.correlation_id, capability.capability_id)
+
+    def test_whole_string_matching_rejects_terminal_newline(self) -> None:
+        capability = self.issue()
+        with self.assertRaises(Refused) as caught:
+            self.issuer.check(
+                dataclasses.replace(capability, capability_id=capability.capability_id + "\n"),
+                EPOCH,
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
+        with self.assertRaises(Refused) as caught:
+            self.issuer.check(
+                dataclasses.replace(capability, task_id=capability.task_id + "\n"), EPOCH
+            )
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
+
+    def test_issuance_rejects_terminal_newline_metadata(self) -> None:
+        with self.assertRaises(Refused) as caught:
+            self.issue(task_id="task-0042\n")
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
+        with self.assertRaises(Refused) as caught:
+            self.issue(revision="rev-1\n")
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
+
+    def test_malformed_correlation_id_rejected(self) -> None:
+        issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=lambda: "corr_" + "a" * 32 + "\n",
+        )
+        with self.assertRaises(Refused) as caught:
+            issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
 
     def test_unknown_capability_rejected(self) -> None:
         capability = self.issue()
@@ -252,6 +287,39 @@ class CheckTests(_IssuerTestCase):
             self.issuer.remaining_requests(capability.capability_id),
             self.policy.max_requests_per_capability,
         )
+
+
+class RegistryRecordTests(_IssuerTestCase):
+    """Audit metadata must come from the registry record, never from a claim."""
+
+    def test_record_for_returns_registry_metadata(self) -> None:
+        capability = self.issue()
+        record = self.issuer.record_for(capability.capability_id)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record.capability, capability)
+        self.assertTrue(record.correlation_id.startswith("corr_"))
+
+    def test_record_for_unknown_or_malformed_returns_none(self) -> None:
+        for value in (
+            "cap_" + "f" * 32,
+            None,
+            7,
+            "cap_x",
+            "cap_" + "a" * 32 + "\n",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(self.issuer.record_for(value))
+
+    def test_record_ignores_tampered_claim_metadata(self) -> None:
+        capability = self.issue()
+        record = self.issuer.record_for(capability.capability_id)
+        assert record is not None
+        # Registry metadata is stable regardless of what a caller claims.
+        self.assertEqual(record.capability.task_id, "task-0042")
+        self.assertEqual(record.capability.session_id, "session-7")
+        self.assertEqual(record.capability.role, "worker")
+        self.assertEqual(record.capability.revision, "rev-1")
 
 
 class BudgetTests(_IssuerTestCase):

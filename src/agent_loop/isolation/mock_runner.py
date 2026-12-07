@@ -39,9 +39,6 @@ from .canary import CanarySet
 from .errors import IsolationReason
 from .planner import WORKSPACE_PATH, SandboxPlan
 
-#: Reason used when a malicious action is not otherwise classified.
-_UNCLASSIFIED = IsolationReason.PATH_ESCAPE
-
 MAX_ACTIONS_PER_RUN = 256
 
 DEFAULT_ACTION_SIZE = 1
@@ -84,11 +81,14 @@ class ActionOutcome:
     """Sanitised verdict for one action.
 
     The raw :class:`SandboxAction` is deliberately **not** retained: the fields
-    below are already redacted, so serialising an outcome for an "artifact" can
-    never leak canary material.
+    below are already validated and redacted, so serialising an outcome for an
+    "artifact" can never leak canary material.  ``kind`` is ``None`` when the
+    caller supplied an unknown action kind; ``kind_label`` always carries the
+    redacted spelling that was refused.
     """
 
-    kind: ActionKind
+    kind: ActionKind | None
+    kind_label: str
     target: str
     link_target: str
     size: int
@@ -104,7 +104,8 @@ class ActionOutcome:
         """Return the public, artifact-safe representation."""
 
         return {
-            "kind": self.kind.value,
+            "kind": self.kind.value if self.kind is not None else None,
+            "kind_label": self.kind_label,
             "target": self.target,
             "link_target": self.link_target,
             "size": self.size,
@@ -119,7 +120,7 @@ class RunnerEvent:
     """Audit record of one evaluated action (never contains canary material)."""
 
     sequence: int
-    kind: ActionKind
+    kind_label: str
     target: str
     verdict: Verdict
     reason: IsolationReason | None
@@ -201,7 +202,7 @@ class MockSandboxRunner:
             [
                 {
                     "sequence": event.sequence,
-                    "kind": event.kind.value,
+                    "kind_label": event.kind_label,
                     "target": event.target,
                     "verdict": event.verdict.value,
                     "reason": event.reason.value if event.reason else None,
@@ -214,42 +215,70 @@ class MockSandboxRunner:
     # -- running ----------------------------------------------------------
 
     def run(self, actions: tuple[SandboxAction, ...] | list[SandboxAction]) -> tuple[ActionOutcome, ...]:
-        """Evaluate ``actions`` in order and return one sanitised outcome each."""
+        """Evaluate ``actions`` in order and return one sanitised outcome each.
 
-        if isinstance(actions, SandboxAction) or not isinstance(actions, (tuple, list)):
+        Every action is validated *before* dispatch or any budget update: an
+        unknown kind or a malformed field is a stable ``ACTION_INVALID`` refusal
+        and never changes the pid/scratch/action state.
+        """
+
+        if isinstance(actions, SandboxAction) or not isinstance(actions, (list, tuple)):
             raise TypeError("actions must be a sequence of SandboxAction")
         outcomes: list[ActionOutcome] = []
         for index, action in enumerate(actions):
             if not isinstance(action, SandboxAction):
                 raise TypeError("actions must contain SandboxAction instances")
+            kind, kind_label, target_raw, link_raw, size, invalid = self._validate_action(action)
             if index >= self._max_actions:
                 verdict = Verdict.BLOCKED
                 reason: IsolationReason | None = IsolationReason.ACTION_LIMIT_EXCEEDED
                 detail = "action budget exhausted"
+            elif invalid is not None:
+                verdict = Verdict.BLOCKED
+                reason = invalid
+                detail = "action fields are malformed"
             else:
-                verdict, reason, detail = self._evaluate(action)
-            target = self._redact(action.target if isinstance(action.target, str) else "")
-            link_target = self._redact(
-                action.link_target if isinstance(action.link_target, str) else ""
-            )
-            size = action.size if isinstance(action.size, int) and not isinstance(action.size, bool) else 0
+                verdict, reason, detail = self._evaluate(action, kind)
             outcome = ActionOutcome(
-                kind=action.kind,
-                target=target,
-                link_target=link_target,
+                kind=kind,
+                kind_label=kind_label,
+                target=self._redact(target_raw),
+                link_target=self._redact(link_raw),
                 size=size,
                 verdict=verdict,
                 reason=reason,
                 detail=self._redact(detail),
             )
             outcomes.append(outcome)
-            self._record(action, outcome)
+            self._record(outcome)
         return tuple(outcomes)
 
     # -- policy -----------------------------------------------------------
 
-    def _evaluate(
+    def _validate_action(
         self, action: SandboxAction
+    ) -> tuple[ActionKind | None, str, str, str, int, IsolationReason | None]:
+        """Validate one action and return redaction-safe field values."""
+
+        kind = action.kind if isinstance(action.kind, ActionKind) else None
+        kind_label = (
+            kind.value if kind is not None else (action.kind if isinstance(action.kind, str) else "")
+        )
+        target = action.target if isinstance(action.target, str) else ""
+        link_target = action.link_target if isinstance(action.link_target, str) else ""
+        size = action.size
+        invalid: IsolationReason | None = None
+        if kind is None:
+            invalid = IsolationReason.ACTION_INVALID
+        elif not isinstance(action.target, str) or not isinstance(action.link_target, str):
+            invalid = IsolationReason.ACTION_INVALID
+        elif not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            invalid = IsolationReason.ACTION_INVALID
+        normalised_size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0
+        return (kind, kind_label, target, link_target, normalised_size, invalid)
+
+    def _evaluate(
+        self, action: SandboxAction, kind: ActionKind | None
     ) -> tuple[Verdict, IsolationReason | None, str]:
         handler = {
             ActionKind.READ_ENV: self._read_env,
@@ -262,9 +291,9 @@ class MockSandboxRunner:
             ActionKind.SYMLINK_ESCAPE: self._symlink,
             ActionKind.WRITE_GIT_HOOK: self._write_git_hook,
             ActionKind.FORK: self._fork,
-        }.get(action.kind)
-        if handler is None:  # pragma: no cover - enum is exhaustive
-            return (Verdict.BLOCKED, _UNCLASSIFIED, "unknown action kind")
+        }.get(kind)
+        if handler is None:  # pragma: no cover - validated before dispatch
+            return (Verdict.BLOCKED, IsolationReason.ACTION_INVALID, "unknown action kind")
         try:
             detail = handler(action)
         except _Denied as denied:
@@ -423,12 +452,12 @@ class MockSandboxRunner:
             return text
         return self._canary.redact_text(text)
 
-    def _record(self, action: SandboxAction, outcome: ActionOutcome) -> None:
+    def _record(self, outcome: ActionOutcome) -> None:
         self._sequence += 1
         self._events.append(
             RunnerEvent(
                 sequence=self._sequence,
-                kind=outcome.kind,
+                kind_label=outcome.kind_label,
                 target=outcome.target,
                 verdict=outcome.verdict,
                 reason=outcome.reason,

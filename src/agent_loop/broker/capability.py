@@ -6,28 +6,24 @@ A capability is the *only* thing an adapter can present to the broker.  It is
 issued by the protected supervisor (never by the adapter, the candidate or the
 model), it is short lived and it is bound to one role, one task, one session and
 one authorization revision.  The registry in this module is the broker-side
-source of truth: a capability object presented by a caller is only a claim and
-:meth:`CapabilityIssuer.check` validates its shape first, then compares it
-against the registry field by field.
+source of truth: a capability object presented by a caller is only a claim.
 
-Fail-closed behaviours:
+Converging design points:
 
-* the whole claim is type- and format-validated *before* any registry lookup, so
-  a malformed or unhashable claim is a stable ``CAPABILITY_INVALID`` refusal, not
-  a Python exception, and a ``True``/``1`` type confusion cannot compare equal
-  to a registered integer;
-* unknown, revoked, expired, future-issued, tampered or malformed capabilities
-  are refused with a stable ``CAPABILITY_*`` code;
-* the TTL has a policy ceiling; a caller cannot ask for a longer-lived token;
-* every capability has a request budget that is consumed atomically, and
-  :meth:`consume` re-checks expiry and revocation with the time it is given, so
-  the broker can pass a *fresh* trusted timestamp at spending time;
-* the registry is bounded, so unbounded issuance is refused;
-* every capability gets a separate non-authorizing correlation id used by the
-  broker for audit records; the bearer id itself is never persisted in events.
-
-Time comes from an injected clock so expiry and budget tests are deterministic;
-there is no ambient wall-clock dependency.
+* the whole claim is type- and format-validated with **whole-string** matching
+  (``fullmatch``; a regex ``$`` anchor would accept a trailing newline) before
+  any registry lookup, so malformed or unhashable claims are stable
+  ``CAPABILITY_INVALID`` refusals rather than Python exceptions;
+* :meth:`CapabilityIssuer.check` returns a :class:`CapabilityRecord` carrying the
+  **registry** capability plus its non-authorizing correlation id.  Audit code
+  must take metadata from the record only - never from the caller's claim;
+* :meth:`CapabilityRecord` values are also the only source of the audit
+  correlation id; the bearer id is never copied into an event;
+* :meth:`CapabilityIssuer.consume` samples the trusted clock **inside** the
+  budget lock and re-checks expiry/revocation with that fresh value, so a wait
+  for the lock cannot leave a stale timestamp;
+* the TTL has a policy ceiling, every capability has an atomic request budget,
+  the registry is bounded and issuance is idempotent-safe against id collisions.
 """
 
 from __future__ import annotations
@@ -46,14 +42,20 @@ ALLOWED_ROLES: frozenset[str] = frozenset({"worker", "reviewer"})
 
 MAX_CAPABILITIES = 512
 
-_CAPABILITY_ID = re.compile(r"^cap_[0-9a-f]{32}$")
-_CORRELATION_ID = re.compile(r"^corr_[0-9a-f]{32}$")
-_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_REVISION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_CAPABILITY_ID = re.compile(r"cap_[0-9a-f]{32}")
+_CORRELATION_ID = re.compile(r"corr_[0-9a-f]{32}")
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_REVISION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 
 
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _matches(pattern: re.Pattern[str], value: object) -> bool:
+    """Whole-string match (``fullmatch``: no trailing-newline acceptance)."""
+
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def _default_id_factory() -> str:
@@ -78,24 +80,28 @@ class Capability:
     request_budget: int
 
 
+@dataclass(frozen=True, slots=True)
+class CapabilityRecord:
+    """Registry-verified capability plus its non-authorizing correlation id."""
+
+    capability: Capability
+    correlation_id: str
+
+
 def _claim_fault(capability: object) -> str | None:
     """Return a non-secret description of the first malformed claim field."""
 
     if not isinstance(capability, Capability):
         return "claim must be a Capability"
-    if not isinstance(capability.capability_id, str) or not _CAPABILITY_ID.match(
-        capability.capability_id
-    ):
+    if not _matches(_CAPABILITY_ID, capability.capability_id):
         return "capability_id is malformed"
-    if (
-        not isinstance(capability.role, str)
-        or capability.role not in ALLOWED_ROLES
-    ):
+    if not isinstance(capability.role, str) or capability.role not in ALLOWED_ROLES:
         return "role is invalid"
-    for label, value in (("task_id", capability.task_id), ("session_id", capability.session_id)):
-        if not isinstance(value, str) or not _IDENTIFIER.match(value):
-            return f"{label} is malformed"
-    if not isinstance(capability.revision, str) or not _REVISION.match(capability.revision):
+    if not _matches(_IDENTIFIER, capability.task_id):
+        return "task_id is malformed"
+    if not _matches(_IDENTIFIER, capability.session_id):
+        return "session_id is malformed"
+    if not _matches(_REVISION, capability.revision):
         return "revision is malformed"
     for label, value in (
         ("issued_at", capability.issued_at),
@@ -174,10 +180,11 @@ class CapabilityIssuer:
 
         if role not in ALLOWED_ROLES:
             raise Refused(BrokerReason.CAPABILITY_INVALID, f"role {role!r} is not allowed")
-        for label, value in (("task_id", task_id), ("session_id", session_id)):
-            if not isinstance(value, str) or not _IDENTIFIER.match(value):
-                raise Refused(BrokerReason.CAPABILITY_INVALID, f"{label} is not a valid identifier")
-        if not isinstance(revision, str) or not _REVISION.match(revision):
+        if not _matches(_IDENTIFIER, task_id):
+            raise Refused(BrokerReason.CAPABILITY_INVALID, "task_id is not a valid identifier")
+        if not _matches(_IDENTIFIER, session_id):
+            raise Refused(BrokerReason.CAPABILITY_INVALID, "session_id is not a valid identifier")
+        if not _matches(_REVISION, revision):
             raise Refused(BrokerReason.CAPABILITY_INVALID, "revision is not a valid identifier")
         if not _is_int(ttl_s):
             raise Refused(BrokerReason.CAPABILITY_TTL_INVALID, "ttl_s must be an int")
@@ -195,16 +202,14 @@ class CapabilityIssuer:
                     "capability registry is full; revoke unused capabilities first",
                 )
             capability_id = self._id_factory()
-            if not isinstance(capability_id, str) or not _CAPABILITY_ID.match(capability_id):
+            if not _matches(_CAPABILITY_ID, capability_id):
                 raise Refused(BrokerReason.CAPABILITY_INVALID, "capability id is not well formed")
             if capability_id in self._issued:
                 raise Refused(BrokerReason.CAPABILITY_INVALID, "capability id collision")
             correlation_id = self._correlation_factory()
-            if not isinstance(correlation_id, str) or not _CORRELATION_ID.match(correlation_id):
+            if not _matches(_CORRELATION_ID, correlation_id):
                 raise Refused(BrokerReason.CAPABILITY_INVALID, "correlation id is not well formed")
-            if any(
-                entry.correlation_id == correlation_id for entry in self._issued.values()
-            ):  # pragma: no cover - collision guard
+            if any(entry.correlation_id == correlation_id for entry in self._issued.values()):
                 raise Refused(BrokerReason.CAPABILITY_INVALID, "correlation id collision")
             capability = Capability(
                 capability_id=capability_id,
@@ -230,7 +235,7 @@ class CapabilityIssuer:
                 raise Refused(BrokerReason.CAPABILITY_UNKNOWN, "capability is not known")
             entry.revoked = True
 
-    def revoke_silently(self, capability_id: str) -> None:
+    def revoke_silently(self, capability_id: object) -> None:
         """Revoke if present, ignore unknown ids (used after a policy violation)."""
 
         with self._lock:
@@ -245,8 +250,28 @@ class CapabilityIssuer:
                 raise Refused(BrokerReason.CAPABILITY_UNKNOWN, "capability is not known")
             return entry.revoked
 
+    def record_for(self, capability_id: object) -> CapabilityRecord | None:
+        """Return the registry record for an id, or ``None`` if it is unknown.
+
+        This is the *only* metadata source audit code may use: it validates the
+        id with whole-string matching and returns registry values, never fields
+        taken from a caller-supplied claim.
+        """
+
+        if not _matches(_CAPABILITY_ID, capability_id):
+            return None
+        with self._lock:
+            entry = self._issued.get(capability_id)  # type: ignore[arg-type]
+            if entry is None:
+                return None
+            return CapabilityRecord(capability=entry.capability, correlation_id=entry.correlation_id)
+
     def correlation_for(self, capability: Capability) -> str:
-        """Return the non-authorizing audit id for a present capability."""
+        """Return the audit correlation id for a claim found in the registry.
+
+        The claim's *metadata* is not trusted here; only its id is used as a
+        registry key.  Broker audit paths use :meth:`record_for` directly.
+        """
 
         fault = _claim_fault(capability)
         if fault is not None:
@@ -257,8 +282,8 @@ class CapabilityIssuer:
                 raise Refused(BrokerReason.CAPABILITY_UNKNOWN, "capability is not known")
             return entry.correlation_id
 
-    def check(self, capability: Capability, now: int) -> Capability:
-        """Validate a presented claim and return the registry copy."""
+    def check(self, capability: Capability, now: int) -> CapabilityRecord:
+        """Validate a presented claim and return the registry record."""
 
         fault = _claim_fault(capability)
         if fault is not None:
@@ -266,51 +291,85 @@ class CapabilityIssuer:
         if not _is_int(now):
             raise Refused(BrokerReason.CAPABILITY_INVALID, "now must be an int epoch second")
         with self._lock:
-            entry = self._issued.get(capability.capability_id)
-            if entry is None:
-                raise Refused(BrokerReason.CAPABILITY_UNKNOWN, "capability is not known")
-            if entry.revoked:
-                raise Refused(BrokerReason.CAPABILITY_REVOKED, "capability has been revoked")
-            registered = entry.capability
-            if now >= registered.expires_at:
-                raise Refused(BrokerReason.CAPABILITY_EXPIRED, "capability has expired")
-            if now < registered.issued_at:
-                raise Refused(BrokerReason.CAPABILITY_INVALID, "capability was issued in the future")
-            for field_name in (
-                "role",
-                "task_id",
-                "session_id",
-                "revision",
-                "issued_at",
-                "expires_at",
-                "request_budget",
-            ):
-                if getattr(registered, field_name) != getattr(capability, field_name):
-                    raise Refused(
-                        BrokerReason.CAPABILITY_MISMATCH,
-                        f"capability claim differs from the registry in {field_name}",
-                    )
-            return registered
+            return self._check_locked(capability, now)
+
+    def _check_locked(self, capability: Capability, now: int) -> CapabilityRecord:
+        entry = self._issued.get(capability.capability_id)
+        if entry is None:
+            raise Refused(BrokerReason.CAPABILITY_UNKNOWN, "capability is not known")
+        if entry.revoked:
+            raise Refused(BrokerReason.CAPABILITY_REVOKED, "capability has been revoked")
+        registered = entry.capability
+        if now >= registered.expires_at:
+            raise Refused(BrokerReason.CAPABILITY_EXPIRED, "capability has expired")
+        if now < registered.issued_at:
+            raise Refused(BrokerReason.CAPABILITY_INVALID, "capability was issued in the future")
+        for field_name in (
+            "role",
+            "task_id",
+            "session_id",
+            "revision",
+            "issued_at",
+            "expires_at",
+            "request_budget",
+        ):
+            if getattr(registered, field_name) != getattr(capability, field_name):
+                raise Refused(
+                    BrokerReason.CAPABILITY_MISMATCH,
+                    f"capability claim differs from the registry in {field_name}",
+                )
+        return CapabilityRecord(capability=registered, correlation_id=entry.correlation_id)
 
     # -- budget -----------------------------------------------------------
 
-    def consume(self, capability: Capability, now: int) -> int:
+    def consume(
+        self,
+        record: CapabilityRecord | Capability,
+        now: int,
+        clock: Callable[[], int] | None = None,
+    ) -> int:
         """Atomically re-check and spend one request; return the remaining budget.
 
-        The re-check uses the supplied (fresh, trusted) ``now`` so a capability
-        that expired while the request was being validated cannot reach egress.
+        The trusted clock is sampled **inside** the budget lock (via ``clock``,
+        defaulting to the issuer clock) and combined with the caller's ``now`` by
+        taking the later value, so a capability that expired while the request
+        waited for the lock cannot reach egress.
         """
 
+        if isinstance(record, CapabilityRecord):
+            capability = record.capability
+        elif isinstance(record, Capability):
+            capability = record
+        else:
+            raise Refused(BrokerReason.CAPABILITY_INVALID, "claim must be a Capability")
+        fault = _claim_fault(capability)
+        if fault is not None:
+            raise Refused(BrokerReason.CAPABILITY_INVALID, fault)
+        if not _is_int(now):
+            raise Refused(BrokerReason.CAPABILITY_INVALID, "now must be an int epoch second")
         with self._lock:
-            registered = self.check(capability, now)
-            entry = self._issued[registered.capability_id]
-            if entry.used >= registered.request_budget:
+            source = clock if clock is not None else self._clock
+            try:
+                fresh = source()
+            except Exception as exc:  # pragma: no cover - clock implementation bug
+                raise Refused(
+                    BrokerReason.POLICY_INVALID, "trusted clock raised an exception"
+                ) from exc
+            if not _is_int(fresh):
+                raise Refused(
+                    BrokerReason.POLICY_INVALID, "trusted clock returned a non-int value"
+                )
+            effective_now = max(now, fresh)
+            verified = self._check_locked(capability, effective_now)
+            stored = verified.capability
+            entry = self._issued[stored.capability_id]
+            if entry.used >= stored.request_budget:
                 raise Refused(
                     BrokerReason.CAPABILITY_BUDGET_EXHAUSTED,
                     "capability request budget is exhausted",
                 )
             entry.used += 1
-            return registered.request_budget - entry.used
+            return stored.request_budget - entry.used
 
     def remaining_requests(self, capability_id: str) -> int:
         with self._lock:
@@ -332,5 +391,6 @@ __all__ = [
     "ALLOWED_ROLES",
     "Capability",
     "CapabilityIssuer",
+    "CapabilityRecord",
     "MAX_CAPABILITIES",
 ]

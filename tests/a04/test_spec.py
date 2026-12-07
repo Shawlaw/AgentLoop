@@ -7,17 +7,20 @@ import unittest
 
 from agent_loop.isolation import (
     AllowedEgress,
+    BROKER_SOCKET_PREFIX,
     CgroupLimits,
     FORBIDDEN_PATHS_REQUIRED,
     IsolationError,
     IsolationReason,
     IsolationSpec,
+    MINIMAL_READONLY_BINDS,
     REQUIRED_CAPABILITIES_TO_DROP,
     REQUIRED_NAMESPACES,
+    SCRATCH_TMP_PATH,
     find_faults,
     validate,
 )
-from tests.a04.support import make_cgroup, make_egress, make_spec
+from tests.a04.support import BROKER_SOCKET, make_cgroup, make_egress, make_spec
 
 
 class ValidSpecTests(unittest.TestCase):
@@ -365,6 +368,46 @@ class PathConflictTests(unittest.TestCase):
         spec = make_spec()
         self.assertIn("/", spec.forbidden_paths)
         self.assertEqual(find_faults(spec), ())
+
+
+class LayoutConflictTests(unittest.TestCase):
+    """Forbidden entries are validated against the complete planned layout."""
+
+    def _assert_conflict(self, entry: str) -> None:
+        spec = make_spec(forbidden_paths=FORBIDDEN_PATHS_REQUIRED | frozenset({entry}))
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.FORBIDDEN_MOUNT)
+
+    def test_forbidding_a_mandatory_readonly_bind_is_refused(self) -> None:
+        for source in MINIMAL_READONLY_BINDS:
+            with self.subTest(source=source):
+                self._assert_conflict(source)
+
+    def test_forbidding_a_descendant_of_a_mandatory_bind_is_refused(self) -> None:
+        self._assert_conflict("/usr/lib")
+        self._assert_conflict("/workspace/src")
+
+    def test_forbidding_the_socket_exactly_is_refused(self) -> None:
+        self._assert_conflict(BROKER_SOCKET)
+
+    def test_forbidding_a_descendant_of_scratch_is_refused(self) -> None:
+        self._assert_conflict("/scratch/work")
+
+    def test_forbidding_a_descendant_of_the_scratch_tmp_is_refused(self) -> None:
+        self._assert_conflict(SCRATCH_TMP_PATH + "/x")
+
+    def test_forbidding_an_ancestor_of_a_bind_is_refused(self) -> None:
+        self._assert_conflict("/usr/local")
+
+    def test_required_host_namespace_entries_do_not_conflict(self) -> None:
+        spec = make_spec()
+        self.assertEqual(find_faults(spec), ())
+
+    def test_root_sentinel_keeps_exact_match_meaning(self) -> None:
+        # "/" only means "host root bind"; it is not a prefix prohibition.
+        self.assertEqual(find_faults(make_spec()), ())
+        self.assertIn("/", make_spec().forbidden_paths)
 
 
 if __name__ == "__main__":  # pragma: no cover

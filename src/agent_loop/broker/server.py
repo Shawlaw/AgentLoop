@@ -17,26 +17,30 @@ The trust direction is strict:
   and forwards *that* byte string, so the provider cannot parse a different
   document than the broker validated;
 * the broker injects its own credential only into the outgoing provider
-  request, after every policy check has passed and after a *fresh* trusted clock
-  sample has re-checked expiry atomically with budget consumption;
-* the caller only ever sees a sanitised, size-checked response: provider headers
-  are filtered through an allowlist, the complete 300-399 class is refused, the
-  body is strictly re-parsed and canonicalised, and a response that leaks the
-  credential - bare key, scheme-prefixed value, or the key inside a decoded JSON
-  string - is refused as ``CREDENTIAL_LEAK_BLOCKED``;
-* the audit log contains a non-authorizing correlation id plus registry-verified
-  capability metadata, a policy-controlled route id, the allowlisted model and
-  byte counts - never the bearer capability id, the raw caller origin/method/
-  path, header values, prompts or bodies;
+  request, after every policy check has passed and after the issuer has sampled
+  a *fresh* trusted clock inside its budget lock (a stale timestamp cannot
+  extend a capability);
+* the caller only ever sees a sanitised, size-checked response: provider framing
+  is validated (singleton/length/transfer-coding/EOF), the complete 300-399 class
+  is refused, the body is strictly re-parsed and canonicalised, and a response
+  that leaks the credential - in the raw bytes, a decoded JSON string, a
+  provider header, or the exact canonical bytes handed to the adapter - is
+  refused as ``CREDENTIAL_LEAK_BLOCKED``;
+* audit events contain a non-authorizing correlation id and metadata taken only
+  from the issuer registry record, plus policy-controlled route id/origin/model
+  and byte counts.  No caller-supplied claim field, raw origin/method/path,
+  header value, prompt or body ever reaches an event - including refusals;
 * the broker rejects at construction any issuer or transport whose configuration
-  disagrees with its own validated policy, so a more permissive issuer cannot
-  widen the budget or TTL.
+  disagrees with its own validated policy.
 
 ``MockBrokerServer`` is a stdlib ``ThreadingHTTPServer`` on an ephemeral
-``127.0.0.1`` port.  It bounds the inbound read, samples the trusted clock only
-after decoding, speaks one strict envelope and refuses unknown fields, so it
-cannot be used as a generic relay.  It is test infrastructure, not a deployment;
-production deployment is BLOCKED.  See ``README.md``.
+``127.0.0.1`` port.  It validates HTTP framing before touching the decoder
+(one strict ``Content-Length``, one JSON ``Content-Type``, no
+``Transfer-Encoding``), bounds the inbound read with an absolute monotonic
+deadline, samples the trusted clock only after decoding, and bounds the
+``body_b64`` field by the configured request policy rather than a generic JSON
+string ceiling.  Framing errors close the connection.  It is test
+infrastructure, not a deployment; production deployment is BLOCKED.
 """
 
 from __future__ import annotations
@@ -46,11 +50,13 @@ import binascii
 import collections
 import http.server
 import json
+import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol, Sequence
 
-from .capability import Capability, CapabilityIssuer
+from .capability import Capability, CapabilityIssuer, CapabilityRecord
 from .egress import (
     EgressClient,
     EgressConfig,
@@ -63,6 +69,7 @@ from .jsonstrict import canonical_json, iter_strings, parse_json
 from .policy import BrokerPolicy
 from .wire import (
     validate_request_headers,
+    validate_response_framing,
     validate_response_headers,
     validate_secret_header_name,
 )
@@ -131,6 +138,7 @@ VIOLATION_REASONS: frozenset[BrokerReason] = frozenset(
         BrokerReason.HEADER_TOO_LARGE,
         BrokerReason.CALLER_CREDENTIAL_FIELD,
         BrokerReason.CREDENTIAL_LEAK_BLOCKED,
+        BrokerReason.REQUEST_TOO_LARGE,
     }
 )
 
@@ -140,9 +148,14 @@ MIN_SECRET_CHARS = 8
 #: Hard cap on one broker envelope; the mock server refuses larger requests.
 MAX_ENVELOPE_BYTES = 4 << 20
 
-#: Inbound read granularity and socket timeout for the mock server.
+#: Generic ceiling for envelope fields other than the base64 body.
+MAX_ENVELOPE_FIELD_CHARS = 512
+
+#: Inbound read granularity and absolute inbound deadline for the mock server.
 INBOUND_CHUNK_BYTES = 64 << 10
 INBOUND_TIMEOUT_S = 5
+
+_CONTENT_LENGTH = re.compile(r"(0|[1-9][0-9]{0,17})")
 
 
 # --------------------------------------------------------------------------
@@ -159,9 +172,10 @@ class ProviderCredential:
     """A provider credential: header formatting kept apart from the raw secret.
 
     ``secret`` is the underlying key; ``scheme`` is only the wire formatting
-    (``Bearer``).  Leak checks use both the bare secret and the formatted header
-    value, so a provider that echoes either spelling is caught.  ``__repr__`` is
-    redacted so an accidental log or traceback cannot print either.
+    (``Bearer``).  The wire form is built without trimming or re-spacing, so the
+    bytes sent to the provider are exactly the bytes the leak scanner looks for.
+    Leading/trailing whitespace in either field is refused instead of silently
+    changed, and ``__repr__`` is redacted.
     """
 
     header_name: str
@@ -175,14 +189,20 @@ class ProviderCredential:
             raise ValueError(f"credential secret must be at least {MIN_SECRET_CHARS} characters")
         if not _is_printable_ascii(self.secret):
             raise ValueError("credential secret must be printable ASCII")
-        if not isinstance(self.scheme, str) or not _is_printable_ascii(self.scheme):
-            raise ValueError("credential scheme must be printable ASCII")
+        if self.secret != self.secret.strip(" \t"):
+            raise ValueError("credential secret must not carry leading/trailing whitespace")
+        if not isinstance(self.scheme, str) or not self.scheme:
+            raise ValueError("credential scheme must be a non-empty string")
+        if not _is_printable_ascii(self.scheme) or any(
+            character in " \t" for character in self.scheme
+        ):
+            raise ValueError("credential scheme must be a single printable token")
         validate_secret_header_name(self.header_name)
 
     def header_value(self) -> str:
-        """The formatted header value (what the provider actually receives)."""
+        """The exact wire value sent to the provider (never trimmed)."""
 
-        return f"{self.scheme} {self.secret}".strip()
+        return f"{self.scheme} {self.secret}"
 
     def leak_needles(self) -> tuple[bytes, ...]:
         """Byte needles that must never appear in adapter-visible content."""
@@ -262,9 +282,9 @@ class BrokerResponse:
 class BrokerEvent:
     """Audit record.
 
-    It contains no bearer capability id and no raw caller-supplied field: the
-    correlation id is a non-authorizing issuer handle, capability metadata comes
-    from the broker registry, and ``route_id``/``origin``/``model`` are
+    It contains no bearer capability id and no caller-supplied field of any kind:
+    the correlation id and the role/task/session/revision values come from the
+    issuer registry record only, and ``route_id``/``origin``/``model`` are
     policy-controlled values (matched route pattern, allowlisted origin and
     allowlisted model).
     """
@@ -285,6 +305,60 @@ class BrokerEvent:
     response_bytes: int
 
 
+class InboundTimeout(RuntimeError):
+    """The inbound request did not complete inside the absolute deadline."""
+
+
+class InboundProtocolError(RuntimeError):
+    """The inbound request framing is malformed (premature EOF, bad length)."""
+
+
+def read_bounded_body(
+    *,
+    length: int,
+    read_once: Callable[[int], bytes],
+    set_timeout: Callable[[float], None],
+    monotonic: Callable[[], float],
+    timeout_s: float,
+    chunk: int = INBOUND_CHUNK_BYTES,
+) -> bytes:
+    """Read exactly ``length`` bytes under one absolute monotonic deadline.
+
+    Progress inside a single blocking read cannot extend the deadline: the
+    elapsed time is checked after every read, not only before it.
+    """
+
+    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        raise ValueError("length must be a non-negative int")
+    deadline = monotonic() + timeout_s
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        left = deadline - monotonic()
+        if left <= 0:
+            raise InboundTimeout("inbound read exceeded the deadline")
+        set_timeout(max(left, 0.001))
+        try:
+            data = read_once(min(remaining, chunk))
+        except TimeoutError as exc:
+            raise InboundTimeout("inbound read timed out") from exc
+        if not data:
+            raise InboundProtocolError("inbound body ended before its declared length")
+        chunks.append(data)
+        remaining -= len(data)
+        if monotonic() >= deadline:
+            raise InboundTimeout("inbound read outlived the deadline during a single read")
+    return b"".join(chunks)
+
+
+def _content_length_limit_ok(raw: str) -> bool:
+    return _CONTENT_LENGTH.fullmatch(raw) is not None
+
+
+def _base64_chars_for(byte_limit: int) -> int:
+    return 4 * ((byte_limit + 2) // 3)
+
+
 # --------------------------------------------------------------------------
 # Broker
 # --------------------------------------------------------------------------
@@ -302,6 +376,7 @@ class Broker:
         *,
         clock: Callable[[], int],
         max_events: int = MAX_EVENTS_DEFAULT,
+        allow_mock_egress: bool = False,
     ) -> None:
         if not isinstance(policy, BrokerPolicy):
             raise TypeError("policy must be a BrokerPolicy")
@@ -312,6 +387,8 @@ class Broker:
             raise TypeError("clock must be callable")
         if not isinstance(max_events, int) or isinstance(max_events, bool) or max_events <= 0:
             raise ValueError("max_events must be a positive int")
+        if not isinstance(allow_mock_egress, bool):
+            raise TypeError("allow_mock_egress must be a bool")
         if not hasattr(secrets, "fetch"):
             raise TypeError("secrets must implement fetch(origin)")
 
@@ -334,6 +411,15 @@ class Broker:
             )
         if not hasattr(egress, "send"):
             raise TypeError("egress must implement send(...)")
+        mode_fn = getattr(egress, "mode", None)
+        egress_mode = mode_fn() if callable(mode_fn) else "tls"
+        if egress_mode not in {"tls", "mock"}:
+            raise Refused(BrokerReason.POLICY_INVALID, "egress reports an unknown transport mode")
+        if egress_mode != "tls" and not allow_mock_egress:
+            raise Refused(
+                BrokerReason.POLICY_INVALID,
+                "non-TLS egress requires an explicit test-only opt-in",
+            )
 
         self._policy = policy
         self._issuer = issuer
@@ -343,6 +429,12 @@ class Broker:
         self._events: collections.deque[BrokerEvent] = collections.deque(maxlen=max_events)
         self._sequence = 0
         self._lock = threading.Lock()
+
+    @property
+    def policy(self) -> BrokerPolicy:
+        """The validated policy this broker enforces (read-only)."""
+
+        return self._policy
 
     # -- observation ------------------------------------------------------
 
@@ -383,14 +475,15 @@ class Broker:
     def handle(self, capability: Capability, request: BrokerRequest, now: int) -> BrokerResponse:
         """Serve one provider request for a validated capability.
 
-        Order: request shape → capability check → target validation → header and
-        body validation (strict bounded JSON) → fresh-clock budget/expiry
-        consumption → credential injection → egress → response validation,
+        Order: request shape → capability check (registry record) → target
+        validation → header and body validation (strict bounded JSON) →
+        budget/expiry consumption with a fresh trusted clock sampled inside the
+        issuer lock → credential injection → egress → response validation,
         canonicalisation and leak scan → sanitisation → audit event.
 
-        ``now`` must be a trusted broker-side sample.  Expiry is re-checked with
-        a fresh clock sample at spending time, so a request cannot reach egress
-        after the capability expired while it was being validated.
+        ``now`` must be a trusted broker-side sample; expiry is re-checked with a
+        fresh sample, so a request cannot reach egress after the capability
+        expired while it was being validated or waiting for the budget lock.
 
         Raises:
             Refused: with a stable :class:`BrokerReason`.
@@ -398,7 +491,7 @@ class Broker:
 
         if not isinstance(request, BrokerRequest):
             raise TypeError("request must be a BrokerRequest")
-        registered: Capability | None = None
+        registered: CapabilityRecord | None = None
         model: str | None = None
         try:
             self._validate_request_shape(request)
@@ -412,8 +505,7 @@ class Broker:
                 reserved=RESERVED_HEADER_NAMES,
             )
             model, canonical_body = self._validate_body(request, headers)
-            fresh_now = self._now()
-            remaining = self._issuer.consume(registered, max(now, fresh_now))
+            remaining = self._issuer.consume(registered, now, clock=self._clock)
             credential = self._secrets.fetch(target.origin)
             if not isinstance(credential, ProviderCredential):
                 raise Refused(
@@ -426,7 +518,7 @@ class Broker:
             canonical_response, sanitised = self._check_response(response, credential)
             self._record_allowed(
                 registered,
-                target_id=target.rule.route_id(),
+                route_id=target.rule.route_id(),
                 origin=target.origin,
                 model=model,
                 status=response.status,
@@ -440,9 +532,9 @@ class Broker:
                 remaining_requests=remaining,
             )
         except Refused as exc:
-            if exc.reason in VIOLATION_REASONS and isinstance(capability, Capability):
-                self._issuer.revoke_silently(capability.capability_id)
-            self._record_refusal(registered, capability, exc.reason)
+            if exc.reason in VIOLATION_REASONS:
+                self._revoke_after_violation(capability)
+            self._record_refusal(capability, exc.reason)
             raise
 
     # -- validation helpers ----------------------------------------------
@@ -538,6 +630,9 @@ class Broker:
         if len(response.body) > self._policy.max_response_bytes:
             raise Refused(BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling")
         headers = validate_response_headers(response.headers)
+        # Re-validate framing at the broker boundary as well: the broker never
+        # trusts that an injected transport did it.
+        validate_response_framing(headers)
 
         parsed = parse_json(
             response.body,
@@ -548,7 +643,13 @@ class Broker:
         if len(canonical) > self._policy.max_response_bytes:
             raise Refused(BrokerReason.RESPONSE_TOO_LARGE, "canonical response exceeds the byte ceiling")
 
-        self._reject_credential_leak(credential, raw_body=response.body, parsed=parsed, headers=headers)
+        self._reject_credential_leak(
+            credential,
+            raw_body=response.body,
+            parsed=parsed,
+            headers=headers,
+            canonical=canonical,
+        )
         sanitised = tuple(
             (name, value) for name, value in headers if name in SAFE_RESPONSE_HEADERS
         )
@@ -561,11 +662,18 @@ class Broker:
         raw_body: bytes,
         parsed: object,
         headers: Sequence[tuple[str, str]],
+        canonical: bytes,
     ) -> None:
         needles = credential.leak_needles()
         if any(needle in raw_body for needle in needles):
             raise Refused(
                 BrokerReason.CREDENTIAL_LEAK_BLOCKED, "provider response echoed the credential"
+            )
+        # The exact canonical bytes handed to the adapter must be clean too.
+        if any(needle in canonical for needle in needles):
+            raise Refused(
+                BrokerReason.CREDENTIAL_LEAK_BLOCKED,
+                "canonical response would expose the credential",
             )
         for text in iter_strings(parsed):
             encoded = text.encode("utf-8", errors="ignore")
@@ -582,78 +690,80 @@ class Broker:
                     "provider header echoed the credential",
                 )
 
-    def _now(self) -> int:
-        value = self._clock()
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise Refused(BrokerReason.POLICY_INVALID, "trusted clock returned a non-int value")
-        return value
-
     # -- audit ------------------------------------------------------------
 
+    def _revoke_after_violation(self, capability: object) -> None:
+        if not isinstance(capability, Capability):
+            return
+        capability_id = capability.capability_id
+        if isinstance(capability_id, str):
+            self._issuer.revoke_silently(capability_id)
+
+    @staticmethod
     def _registry_metadata(
-        self, registered: Capability | None, capability: object
+        record: CapabilityRecord | None,
     ) -> tuple[str, str, str, str, str]:
-        """Return ``(correlation_id, role, task_id, session_id, revision)``.
-
-        Metadata comes only from the issuer registry.  A claim that is not in the
-        registry contributes nothing, so unverified caller fields never reach the
-        audit log.
-        """
-
-        if registered is not None:
-            try:
-                correlation = self._issuer.correlation_for(registered)
-            except Refused:  # pragma: no cover - registry entry disappeared
-                correlation = ""
-            return (correlation, registered.role, registered.task_id, registered.session_id, registered.revision)
-        if isinstance(capability, Capability):
-            try:
-                correlation = self._issuer.correlation_for(capability)
-            except Refused:
-                return ("", "", "", "", "")
-            # The claim was found in the registry, so its metadata is verified.
-            return (correlation, capability.role, capability.task_id, capability.session_id, capability.revision)
-        return ("", "", "", "", "")
+        if record is None:
+            return ("", "", "", "", "")
+        capability = record.capability
+        return (
+            record.correlation_id,
+            capability.role,
+            capability.task_id,
+            capability.session_id,
+            capability.revision,
+        )
 
     def _record_allowed(
         self,
-        registered: Capability,
+        record: CapabilityRecord,
         *,
-        target_id: str,
+        route_id: str,
         origin: str,
         model: str | None,
         status: int,
         request_bytes: int,
         response_bytes: int,
     ) -> None:
-        correlation = self._issuer.correlation_for(registered)
+        correlation, role, task_id, session_id, revision = self._registry_metadata(record)
         with self._lock:
             self._sequence += 1
             self._events.append(
                 BrokerEvent(
                     sequence=self._sequence,
                     correlation_id=correlation,
-                    role=registered.role,
-                    task_id=registered.task_id,
-                    session_id=registered.session_id,
-                    revision=registered.revision,
-                    route_id=target_id,
+                    role=role,
+                    task_id=task_id,
+                    session_id=session_id,
+                    revision=revision,
+                    route_id=route_id,
                     origin=origin,
                     model=model,
                     allowed=True,
                     reason=None,
-                    status=status if isinstance(status, int) else None,
+                    status=status,
                     request_bytes=request_bytes,
                     response_bytes=response_bytes,
                 )
             )
 
-    def _record_refusal(
-        self, registered: Capability | None, capability: object, reason: BrokerReason
-    ) -> None:
-        correlation, role, task_id, session_id, revision = self._registry_metadata(
-            registered, capability
+    def _record_refusal(self, capability: object, reason: BrokerReason) -> None:
+        """Audit a refusal using registry metadata only.
+
+        The caller's claim fields are never copied into the event: a known
+        capability id is used purely as a registry lookup key, and an unknown or
+        malformed id contributes nothing.  This also covers the
+        ``CAPABILITY_MISMATCH`` branch, where the claim's role/task/session/
+        revision values are attacker-chosen.
+        """
+
+        lookup_id = (
+            capability.capability_id
+            if isinstance(capability, Capability) and isinstance(capability.capability_id, str)
+            else None
         )
+        record = self._issuer.record_for(lookup_id)
+        correlation, role, task_id, session_id, revision = self._registry_metadata(record)
         with self._lock:
             self._sequence += 1
             self._events.append(
@@ -700,7 +810,7 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
         # The broker endpoint must never write request data to a log stream.
         return
 
-    def handle_error(self, request: object, client_address: object) -> None:  # noqa: D401
+    def handle_error(self, request: object, client_address: object) -> None:
         # Never print a traceback that could contain request data.
         return
 
@@ -715,9 +825,11 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             envelope = self._read_envelope()
-            capability, request = _decode_envelope(envelope)
+            capability, request = _decode_envelope(
+                envelope, max_body_bytes=broker.policy.max_request_bytes
+            )
             # Trusted time is sampled only after the caller-controlled body has
-            # been read and decoded, then re-checked at spending time by Broker.
+            # been read and decoded; the issuer samples again inside its lock.
             now = self._trusted_now()
         except _EnvelopeError as exc:
             self._send_json(exc.status, {"ok": False, "reason": exc.reason.value})
@@ -740,6 +852,62 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
 
     # -- internals --------------------------------------------------------
 
+    def _framing_error(self, status: int, reason: BrokerReason, detail: str) -> _EnvelopeError:
+        self.close_connection = True
+        return _EnvelopeError(status, reason, detail)
+
+    def _read_envelope(self) -> object:
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1:
+            raise self._framing_error(
+                400, BrokerReason.REQUEST_INVALID, "exactly one content-length is required"
+            )
+        raw_length = lengths[0]
+        if not _content_length_limit_ok(raw_length):
+            raise self._framing_error(400, BrokerReason.REQUEST_INVALID, "content-length is invalid")
+        length = int(raw_length)
+        if length <= 0:
+            raise self._framing_error(400, BrokerReason.REQUEST_INVALID, "content-length must be positive")
+        if length > MAX_ENVELOPE_BYTES:
+            raise self._framing_error(413, BrokerReason.REQUEST_TOO_LARGE, "envelope is too large")
+        if self.headers.get_all("Transfer-Encoding"):
+            raise self._framing_error(
+                400, BrokerReason.REQUEST_INVALID, "transfer-encoding is not supported"
+            )
+        content_types = self.headers.get_all("Content-Type") or []
+        if len(content_types) != 1:
+            raise self._framing_error(
+                415, BrokerReason.REQUEST_INVALID, "exactly one content-type is required"
+            )
+        media_type = content_types[0].split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            raise self._framing_error(415, BrokerReason.REQUEST_INVALID, "content-type must be JSON")
+        raw = self._read_bounded(length)
+        try:
+            return parse_json(
+                raw,
+                reason=BrokerReason.REQUEST_INVALID,
+                max_bytes=MAX_ENVELOPE_BYTES,
+                max_string_chars=_base64_chars_for(MAX_ENVELOPE_BYTES) + MAX_ENVELOPE_FIELD_CHARS,
+            )
+        except Refused as exc:
+            raise self._framing_error(400, exc.reason, exc.detail) from exc
+
+    def _read_bounded(self, length: int) -> bytes:
+        monotonic = self.server.monotonic  # type: ignore[attr-defined]
+        try:
+            return read_bounded_body(
+                length=length,
+                read_once=self.rfile.read,
+                set_timeout=lambda seconds: self.connection.settimeout(seconds),
+                monotonic=monotonic,
+                timeout_s=INBOUND_TIMEOUT_S,
+            )
+        except InboundTimeout as exc:
+            raise self._framing_error(408, BrokerReason.TIMEOUT, "inbound read timed out") from exc
+        except InboundProtocolError as exc:
+            raise self._framing_error(400, BrokerReason.REQUEST_INVALID, str(exc)) from exc
+
     def _trusted_now(self) -> int:
         clock = getattr(self.server, "clock", None)
         if not callable(clock):
@@ -749,47 +917,13 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
             raise _EnvelopeError(500, BrokerReason.POLICY_INVALID, "trusted clock returned a non-int")
         return value
 
-    def _read_envelope(self) -> object:
-        length_header = self.headers.get("Content-Length")
-        if length_header is None:
-            raise _EnvelopeError(411, BrokerReason.REQUEST_INVALID, "content-length is required")
-        try:
-            length = int(length_header)
-        except (TypeError, ValueError) as exc:
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "content-length is invalid") from exc
-        if length <= 0:
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "content-length must be positive")
-        if length > MAX_ENVELOPE_BYTES:
-            raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "envelope is too large")
-        content_type = self.headers.get("Content-Type") or ""
-        if content_type:
-            if content_type.split(";", 1)[0].strip().lower() != "application/json":
-                raise _EnvelopeError(415, BrokerReason.REQUEST_INVALID, "envelope must be application/json")
-        raw = self._read_bounded(length)
-        try:
-            return parse_json(raw, reason=BrokerReason.REQUEST_INVALID, max_bytes=MAX_ENVELOPE_BYTES)
-        except Refused as exc:
-            raise _EnvelopeError(400, exc.reason, exc.detail) from exc
-
-    def _read_bounded(self, length: int) -> bytes:
-        chunks: list[bytes] = []
-        remaining = length
-        while remaining > 0:
-            try:
-                chunk = self.rfile.read(min(remaining, INBOUND_CHUNK_BYTES))
-            except TimeoutError as exc:
-                raise _EnvelopeError(408, BrokerReason.TIMEOUT, "inbound read timed out") from exc
-            if not chunk:
-                raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "inbound body ended early")
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
-
     def _send_json(self, status: int, payload: dict[str, object]) -> None:
         data = json.dumps(payload, sort_keys=True).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -810,7 +944,7 @@ _ENVELOPE_FIELDS = frozenset({"capability", "request"})
 _REQUEST_FIELDS = frozenset({"origin", "method", "path", "headers", "body_b64"})
 
 
-def _decode_envelope(envelope: object) -> tuple[Capability, BrokerRequest]:
+def _decode_envelope(envelope: object, *, max_body_bytes: int) -> tuple[Capability, BrokerRequest]:
     if not isinstance(envelope, dict) or set(envelope) != _ENVELOPE_FIELDS:
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "envelope fields are invalid")
 
@@ -821,8 +955,11 @@ def _decode_envelope(envelope: object) -> tuple[Capability, BrokerRequest]:
         if key in {"issued_at", "expires_at", "request_budget"}:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be an int")
-        elif not isinstance(value, str):
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be a str")
+        else:
+            if not isinstance(value, str) or len(value) > MAX_ENVELOPE_FIELD_CHARS:
+                raise _EnvelopeError(
+                    400, BrokerReason.REQUEST_INVALID, f"capability.{key} must be a short string"
+                )
     capability = Capability(**capability_payload)  # type: ignore[arg-type]
 
     request_payload = envelope["request"]
@@ -833,8 +970,11 @@ def _decode_envelope(envelope: object) -> tuple[Capability, BrokerRequest]:
     for required in ("origin", "method", "path"):
         if required not in request_payload:
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, f"request.{required} is required")
-        if not isinstance(request_payload[required], str):
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, f"request.{required} must be a str")
+        value = request_payload[required]
+        if not isinstance(value, str) or len(value) > MAX_ENVELOPE_FIELD_CHARS:
+            raise _EnvelopeError(
+                400, BrokerReason.REQUEST_INVALID, f"request.{required} must be a short string"
+            )
 
     headers_payload = request_payload.get("headers", {})
     if not isinstance(headers_payload, dict):
@@ -843,17 +983,23 @@ def _decode_envelope(envelope: object) -> tuple[Capability, BrokerRequest]:
     for name, value in headers_payload.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.headers must be strings")
+        if len(name) > MAX_ENVELOPE_FIELD_CHARS or len(value) > MAX_ENVELOPE_FIELD_CHARS:
+            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.headers are too long")
         headers.append((name, value))
 
-    body = b""
     encoded = request_payload.get("body_b64", "")
     if not isinstance(encoded, str):
         raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 must be a str")
+    if len(encoded) > _base64_chars_for(max_body_bytes):
+        raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "request body exceeds the policy limit")
+    body = b""
     if encoded:
         try:
             body = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 is invalid") from exc
+        if len(body) > max_body_bytes:
+            raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "request body exceeds the policy limit")
 
     request = BrokerRequest(
         origin=request_payload["origin"],
@@ -868,9 +1014,9 @@ def _decode_envelope(envelope: object) -> tuple[Capability, BrokerRequest]:
 class MockBrokerServer:
     """Ephemeral loopback broker server used by the integration tests.
 
-    ``clock`` is the *trusted* broker-side clock: the adapter's envelope carries
-    no timestamp, so a caller cannot extend an expired capability by lying about
-    the current time.  The inbound body read is bounded and has a socket timeout.
+    ``clock`` is the *trusted* epoch clock and ``monotonic`` the inbound
+    deadline clock; both are injected so timeout and expiry behaviour are
+    deterministic.  The adapter's envelope carries no timestamp.
     """
 
     ENDPOINT = "/broker/request"
@@ -880,16 +1026,20 @@ class MockBrokerServer:
         broker: Broker,
         *,
         clock: Callable[[], int],
+        monotonic: Callable[[], float] | None = None,
         host: str = "127.0.0.1",
     ) -> None:
         if not isinstance(broker, Broker):
             raise TypeError("broker must be a Broker")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if monotonic is not None and not callable(monotonic):
+            raise TypeError("monotonic must be callable")
         if host != "127.0.0.1":
             raise ValueError("the mock broker server only binds the loopback address")
         self._broker = broker
         self._clock = clock
+        self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._host = host
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -904,6 +1054,7 @@ class MockBrokerServer:
         server.broker = self._broker  # type: ignore[attr-defined]
         server.endpoint = self.ENDPOINT  # type: ignore[attr-defined]
         server.clock = self._clock  # type: ignore[attr-defined]
+        server.monotonic = self._monotonic  # type: ignore[attr-defined]
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever,
@@ -951,7 +1102,10 @@ __all__ = [
     "BrokerResponse",
     "CALLER_HEADER_ALLOWLIST",
     "INBOUND_TIMEOUT_S",
+    "InboundProtocolError",
+    "InboundTimeout",
     "MAX_ENVELOPE_BYTES",
+    "MAX_ENVELOPE_FIELD_CHARS",
     "MAX_EVENTS_DEFAULT",
     "MIN_SECRET_CHARS",
     "MockBrokerServer",
@@ -962,4 +1116,5 @@ __all__ = [
     "SecretProvider",
     "StaticSecretProvider",
     "VIOLATION_REASONS",
+    "read_bounded_body",
 ]

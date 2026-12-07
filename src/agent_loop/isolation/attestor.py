@@ -60,6 +60,8 @@ _NAMESPACE_FIELDS = ("pid", "mount", "user", "net", "ipc")
 
 _PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "none"})
 
+_PRINTABLE_ASCII: frozenset[str] = frozenset(chr(code) for code in range(0x20, 0x7F))
+
 
 # --------------------------------------------------------------------------
 # Observation value objects (no defaults: an omitted field is not "safe")
@@ -124,6 +126,7 @@ class NetworkState:
     dns_resolvers: tuple[str, ...]
     metadata_reachable: bool
     host_loopback_reachable: bool
+    ipv6_disabled: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +139,16 @@ class ResourceState:
     memory_bytes: int
     pids_max: int
     timeout_s: int
+
+
+#: Lower/upper bounds for a meaningful resource observation.  ``0`` is the
+#: "unlimited" sentinel in most cgroup interfaces and is therefore rejected, as
+#: are negative or absurdly large values.
+RESOURCE_OBSERVATION_MIN = 1
+RESOURCE_OBSERVATION_MAX = 1 << 50
+
+MAX_ROUTE_ENTRIES = 32
+MAX_ROUTE_CHARS = 128
 
 
 # --------------------------------------------------------------------------
@@ -303,10 +316,20 @@ def _observation_fault(method: str, value: object) -> str | None:
             return "has_netns is not a boolean"
         if not _is_str_tuple(value.routes) or not _is_str_tuple(value.dns_resolvers):
             return "network route/resolver fields are malformed"
+        for label, entries in (("routes", value.routes), ("dns_resolvers", value.dns_resolvers)):
+            if len(entries) > MAX_ROUTE_ENTRIES:
+                return f"{label} has too many entries"
+            for entry in entries:
+                if not entry or len(entry) > MAX_ROUTE_CHARS:
+                    return f"{label} entry is malformed"
+                if any(character not in _PRINTABLE_ASCII for character in entry):
+                    return f"{label} entry is not printable ASCII"
         if not isinstance(value.metadata_reachable, bool) or not isinstance(
             value.host_loopback_reachable, bool
         ):
             return "network reachability flags are not booleans"
+        if not isinstance(value.ipv6_disabled, bool):
+            return "ipv6_disabled is not a boolean"
         return None
     if method == "read_resource_limits":
         if not isinstance(value, ResourceState):
@@ -319,8 +342,11 @@ def _observation_fault(method: str, value: object) -> str | None:
             "pids_max",
             "timeout_s",
         ):
-            if not _is_int(getattr(value, field_name)):
+            observed = getattr(value, field_name)
+            if not _is_int(observed):
                 return f"resource field {field_name} is not an int"
+            if not RESOURCE_OBSERVATION_MIN <= observed <= RESOURCE_OBSERVATION_MAX:
+                return f"resource field {field_name} is outside its valid domain"
         return None
     return "unknown observation"  # pragma: no cover - read order is fixed
 
@@ -561,6 +587,13 @@ def _check_network(state: NetworkState, spec: IsolationSpec, faults: list[Findin
         )
     if state.dns_resolvers and egress.deny_dns:
         faults.append(Finding(IsolationReason.DNS_NOT_BLOCKED, "DNS resolvers are configured"))
+    if egress.deny_ipv6 and state.ipv6_disabled is not True:
+        faults.append(
+            Finding(
+                IsolationReason.EGRESS_NOT_BLOCKED,
+                "IPv6 egress is not disabled by the observed environment",
+            )
+        )
     if state.metadata_reachable and egress.deny_metadata:
         faults.append(Finding(IsolationReason.METADATA_REACHABLE, "metadata service is reachable"))
     if state.host_loopback_reachable:
@@ -570,7 +603,12 @@ def _check_network(state: NetworkState, spec: IsolationSpec, faults: list[Findin
 
 
 def _check_resources(state: ResourceState, spec: IsolationSpec, faults: list[Finding]) -> None:
-    """Observed limits must be at least as strict as the frozen spec."""
+    """Observed limits must be at least as strict as the frozen spec.
+
+    The valid domain (positive, finite, below the "unlimited" sentinel) is
+    enforced in :func:`_observation_fault`, so an out-of-domain value is already
+    ``ATTESTATION_INCOMPLETE`` and never reaches this comparison.
+    """
 
     cgroup = spec.cgroup
     bounds = (

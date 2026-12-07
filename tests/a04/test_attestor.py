@@ -290,6 +290,7 @@ class NetworkAttestationTests(unittest.TestCase):
             "dns_resolvers": (),
             "metadata_reachable": False,
             "host_loopback_reachable": False,
+            "ipv6_disabled": True,
         }
         values.update(overrides)
         return NetworkState(**values)  # type: ignore[arg-type]
@@ -297,9 +298,24 @@ class NetworkAttestationTests(unittest.TestCase):
     def _report(self, network: NetworkState):
         return verify_environment(FakeAttestor(self.spec, network=network), self.spec)
 
-    def test_non_default_route_rejected(self) -> None:
-        report = self._report(self._network(routes=("0.0.0.0/0 via 10.0.0.1",)))
+    def test_default_route_rejected(self) -> None:
+        report = self._report(self._network(routes=("default via 10.0.0.1",)))
         self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
+
+    def test_non_default_route_rejected(self) -> None:
+        report = self._report(self._network(routes=("10.1.2.0/24 dev eth0",)))
+        self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
+
+    def test_ipv6_not_disabled_rejected(self) -> None:
+        report = self._report(self._network(ipv6_disabled=False))
+        self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
+
+    def test_missing_ipv6_evidence_is_incomplete(self) -> None:
+        network = self._network()
+        broken = dataclasses.replace(network, ipv6_disabled=None)  # type: ignore[arg-type]
+        report = self._report(broken)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
 
     def test_dns_resolver_rejected(self) -> None:
         report = self._report(self._network(dns_resolvers=("10.0.0.2",)))
@@ -359,6 +375,47 @@ class ResourceAttestationTests(unittest.TestCase):
         report = verify_environment(FakeAttestor(self.spec, resources=resources), self.spec)
         self.assertFalse(report.ok)
         self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_negative_resource_values_are_invalid_evidence(self) -> None:
+        for field_name in (
+            "scratch_bytes",
+            "cpu_seconds",
+            "cpu_quota_percent",
+            "memory_bytes",
+            "pids_max",
+            "timeout_s",
+        ):
+            with self.subTest(field=field_name):
+                resources = dataclasses.replace(
+                    FakeAttestor(self.spec).resources, **{field_name: -1}
+                )
+                report = verify_environment(
+                    FakeAttestor(self.spec, resources=resources), self.spec
+                )
+                self.assertFalse(report.ok)
+                self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_zero_and_unlimited_resource_values_are_invalid_evidence(self) -> None:
+        for value in (0, 1 << 60):
+            with self.subTest(value=value):
+                resources = dataclasses.replace(
+                    FakeAttestor(self.spec).resources, memory_bytes=value
+                )
+                report = verify_environment(
+                    FakeAttestor(self.spec, resources=resources), self.spec
+                )
+                self.assertFalse(report.ok)
+                self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_stricter_valid_observations_are_accepted(self) -> None:
+        resources = dataclasses.replace(
+            FakeAttestor(self.spec).resources,
+            scratch_bytes=self.spec.scratch_bytes // 2,
+            pids_max=max(1, self.spec.cgroup.pids_max // 2),
+        )
+        self.assertTrue(
+            verify_environment(FakeAttestor(self.spec, resources=resources), self.spec).ok
+        )
 
     def test_missing_resource_read_is_incomplete(self) -> None:
         class _NoResourceAttestor(FakeAttestor):

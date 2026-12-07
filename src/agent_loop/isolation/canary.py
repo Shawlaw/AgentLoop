@@ -177,66 +177,72 @@ class CanarySet:
 
     # -- detection --------------------------------------------------------
 
-    def _needles(self) -> tuple[tuple[int, CanaryToken, str], ...]:
-        needles: list[tuple[int, CanaryToken, str]] = []
-        for index, token in enumerate(self.tokens):
-            needles.append((index, token, token.value))
-            needles.append((index, token, token.name))
-        return tuple(needles)
+    def _occurrences(self, text: str) -> list[tuple[int, int, CanaryKind | None, int | None]]:
+        """Return ``(offset, matched_length, kind, token_index)`` occurrences.
+
+        Every canary value and path shares :data:`MARKER_PREFIX`, so the scanner
+        anchors on that prefix and then matches the longest token prefix starting
+        there.  A fragment longer than :attr:`marker_stem` (but shorter than a
+        full token) is therefore still detected - the R1 scanner only recognised
+        complete tokens plus the fixed stem.
+        """
+
+        prefix = self.marker_stem
+        stem_min = len(prefix)
+        occurrences: list[tuple[int, int, CanaryKind | None, int | None]] = []
+        start = 0
+        while True:
+            offset = text.find(MARKER_PREFIX, start)
+            if offset < 0:
+                break
+            best_length = 0
+            best_kind: CanaryKind | None = None
+            best_index: int | None = None
+            for index, token in enumerate(self.tokens):
+                for needle in (token.value, token.name):
+                    if not needle.startswith(MARKER_PREFIX):
+                        continue
+                    limit = min(len(needle), len(text) - offset)
+                    matched = 0
+                    while matched < limit and text[offset + matched] == needle[matched]:
+                        matched += 1
+                    if matched > best_length:
+                        best_length = matched
+                        best_kind = token.kind
+                        best_index = index
+            if best_length >= stem_min:
+                occurrences.append((offset, best_length, best_kind, best_index))
+                start = offset + best_length
+            else:
+                # Too short to identify; still step past the prefix to avoid an
+                # infinite loop on repeated prefixes.
+                start = offset + len(MARKER_PREFIX)
+        return occurrences
 
     def scan_text(self, text: str) -> tuple[CanaryHit, ...]:
         """Return every canary occurrence in ``text`` (empty means clean)."""
 
         if not isinstance(text, str):
             raise TypeError("scan_text expects str")
-        hits: list[CanaryHit] = []
-        for index, token, needle in self._needles():
-            if not needle:
-                continue
-            start = 0
-            while True:
-                offset = text.find(needle, start)
-                if offset < 0:
-                    break
-                hits.append(CanaryHit(token.kind, index, offset))
-                start = offset + 1
-        if not hits:
-            # A truncated echo keeps the marker prefix but may drop the rest of
-            # the value; scan for the stem so the partial leak is still reported.
-            stem = self.marker_stem
-            start = 0
-            while True:
-                offset = text.find(stem, start)
-                if offset < 0:
-                    break
-                hits.append(CanaryHit(None, None, offset))
-                start = offset + 1
-        return tuple(hits)
+        return tuple(
+            CanaryHit(kind, token_index, offset)
+            for offset, _length, kind, token_index in self._occurrences(text)
+        )
 
     def scan_bytes(self, data: bytes) -> tuple[CanaryHit, ...]:
-        """Return every canary occurrence in ``data`` (decoded and raw)."""
+        """Return every canary occurrence in ``data`` (UTF-8 and raw bytes)."""
 
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("scan_bytes expects bytes")
         raw = bytes(data)
-        hits = list(self.scan_text(raw.decode("utf-8", errors="replace")))
-        seen = {(hit.kind, hit.token_index, hit.offset) for hit in hits}
-        for index, token, needle in self._needles():
-            needle_bytes = needle.encode("utf-8")
-            start = 0
-            while True:
-                offset = raw.find(needle_bytes, start)
-                if offset < 0:
-                    break
-                key = (token.kind, index, offset)
+        hits: list[CanaryHit] = []
+        seen: set[tuple[CanaryKind | None, int | None, int]] = set()
+        for decoded in (raw.decode("utf-8", errors="replace"), raw.decode("latin-1")):
+            for hit in self.scan_text(decoded):
+                key = (hit.kind, hit.token_index, hit.offset)
                 if key not in seen:
                     seen.add(key)
-                    hits.append(CanaryHit(token.kind, index, offset))
-                start = offset + 1
-        marker_bytes = self.marker_stem.encode("utf-8")
-        offset = raw.find(marker_bytes)
-        if offset >= 0 and not hits:
-            hits.append(CanaryHit(None, None, offset))
+                    hits.append(hit)
         return tuple(hits)
 
     def contains_canary(self, payload: str | bytes) -> bool:
@@ -260,25 +266,21 @@ class CanarySet:
             )
 
     def redact_text(self, text: str) -> str:
-        """Replace all canary material in ``text`` with :data:`REDACTION`.
+        """Replace every matched canary fragment in ``text`` with :data:`REDACTION`.
 
-        Coverage matches the scanner: full names and values plus the marker stem,
-        so a truncated marker echo is redacted as well.
+        The redaction length is the **matched fragment length**, so a truncated
+        echo shorter than a full token leaves no residual suffix behind.  Any
+        remaining bare marker prefix is removed as a final defensive pass.
         """
 
         if not isinstance(text, str):
             raise TypeError("redact_text expects str")
-        needles = sorted(
-            {token.value for token in self.tokens}
-            | {token.name for token in self.tokens}
-            | {self.marker_stem, MARKER_PREFIX},
-            key=len,
-            reverse=True,
-        )
         redacted = text
-        for needle in needles:
-            if needle:
-                redacted = redacted.replace(needle, REDACTION)
+        occurrences = self._occurrences(redacted)
+        for offset, length, _kind, _index in reversed(occurrences):
+            redacted = redacted[:offset] + REDACTION + redacted[offset + length :]
+        if MARKER_PREFIX in redacted:
+            redacted = redacted.replace(MARKER_PREFIX, REDACTION)
         return redacted
 
     def protected_paths(self) -> tuple[str, ...]:

@@ -36,9 +36,22 @@ import shlex
 from dataclasses import dataclass, field, replace
 
 from .errors import IsolationError, IsolationReason
+from .layout import (
+    DEV_SOURCE,
+    DEV_TARGET,
+    ExpectedMount,
+    MINIMAL_READONLY_BINDS,
+    PROC_SOURCE,
+    PROC_TARGET,
+    ROOT_PATH,
+    SCRATCH_PATH,
+    SCRATCH_TMP_PATH,
+    TMPFS_SOURCE,
+    WORKSPACE_PATH,
+    mount_layout_for,
+)
 from .spec import (
     BROKER_SOCKET_PREFIX,
-    SCRATCH_PATH,
     CgroupLimits,
     IsolationSpec,
     validate,
@@ -49,27 +62,6 @@ WRAPPER_BIN = "bwrap"
 
 #: Conventional file descriptor the launcher must use for the compiled profile.
 SECCOMP_FD = 3
-
-#: Root of the sandbox mount namespace.
-ROOT_PATH = "/"
-
-#: Scratch subdirectories (created by the plan, inside the bounded tmpfs).
-SCRATCH_TMP_PATH = f"{SCRATCH_PATH}/tmp"
-WORKSPACE_PATH = f"{SCRATCH_PATH}/workspace"
-
-#: Minimal read-only runtime and source snapshot; nothing else is visible.
-MINIMAL_READONLY_BINDS: tuple[str, ...] = (
-    "/bin",
-    "/lib",
-    "/lib64",
-    "/usr",
-    "/workspace",
-)
-
-#: Pseudo-filesystem sources used by the plan vocabulary.
-PROC_SOURCE = "proc"
-DEV_SOURCE = "tmpfs"
-TMPFS_SOURCE = "tmpfs"
 
 #: Only these variables may cross into the sandbox, and only with these values.
 SAFE_ENV: tuple[tuple[str, str], ...] = (
@@ -106,21 +98,12 @@ SHELL_BINARIES: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class ExpectedMount:
-    """One mount the attestor expects to observe inside the sandbox."""
-
-    source: str
-    target: str
-    readonly: bool
-    fstype: str
-
-
-@dataclass(frozen=True, slots=True)
 class LauncherObligation:
     """A requirement the launcher must satisfy outside the wrapper argv.
 
-    The kernel-level limits (cgroup, wall clock, identity) are not bwrap flags,
-    so they are recorded here and must be acknowledged before argv is released.
+    The kernel-level limits (cgroup, wall clock, identity, network reachability)
+    are not all bwrap flags, so they are recorded here and must be acknowledged
+    before argv is released.
     """
 
     name: str
@@ -216,25 +199,7 @@ class SandboxPlan:
 def expected_mount_layout(spec: IsolationSpec) -> tuple[ExpectedMount, ...]:
     """Return the exact mount layout a compliant launcher must establish."""
 
-    layout: list[ExpectedMount] = [
-        ExpectedMount(source=TMPFS_SOURCE, target=ROOT_PATH, readonly=True, fstype="tmpfs")
-    ]
-    for path in MINIMAL_READONLY_BINDS:
-        layout.append(ExpectedMount(source=path, target=path, readonly=True, fstype="none"))
-    layout.append(
-        ExpectedMount(source=TMPFS_SOURCE, target=SCRATCH_PATH, readonly=False, fstype="tmpfs")
-    )
-    layout.append(
-        ExpectedMount(
-            source=spec.allowed_egress.broker_socket,
-            target=spec.allowed_egress.broker_socket,
-            readonly=False,
-            fstype="none",
-        )
-    )
-    layout.append(ExpectedMount(source=PROC_SOURCE, target="/proc", readonly=True, fstype="proc"))
-    layout.append(ExpectedMount(source=DEV_SOURCE, target="/dev", readonly=True, fstype="tmpfs"))
-    return tuple(layout)
+    return mount_layout_for(spec.allowed_egress.broker_socket)
 
 
 def launcher_obligations(spec: IsolationSpec) -> tuple[LauncherObligation, ...]:
@@ -286,8 +251,23 @@ def launcher_obligations(spec: IsolationSpec) -> tuple[LauncherObligation, ...]:
             requirements=(
                 (
                     "layout",
-                    ",".join(f"{mount.source}->{mount.target}" for mount in expected_mount_layout(spec)),
+                    ",".join(
+                        f"{mount.source}->{mount.target}:{'ro' if mount.readonly else 'rw'}"
+                        for mount in expected_mount_layout(spec)
+                    ),
                 ),
+                ("root_remount_ro", "true"),
+                ("proc_remount_ro", "true"),
+                ("dev_remount_ro", "true"),
+            ),
+        ),
+        LauncherObligation(
+            name="network",
+            requirements=(
+                ("deny_dns", "true"),
+                ("deny_ipv6", "true"),
+                ("deny_metadata", "true"),
+                ("no_default_route", "true"),
             ),
         ),
         LauncherObligation(
@@ -369,8 +349,10 @@ def plan_sandbox(
     argv += ["--size", str(spec.scratch_bytes), "--tmpfs", SCRATCH_PATH]
     argv += ["--dir", SCRATCH_TMP_PATH, "--dir", WORKSPACE_PATH]
     argv += ["--bind", socket, socket]
-    argv += ["--proc", "/proc", "--dev", "/dev"]
-    argv += ["--remount-ro", ROOT_PATH]
+    argv += ["--proc", PROC_TARGET, "--dev", DEV_TARGET]
+    # Root and both pseudo-filesystem children must be read-only: remounting the
+    # root does not make a child mount read-only, so each target is explicit.
+    argv += ["--remount-ro", PROC_TARGET, "--remount-ro", DEV_TARGET, "--remount-ro", ROOT_PATH]
     argv += ["--chdir", WORKSPACE_PATH]
     argv += ["--uid", str(spec.worker_uid), "--gid", str(spec.worker_gid)]
     argv += ["--seccomp", str(SECCOMP_FD)]

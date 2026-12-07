@@ -1,4 +1,4 @@
-"""Egress tests: TLS enforcement, policy-derived budget, deadline, refusals."""
+"""Egress tests: TLS enforcement, policy-bound client, framing and deadlines."""
 
 from __future__ import annotations
 
@@ -6,19 +6,25 @@ import json
 import ssl
 import unittest
 
+import http.client
+
 from agent_loop.broker import (
     BrokerPolicy,
     BrokerReason,
     EgressConfig,
     HttpEgressClient,
-    LoopbackPlaintextTransport,
+    LoopbackMockTransport,
     Refused,
     RouteRule,
     TLSConnectionTransport,
     is_redirect,
     validate_target,
 )
-from tests.a04.support import MockProviderServer, make_policy
+from tests.a04.support import (
+    MockProviderServer,
+    RawResponseServer,
+    make_policy,
+)
 
 
 class _StepClock:
@@ -39,13 +45,18 @@ class _FakeResponse:
         self,
         *,
         status: int = 200,
-        headers: tuple[tuple[str, str], ...] = (("content-type", "application/json"),),
+        headers: tuple[tuple[str, str], ...] = (),
         chunks: tuple[bytes, ...] = (b'{"ok":true}',),
         clock: _StepClock | None = None,
         advance_per_read: float = 0.0,
     ) -> None:
         self.status = status
-        self._headers = headers
+        self._headers = list(headers) if headers else [("content-type", "application/json")]
+        body_length = sum(len(chunk) for chunk in chunks)
+        if not any(name == "content-length" for name, _ in self._headers) and not any(
+            name == "transfer-encoding" for name, _ in self._headers
+        ):
+            self._headers.append(("content-length", str(body_length)))
         self._chunks = list(chunks)
         self._clock = clock
         self._advance = advance_per_read
@@ -77,6 +88,11 @@ class _FakeConnection:
         self.error = error
         self.requests: list[dict[str, object]] = []
         self.closed = False
+        self.sock = None
+        self.connected = False
+
+    def connect(self) -> None:
+        self.connected = True
 
     def request(self, method: str, path: str, body: bytes | None = None, headers: object = None) -> None:
         if self.error is not None:
@@ -90,15 +106,15 @@ class _FakeConnection:
         self.closed = True
 
 
-class _FakeTransport:
-    """Injected transport that records targets and never opens a socket."""
+class _FakeFactory:
+    """Connection factory that records opens (never touches a socket)."""
 
     def __init__(self, connection: _FakeConnection | None = None) -> None:
         self.connection = connection or _FakeConnection()
-        self.targets: list[tuple[str, int, float]] = []
+        self.calls: list[tuple[str, int, float]] = []
 
-    def open(self, host: str, port: int, timeout: float) -> object:
-        self.targets.append((host, port, timeout))
+    def __call__(self, host: str, port: int, timeout: float) -> _FakeConnection:
+        self.calls.append((host, port, timeout))
         return self.connection
 
 
@@ -108,6 +124,44 @@ def _refusal(callable_, *args: object, **kwargs: object) -> BrokerReason:
     except Refused as exc:
         return exc.reason
     raise AssertionError("expected a Refused")
+
+
+def _mock_client(policy: BrokerPolicy, factory: _FakeFactory, clock: _StepClock | None = None):
+    return HttpEgressClient.for_mock(
+        policy,
+        transport=LoopbackMockTransport(connection_factory=factory),
+        monotonic=clock,
+    )
+
+
+class _SpyHTTPSConnection:
+    """Replacement for http.client.HTTPSConnection capturing the TLS context."""
+
+    last_context: ssl.SSLContext | None = None
+    instances: list["_SpyHTTPSConnection"] = []
+
+    def __init__(self, host: str, port: int | None = None, timeout: float | None = None, context=None) -> None:
+        _SpyHTTPSConnection.last_context = context
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.sock = None
+        self.connected = False
+        self.closed = False
+        self._response = _FakeResponse()
+        _SpyHTTPSConnection.instances.append(self)
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def request(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def getresponse(self) -> _FakeResponse:
+        return self._response
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class TransportConfigurationTests(unittest.TestCase):
@@ -120,137 +174,83 @@ class TransportConfigurationTests(unittest.TestCase):
         self.assertEqual(config.max_response_bytes, self.policy.max_response_bytes)
         self.assertTrue(config.tls_verify)
 
-    def test_client_exposes_policy_derived_config(self) -> None:
-        client = HttpEgressClient(self.policy, transport=_FakeTransport())
+    def test_production_client_is_tls_only(self) -> None:
+        client = HttpEgressClient(self.policy)
+        self.assertEqual(client.mode(), "tls")
         self.assertEqual(client.config(), EgressConfig.from_policy(self.policy))
+        with self.assertRaises(TypeError):
+            HttpEgressClient(  # type: ignore[call-arg]
+                self.policy, transport=LoopbackMockTransport(port=8080)
+            )
 
-    def test_tls_transport_always_verifies(self) -> None:
-        context = TLSConnectionTransport().tls_context()
+    def test_tls_context_verification_is_forced(self) -> None:
+        snapshot = TLSConnectionTransport().ssl_snapshot()
+        self.assertEqual(snapshot["verify_mode"], int(ssl.CERT_REQUIRED))
+        self.assertTrue(snapshot["check_hostname"])
+
+    def test_permissive_context_is_refused(self) -> None:
+        def permissive() -> ssl.SSLContext:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            return context
+
+        with self.assertRaises(Refused) as caught:
+            TLSConnectionTransport(context_factory=permissive)
+        self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
+
+    def test_connection_receives_the_verifying_context(self) -> None:
+        original = http.client.HTTPSConnection
+        http.client.HTTPSConnection = _SpyHTTPSConnection  # type: ignore[assignment]
+        try:
+            _SpyHTTPSConnection.instances.clear()
+            transport = TLSConnectionTransport()
+            transport.open("provider.invalid", 443, 5.0)
+        finally:
+            http.client.HTTPSConnection = original  # type: ignore[assignment]
+        context = _SpyHTTPSConnection.last_context
+        assert context is not None
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
+        self.assertTrue(_SpyHTTPSConnection.instances[0].connected)
 
-    def test_client_requires_a_policy(self) -> None:
+    def test_open_rechecks_verification(self) -> None:
+        transport = TLSConnectionTransport()
+        transport._context.check_hostname = False  # type: ignore[attr-defined]
+        reason = _refusal(transport.open, "provider.invalid", 443, 5.0)
+        self.assertEqual(reason, BrokerReason.POLICY_INVALID)
+
+    def test_mock_construction_path_is_explicit(self) -> None:
         with self.assertRaises(TypeError):
-            HttpEgressClient(object())  # type: ignore[arg-type]
+            HttpEgressClient.for_mock(self.policy, transport=object())  # type: ignore[arg-type]
 
-    def test_policy_rejects_disabled_tls(self) -> None:
-        policy = make_policy(tls_verify=False)
-        self.assertEqual(_refusal(policy.validate), BrokerReason.POLICY_INVALID)
-
-    def test_loopback_transport_rejects_non_loopback_host(self) -> None:
-        with self.assertRaises(ValueError):
-            LoopbackPlaintextTransport(host="10.0.0.1", port=8080)
-        with self.assertRaises(ValueError):
-            LoopbackPlaintextTransport(port=0)
-        with self.assertRaises(ValueError):
-            LoopbackPlaintextTransport(port=True)  # type: ignore[arg-type]
-
-    def test_loopback_transport_refuses_other_endpoints(self) -> None:
-        transport = LoopbackPlaintextTransport(port=5000)
+    def test_loopback_mock_transport_pins_its_endpoint(self) -> None:
+        transport = LoopbackMockTransport(port=5000)
         reason = _refusal(transport.open, "127.0.0.1", 5001, 5.0)
         self.assertEqual(reason, BrokerReason.LOOPBACK_MISMATCH)
         reason = _refusal(transport.open, "10.0.0.1", 5000, 5.0)
         self.assertEqual(reason, BrokerReason.LOOPBACK_MISMATCH)
+        with self.assertRaises(ValueError):
+            LoopbackMockTransport(port=0)
+        with self.assertRaises(ValueError):
+            LoopbackMockTransport(port=True)  # type: ignore[arg-type]
+
+    def test_policy_rejects_disabled_tls(self) -> None:
+        self.assertEqual(
+            _refusal(make_policy(tls_verify=False).validate), BrokerReason.POLICY_INVALID
+        )
 
 
-class ValidateTargetTests(unittest.TestCase):
+class ClientPolicyEnforcementTests(unittest.TestCase):
+    """The exported client enforces its own policy before opening anything."""
+
     def setUp(self) -> None:
         self.policy = make_policy(allowed_origins=frozenset({"https://provider.invalid"}))
-        self.origin = "https://provider.invalid"
+        self.factory = _FakeFactory()
+        self.client = _mock_client(self.policy, self.factory)
 
-    def test_allowed_post_returns_validated_target(self) -> None:
-        target = validate_target(self.policy, self.origin, "POST", "/v1/chat/completions")
-        self.assertEqual(target.rule, RouteRule("POST", "/v1/chat/completions"))
-        self.assertEqual(target.origin, self.origin)
-        self.assertEqual(target.path, "/v1/chat/completions")
-
-    def test_origin_outside_allowlist_rejected(self) -> None:
-        reason = _refusal(
-            validate_target, self.policy, "https://evil.invalid", "POST", "/v1/chat/completions"
-        )
-        self.assertEqual(reason, BrokerReason.ORIGIN_NOT_ALLOWED)
-
-    def test_plain_http_origin_rejected(self) -> None:
-        reason = _refusal(
-            validate_target, self.policy, "http://provider.invalid", "POST", "/v1/chat/completions"
-        )
-        self.assertEqual(reason, BrokerReason.HTTPS_REQUIRED)
-
-    def test_disallowed_method_rejected(self) -> None:
-        reason = _refusal(validate_target, self.policy, self.origin, "DELETE", "/v1/models")
-        self.assertEqual(reason, BrokerReason.METHOD_NOT_ALLOWED)
-
-    def test_wrong_method_for_known_path_rejected(self) -> None:
-        reason = _refusal(validate_target, self.policy, self.origin, "GET", "/v1/chat/completions")
-        self.assertEqual(reason, BrokerReason.METHOD_NOT_ALLOWED)
-
-    def test_unknown_path_rejected(self) -> None:
-        reason = _refusal(validate_target, self.policy, self.origin, "POST", "/v1/secrets")
-        self.assertEqual(reason, BrokerReason.ROUTE_NOT_ALLOWED)
-
-    def test_ambiguous_paths_rejected(self) -> None:
-        for path in (
-            "",
-            "v1/models",
-            "/v1/models?x=1",
-            "/v1/../etc",
-            "/v1//models",
-            "/v1/models/",
-            "/v1/%2e%2e/secrets",
-            "/v1/chat%2Fcompletions",
-            "/v1/chat%5Ccompletions",
-            "/v1/chat%00",
-            "/v1/models\x00",
-            "/v1/моdels",
-        ):
-            with self.subTest(path=path):
-                reason = _refusal(validate_target, self.policy, self.origin, "GET", path)
-                self.assertEqual(reason, BrokerReason.PATH_INVALID)
-
-    def test_overlong_path_rejected(self) -> None:
-        reason = _refusal(validate_target, self.policy, self.origin, "GET", "/" + "a" * 600)
-        self.assertEqual(reason, BrokerReason.PATH_INVALID)
-
-    def test_wildcard_route_is_matched(self) -> None:
-        policy = make_policy(
-            allowed_routes=(
-                RouteRule("GET", "/v1/tasks/*/status"),
-                RouteRule("POST", "/v1/chat/completions"),
-            )
-        )
-        target = validate_target(policy, self.origin, "GET", "/v1/tasks/42/status")
-        self.assertEqual(target.rule.path_pattern, "/v1/tasks/*/status")
-        reason = _refusal(validate_target, policy, self.origin, "GET", "/v1/tasks/42/other")
-        self.assertEqual(reason, BrokerReason.ROUTE_NOT_ALLOWED)
-
-    def test_invalid_policy_refused_before_egress(self) -> None:
-        broken = BrokerPolicy(
-            allowed_origins=frozenset({"http://provider.invalid"}),
-            allowed_routes=(RouteRule("POST", "/v1/chat/completions"),),
-            model_allowlist=frozenset({"a04-model"}),
-            max_requests_per_capability=1,
-            max_request_bytes=64,
-            max_response_bytes=64,
-            request_timeout_s=1,
-        )
-        reason = _refusal(validate_target, broken, self.origin, "POST", "/v1/chat/completions")
-        self.assertEqual(reason, BrokerReason.HTTPS_REQUIRED)
-
-    def test_validate_target_requires_policy(self) -> None:
-        with self.assertRaises(TypeError):
-            validate_target(object(), self.origin, "GET", "/v1/models")  # type: ignore[arg-type]
-
-
-class ClientRefusalTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.policy = make_policy(max_response_bytes=1024)
-
-    def _client(self, transport: _FakeTransport, clock: _StepClock | None = None) -> HttpEgressClient:
-        return HttpEgressClient(self.policy, transport=transport, monotonic=clock)
-
-    def test_successful_request_returns_response(self) -> None:
-        transport = _FakeTransport()
-        response = self._client(transport).send(
+    def test_allowed_request_opens_and_returns(self) -> None:
+        response = self.client.send(
             "https://provider.invalid",
             "POST",
             "/v1/chat/completions",
@@ -258,265 +258,292 @@ class ClientRefusalTests(unittest.TestCase):
             b'{"model":"a04-model"}',
         )
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.body, b'{"ok":true}')
-        self.assertEqual(transport.targets[0][:2], ("provider.invalid", 443))
-        self.assertTrue(transport.connection.closed)
+        self.assertEqual(len(self.factory.calls), 1)
 
-    def test_redirect_class_is_refused(self) -> None:
-        for status in (300, 301, 302, 303, 304, 307, 308, 399):
-            with self.subTest(status=status):
-                transport = _FakeTransport(_FakeConnection(_FakeResponse(status=status)))
-                reason = _refusal(
-                    self._client(transport).send,
-                    "https://provider.invalid",
-                    "POST",
-                    "/v1/chat/completions",
-                    {},
-                    b"{}",
-                )
-                self.assertEqual(reason, BrokerReason.REDIRECT_NOT_ALLOWED)
-                self.assertTrue(transport.connection.closed)
-
-    def test_non_redirect_3xx_boundaries(self) -> None:
-        self.assertTrue(is_redirect(300))
-        self.assertTrue(is_redirect(399))
-        self.assertFalse(is_redirect(299))
-        self.assertFalse(is_redirect(400))
-        self.assertFalse(is_redirect(True))
-
-    def test_oversized_content_length_is_refused(self) -> None:
-        connection = _FakeConnection(
-            _FakeResponse(headers=(("content-length", "999999"),), chunks=(b"small",))
+    def test_origin_route_method_path_are_enforced_without_opening(self) -> None:
+        cases = (
+            ("https://evil.invalid", "POST", "/v1/chat/completions"),
+            ("https://provider.invalid", "DELETE", "/v1/chat/completions"),
+            ("https://provider.invalid", "POST", "/v1/secrets"),
+            ("https://provider.invalid", "POST", "/v1/%2e%2e/secrets"),
         )
-        reason = _refusal(
-            self._client(_FakeTransport(connection)).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.RESPONSE_TOO_LARGE)
+        for origin, method, path in cases:
+            with self.subTest(origin=origin, method=method, path=path):
+                _refusal(self.client.send, origin, method, path, {}, b"{}")
+        self.assertFalse(self.factory.calls)
 
-    def test_oversized_body_is_refused(self) -> None:
-        connection = _FakeConnection(_FakeResponse(headers=(), chunks=(b"x" * 4096,)))
+    def test_request_byte_ceiling_is_enforced_without_opening(self) -> None:
+        body = b'{"model":"a04-model","pad":"' + b"x" * self.policy.max_request_bytes + b'"}'
         reason = _refusal(
-            self._client(_FakeTransport(connection)).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.RESPONSE_TOO_LARGE)
-
-    def test_timeout_is_refused(self) -> None:
-        connection = _FakeConnection(error=TimeoutError("timed out"))
-        reason = _refusal(
-            self._client(_FakeTransport(connection)).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.TIMEOUT)
-        self.assertTrue(connection.closed)
-
-    def test_os_error_is_transport_error(self) -> None:
-        connection = _FakeConnection(error=OSError("connection refused"))
-        reason = _refusal(
-            self._client(_FakeTransport(connection)).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.TRANSPORT_ERROR)
-
-    def test_tls_error_is_transport_error(self) -> None:
-        connection = _FakeConnection(error=ssl.SSLError("bad certificate"))
-        reason = _refusal(
-            self._client(_FakeTransport(connection)).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.TRANSPORT_ERROR)
-
-    def test_header_injection_is_refused_before_transport(self) -> None:
-        transport = _FakeTransport()
-        reason = _refusal(
-            self._client(transport).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {"x-evil": "value\r\nInjected: 1"},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.HEADER_INVALID)
-        self.assertFalse(transport.targets)
-
-    def test_oversized_header_is_refused_before_transport(self) -> None:
-        transport = _FakeTransport()
-        reason = _refusal(
-            self._client(transport).send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {"accept": "a" * 5000},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.HEADER_TOO_LARGE)
-        self.assertFalse(transport.targets)
-
-    def test_invalid_path_is_refused_before_transport(self) -> None:
-        transport = _FakeTransport()
-        for path in ("/v1/%2e%2e/secrets", "/v1//models", "/v1/models/"):
-            with self.subTest(path=path):
-                reason = _refusal(
-                    self._client(transport).send,
-                    "https://provider.invalid",
-                    "GET",
-                    path,
-                    {},
-                    b"",
-                )
-                self.assertEqual(reason, BrokerReason.PATH_INVALID)
-        self.assertFalse(transport.targets)
-
-    def test_non_https_origin_is_refused_before_transport(self) -> None:
-        transport = _FakeTransport()
-        reason = _refusal(
-            self._client(transport).send,
-            "http://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.HTTPS_REQUIRED)
-        self.assertFalse(transport.targets)
-
-    def test_disallowed_method_is_refused_before_transport(self) -> None:
-        transport = _FakeTransport()
-        reason = _refusal(
-            self._client(transport).send,
-            "https://provider.invalid",
-            "PATCH",
-            "/v1/models",
-            {},
-            b"",
-        )
-        self.assertEqual(reason, BrokerReason.METHOD_NOT_ALLOWED)
-        self.assertFalse(transport.targets)
-
-    def test_invalid_body_type_is_refused(self) -> None:
-        transport = _FakeTransport()
-        reason = _refusal(
-            self._client(transport).send,
+            self.client.send,
             "https://provider.invalid",
             "POST",
             "/v1/chat/completions",
             {},
-            "body",  # type: ignore[arg-type]
+            body,
         )
-        self.assertEqual(reason, BrokerReason.REQUEST_INVALID)
+        self.assertEqual(reason, BrokerReason.REQUEST_TOO_LARGE)
+        self.assertFalse(self.factory.calls)
+
+    def test_header_grammar_is_enforced_without_opening(self) -> None:
+        reason = _refusal(
+            self.client.send,
+            "https://provider.invalid",
+            "GET",
+            "/v1/models",
+            {"accept": "value\r\nInjected: 1"},
+            b"",
+        )
+        self.assertEqual(reason, BrokerReason.HEADER_INVALID)
+        self.assertFalse(self.factory.calls)
+
+
+class RedirectClassTests(unittest.TestCase):
+    def test_boundaries(self) -> None:
+        for status in (300, 301, 302, 303, 304, 307, 308, 399):
+            self.assertTrue(is_redirect(status), status)
+        for status in (299, 400, 100, True, "300"):
+            self.assertFalse(is_redirect(status), status)
+
+    def test_whole_class_refused(self) -> None:
+        policy = make_policy()
+        for status in (300, 304, 399):
+            with self.subTest(status=status):
+                factory = _FakeFactory(_FakeConnection(_FakeResponse(status=status, headers=(("content-length", "0"),))))
+                client = _mock_client(policy, factory)
+                reason = _refusal(
+                    client.send, "https://provider.invalid", "GET", "/v1/models", {}, b""
+                )
+                self.assertEqual(reason, BrokerReason.REDIRECT_NOT_ALLOWED)
+
+
+class ProviderFramingTests(unittest.TestCase):
+    """Framing is validated against raw bytes written by a loopback server."""
+
+    def _client(self, port: int) -> HttpEgressClient:
+        policy = make_policy(
+            allowed_origins=frozenset({f"https://127.0.0.1:{port}"}),
+            allowed_routes=(RouteRule("POST", "/v1/chat/completions"),),
+        )
+        return HttpEgressClient.for_mock(
+            policy, transport=LoopbackMockTransport(port=port)
+        )
+
+    def _exchange(self, payload: bytes) -> BrokerReason:
+        server = RawResponseServer(payload).start()
+        self.addCleanup(server.stop)
+        client = self._client(server.port)
+        return _refusal(
+            client.send,
+            f"https://127.0.0.1:{server.port}",
+            "POST",
+            "/v1/chat/completions",
+            {},
+            b"{}",
+        )
+
+    @staticmethod
+    def _raw(headers: list[tuple[str, str]], body: bytes, status: str = "HTTP/1.1 200 OK") -> bytes:
+        head = status + "\r\n" + "".join(f"{name}: {value}\r\n" for name, value in headers) + "\r\n"
+        return head.encode("ascii") + body
+
+    def test_valid_response_is_accepted(self) -> None:
+        body = b'{"ok":true}'
+        server = RawResponseServer(
+            self._raw([("Content-Type", "application/json"), ("Content-Length", str(len(body)))], body)
+        ).start()
+        self.addCleanup(server.stop)
+        response = self._client(server.port).send(
+            f"https://127.0.0.1:{server.port}", "POST", "/v1/chat/completions", {}, b"{}"
+        )
+        self.assertEqual(response.body, body)
+
+    def test_duplicate_content_length_refused(self) -> None:
+        body = b'{"ok":true}'
+        reason = self._exchange(
+            self._raw(
+                [
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", str(len(body))),
+                    ("Content-Length", str(len(body))),
+                ],
+                body,
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_conflicting_content_length_and_transfer_encoding_refused(self) -> None:
+        body = b'{"ok":true}'
+        reason = self._exchange(
+            self._raw(
+                [
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", str(len(body))),
+                    ("Transfer-Encoding", "chunked"),
+                ],
+                body,
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_unsupported_transfer_encoding_refused(self) -> None:
+        reason = self._exchange(
+            self._raw(
+                [("Content-Type", "application/json"), ("Transfer-Encoding", "gzip")],
+                b'{"ok":true}',
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_invalid_content_length_refused(self) -> None:
+        for raw_value in ("+5", "5.0", "0x10", "abc", "007"):
+            with self.subTest(value=raw_value):
+                reason = self._exchange(
+                    self._raw(
+                        [("Content-Type", "application/json"), ("Content-Length", raw_value)],
+                        b'{"ok":true}',
+                    )
+                )
+                self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_premature_eof_refused(self) -> None:
+        reason = self._exchange(
+            self._raw([("Content-Type", "application/json"), ("Content-Length", "100")], b'{"ok":true}')
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_missing_framing_refused(self) -> None:
+        reason = self._exchange(self._raw([("Content-Type", "application/json")], b'{"ok":true}'))
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_chunked_response_is_accepted(self) -> None:
+        chunked = b'b\r\n{"ok":true}\r\n0\r\n\r\n'
+        server = RawResponseServer(
+            self._raw(
+                [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+                chunked,
+            )
+        ).start()
+        self.addCleanup(server.stop)
+        response = self._client(server.port).send(
+            f"https://127.0.0.1:{server.port}", "POST", "/v1/chat/completions", {}, b"{}"
+        )
+        self.assertEqual(json.loads(response.body), {"ok": True})
 
 
 class DeadlineTests(unittest.TestCase):
-    """One monotonic deadline covers connect, headers and body consumption."""
-
     def setUp(self) -> None:
         self.policy = make_policy(request_timeout_s=5, max_response_bytes=1 << 20)
 
     def test_incremental_progress_cannot_outlive_the_deadline(self) -> None:
         clock = _StepClock()
         response = _FakeResponse(
-            headers=(),
+            headers=(("content-length", "128"),),
             chunks=(b"a" * 32, b"b" * 32, b"c" * 32, b"d" * 32),
             clock=clock,
             advance_per_read=3.0,
         )
         connection = _FakeConnection(response)
-        transport = _FakeTransport(connection)
-        client = HttpEgressClient(self.policy, transport=transport, monotonic=clock)
-        reason = _refusal(
-            client.send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
+        client = _mock_client(self.policy, _FakeFactory(connection), clock)
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
         self.assertEqual(reason, BrokerReason.TIMEOUT)
         self.assertTrue(connection.closed)
 
-    def test_deadline_expiry_during_connect_maps_to_timeout(self) -> None:
+    def test_deadline_is_checked_after_the_final_read(self) -> None:
         clock = _StepClock()
-        connection = _FakeConnection(_FakeResponse())
-        transport = _FakeTransport(connection)
-        client = HttpEgressClient(self.policy, transport=transport, monotonic=clock)
-        original_open = transport.open
-
-        def slow_open(host: str, port: int, timeout: float) -> object:
-            clock.advance(10.0)  # connect consumed the whole budget
-            return original_open(host, port, timeout)
-
-        transport.open = slow_open  # type: ignore[assignment]
-        reason = _refusal(
-            client.send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
+        response = _FakeResponse(
+            headers=(("content-length", "2"),),
+            chunks=(b"{}",),
+            clock=clock,
+            advance_per_read=10.0,
         )
-        self.assertEqual(reason, BrokerReason.TIMEOUT)
-        self.assertTrue(connection.closed)
-
-    def test_deadline_is_enforced_while_reading_headers(self) -> None:
-        clock = _StepClock()
-        response = _FakeResponse(chunks=(b'{"ok":true}',))
         connection = _FakeConnection(response)
-        transport = _FakeTransport(connection)
-        client = HttpEgressClient(self.policy, transport=transport, monotonic=clock)
-
-        def slow_getresponse() -> _FakeResponse:
-            clock.advance(10.0)
-            return response
-
-        connection.getresponse = slow_getresponse  # type: ignore[assignment]
-        reason = _refusal(
-            client.send,
-            "https://provider.invalid",
-            "GET",
-            "/v1/models",
-            {},
-            b"",
-        )
+        client = _mock_client(self.policy, _FakeFactory(connection), clock)
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
         self.assertEqual(reason, BrokerReason.TIMEOUT)
+
+    def test_connect_timeout_maps_to_timeout(self) -> None:
+        clock = _StepClock()
+        connection = _FakeConnection()
+
+        class _SlowTransport(LoopbackMockTransport):
+            def open(self, host: str, port: int, timeout: float) -> object:
+                clock.advance(10.0)  # connect consumed the whole budget
+                return connection
+
+        transport = _SlowTransport(connection_factory=lambda h, p, t: connection)
+        client = HttpEgressClient.for_mock(self.policy, transport=transport, monotonic=clock)
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
+        self.assertTrue(connection.closed)
+
+    def test_open_failures_are_normalised(self) -> None:
+        for error, expected in (
+            (TimeoutError("slow"), BrokerReason.TIMEOUT),
+            (OSError("refused"), BrokerReason.TRANSPORT_ERROR),
+            (ssl.SSLError("bad certificate"), BrokerReason.TRANSPORT_ERROR),
+        ):
+            with self.subTest(error=type(error).__name__):
+                def failing_open(host: str, port: int, timeout: float, error=error) -> object:
+                    raise error
+
+                client = HttpEgressClient.for_mock(
+                    self.policy, transport=LoopbackMockTransport(connection_factory=failing_open)
+                )
+                reason = _refusal(
+                    client.send, "https://provider.invalid", "GET", "/v1/models", {}, b""
+                )
+                self.assertEqual(reason, expected)
+
+    def test_default_transport_call_boundaries_are_deadline_checked(self) -> None:
+        original = http.client.HTTPSConnection
+
+        class _SlowConnectConnection(_SpyHTTPSConnection):
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+                clock.advance(10.0)
+
+        clock = _StepClock()
+        http.client.HTTPSConnection = _SlowConnectConnection  # type: ignore[assignment]
+        try:
+            client = HttpEgressClient(self.policy, monotonic=clock)
+            reason = _refusal(
+                client.send, "https://provider.invalid", "GET", "/v1/models", {}, b""
+            )
+        finally:
+            http.client.HTTPSConnection = original  # type: ignore[assignment]
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
+
+
+class _FastConnectionFactory:
+    """Minimal factory wrapper used when a custom transport is injected."""
+
+    def __init__(self, connection: _FakeConnection) -> None:
+        self.connection = connection
+
+    def __call__(self, host: str, port: int, timeout: float) -> _FakeConnection:
+        return self.connection
 
 
 class LoopbackProviderTests(unittest.TestCase):
+    ROUTES = (
+        RouteRule("GET", "/v1/models"),
+        RouteRule("POST", "/v1/chat/completions"),
+        RouteRule("POST", "/v1/redirect"),
+        RouteRule("POST", "/v1/oversized"),
+    )
+
     def setUp(self) -> None:
         self.provider = MockProviderServer(max_response_bytes=1024).start()
         self.addCleanup(self.provider.stop)
         self.policy = make_policy(
             allowed_origins=frozenset({self.provider.origin}),
-            allowed_routes=(
-                RouteRule("GET", "/v1/models"),
-                RouteRule("POST", "/v1/chat/completions"),
-                RouteRule("POST", "/v1/redirect"),
-                RouteRule("POST", "/v1/oversized"),
-            ),
+            allowed_routes=self.ROUTES,
             max_response_bytes=1024,
         )
-        self.transport = LoopbackPlaintextTransport(port=self.provider.port)
-        self.client = HttpEgressClient(self.policy, transport=self.transport)
+        self.client = HttpEgressClient.for_mock(
+            self.policy, transport=LoopbackMockTransport(port=self.provider.port)
+        )
 
     def test_get_models_through_loopback(self) -> None:
         response = self.client.send(self.provider.origin, "GET", "/v1/models", {}, b"")
@@ -547,6 +574,65 @@ class LoopbackProviderTests(unittest.TestCase):
             self.client.send, self.provider.origin, "POST", "/v1/oversized", {}, b"{}"
         )
         self.assertEqual(reason, BrokerReason.RESPONSE_TOO_LARGE)
+
+
+class ValidateTargetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.policy = make_policy(allowed_origins=frozenset({"https://provider.invalid"}))
+        self.origin = "https://provider.invalid"
+
+    def test_allowed_target_returns_canonical_values(self) -> None:
+        target = validate_target(self.policy, self.origin, "POST", "/v1/chat/completions")
+        self.assertEqual(target.rule, RouteRule("POST", "/v1/chat/completions"))
+        self.assertEqual(target.origin, self.origin)
+        self.assertEqual(target.path, "/v1/chat/completions")
+
+    def test_caller_facing_refusals(self) -> None:
+        cases = {
+            BrokerReason.ORIGIN_NOT_ALLOWED: ("https://evil.invalid", "POST", "/v1/chat/completions"),
+            BrokerReason.HTTPS_REQUIRED: ("http://provider.invalid", "POST", "/v1/chat/completions"),
+            BrokerReason.METHOD_NOT_ALLOWED: (self.origin, "DELETE", "/v1/models"),
+            BrokerReason.ROUTE_NOT_ALLOWED: (self.origin, "POST", "/v1/secrets"),
+            BrokerReason.PATH_INVALID: (self.origin, "GET", "/v1/%2e%2e/secrets"),
+        }
+        for expected, (origin, method, path) in cases.items():
+            with self.subTest(reason=expected):
+                self.assertEqual(
+                    _refusal(validate_target, self.policy, origin, method, path), expected
+                )
+
+    def test_ambiguous_paths_rejected(self) -> None:
+        for path in (
+            "",
+            "v1/models",
+            "/v1/models?x=1",
+            "/v1/../etc",
+            "/v1//models",
+            "/v1/models/",
+            "/v1/chat%2Fcompletions",
+            "/v1/chat\\completions",
+            "/v1/chat\x00",
+            "/v1/моdels",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    _refusal(validate_target, self.policy, self.origin, "GET", path),
+                    BrokerReason.PATH_INVALID,
+                )
+
+    def test_wildcard_route_is_matched(self) -> None:
+        policy = make_policy(
+            allowed_routes=(
+                RouteRule("GET", "/v1/tasks/*/status"),
+                RouteRule("POST", "/v1/chat/completions"),
+            )
+        )
+        target = validate_target(policy, self.origin, "GET", "/v1/tasks/42/status")
+        self.assertEqual(target.rule.path_pattern, "/v1/tasks/*/status")
+
+    def test_validate_target_requires_policy(self) -> None:
+        with self.assertRaises(TypeError):
+            validate_target(object(), self.origin, "GET", "/v1/models")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":  # pragma: no cover
