@@ -1,7 +1,8 @@
 """Outcome fixtures for the test-runner contract tests.
 
-This module is not discovered as a test module by filename; it is imported by
-``tests/test_runner.py`` so each execution outcome can be exercised directly.
+This module is not named ``test*.py``, so default discovery does not execute
+it as a suite; ``tests/test_runner.py`` imports it to exercise specific
+execution outcomes.
 """
 
 from __future__ import annotations
@@ -38,10 +39,17 @@ class SkippedClass(unittest.TestCase):
         raise AssertionError("must not run")
 
 
-class SubtestSkip(unittest.TestCase):
-    def test_body_runs_with_skipped_subtest(self) -> None:
-        i = 0
-        with self.subTest(i=i):
-            if i == 0:
+class SetupSkip(unittest.TestCase):
+    def setUp(self) -> None:
+        self.skipTest("synthetic setup skip")
+
+    def test_body_never_runs(self) -> None:
+        raise AssertionError("must not run")
+
+
+class SubtestSkipBody(unittest.TestCase):
+    def test_body_runs_with_skipped_subtests(self) -> None:
+        for i in range(2):
+            with self.subTest(i=i):
                 self.skipTest("synthetic subtest skip")
         self.assertTrue(True)

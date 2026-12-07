@@ -6,24 +6,28 @@ Usage:
     python run_tests.py tests/a01        # only the given tests/ subdirectory
     python run_tests.py tests tests/a02  # several subdirectories
 
-Targets are restricted to the repository test tree: the literal ``tests``
-directory or one of its direct children (``tests/<name>``). Anything else --
-absolute paths, files, dotted module names, parent traversal or an empty
-argument -- is rejected with exit code 2, so a typo cannot silently widen or
-empty the selection.
+Targets are restricted to the literal ``tests`` directory or one of its
+canonical direct children (``tests/<name>`` where ``<name>`` is
+``[A-Za-z0-9_]+``). Absolute paths, files, dotted names, ``tests/.`` aliases,
+parent traversal, symlinked trees and empty arguments are rejected with exit
+code 2, so a typo cannot silently widen or empty the selection.
 
 Exit codes:
-    0  at least one test body ran and every selected test passed
+    0  at least one test method body ran and every selected test passed
     1  at least one test failed or errored
     2  invalid target, no tests selected, or no test body actually ran
 
-The runner intentionally depends on nothing outside the standard library.
+Body counting wraps ``unittest.TestCase._callTestMethod``, so it measures real
+method entry rather than result-bookkeeping entries: decorated/class/module
+skips and setup skips count zero, while a body that only skips subtests counts
+once. The runner intentionally depends on nothing outside the standard library.
 Some suites import ``jsonschema``; install the pinned contract dependencies
 first with ``pip install --require-hashes -r requirements-contract.txt``.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import sys
@@ -37,59 +41,42 @@ EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_NO_TESTS = 2
 
-TARGET_PATTERN = re.compile(r"tests(?:/[A-Za-z0-9_.-]+)?")
+_CHILD_TARGET = re.compile(r"tests/([A-Za-z0-9_]+)")
 
 
 class SelectionError(Exception):
     """Raised when a requested target is not a valid test selection."""
 
 
-class OutcomeResult(unittest.TextTestResult):
-    """Count test bodies that reached a real outcome (plain skips do not count)."""
-
-    executed = 0
-
-    def addSuccess(self, test):  # noqa: N802 - unittest API name
-        self.executed += 1
-        super().addSuccess(test)
-
-    def addFailure(self, test, err):  # noqa: N802
-        self.executed += 1
-        super().addFailure(test, err)
-
-    def addError(self, test, err):  # noqa: N802
-        self.executed += 1
-        super().addError(test, err)
-
-    def addExpectedFailure(self, test, err):  # noqa: N802
-        self.executed += 1
-        super().addExpectedFailure(test, err)
-
-    def addUnexpectedSuccess(self, test):  # noqa: N802
-        self.executed += 1
-        super().addUnexpectedSuccess(test)
-
-    def addSkip(self, test, reason):  # noqa: N802
-        # A skipped subtest means the parent test body did run; a decorated
-        # test or a class-level skip never executes a body at all.
-        subtest_type = getattr(unittest.case, "_SubTest", None)
-        if subtest_type is not None and isinstance(test, subtest_type):
-            self.executed += 1
-        super().addSkip(test, reason)
-
-
 def _resolve_target(target: object) -> pathlib.Path:
-    if not isinstance(target, str) or not TARGET_PATTERN.fullmatch(target):
+    tests_root = TESTS.resolve()
+    if target == "tests":
+        if not tests_root.is_dir():
+            raise SelectionError("invalid test target 'tests': directory does not exist")
+        return tests_root
+    match = _CHILD_TARGET.fullmatch(target) if isinstance(target, str) else None
+    if match is None:
         raise SelectionError(
             f"invalid test target {target!r}: expected 'tests' or 'tests/<subdirectory>'"
         )
-    path = (ROOT / target).resolve()
-    tests_root = TESTS.resolve()
-    if path != tests_root and tests_root not in path.parents:
+    name = match.group(1)
+    raw = TESTS / name
+    if raw.is_symlink():
+        raise SelectionError(f"invalid test target {target!r}: symlinked directories are not allowed")
+    path = raw.resolve()
+    if path.parent != tests_root:
         raise SelectionError(f"invalid test target {target!r}: escapes the tests directory")
     if not path.is_dir():
         raise SelectionError(f"invalid test target {target!r}: directory does not exist")
     return path
+
+
+def _assert_tree_without_symlinks(path: pathlib.Path) -> None:
+    for current, dirnames, filenames in os.walk(path, followlinks=False):
+        for name in dirnames + filenames:
+            candidate = os.path.join(current, name)
+            if os.path.islink(candidate):
+                raise SelectionError(f"invalid test tree: symlink {candidate!r} is not allowed")
 
 
 def build_suite(targets: list[str]) -> unittest.TestSuite:
@@ -98,7 +85,13 @@ def build_suite(targets: list[str]) -> unittest.TestSuite:
     suite = unittest.TestSuite()
     for target in targets or ["tests"]:
         path = _resolve_target(target)
-        discovered = loader.discover(str(path), top_level_dir=str(ROOT))
+        _assert_tree_without_symlinks(path)
+        try:
+            discovered = loader.discover(str(path), top_level_dir=str(ROOT))
+        except SystemExit as exc:
+            raise SelectionError(
+                f"cannot import tests under {target!r}: SystemExit({exc.code!r}) during discovery"
+            ) from exc
         if loader.errors:
             raise SelectionError(f"cannot import tests under {target!r}: {loader.errors[0]}")
         if discovered.countTestCases() == 0:
@@ -107,27 +100,50 @@ def build_suite(targets: list[str]) -> unittest.TestSuite:
     return suite
 
 
+_ORIGINAL_CALL_TEST_METHOD = unittest.TestCase._callTestMethod
+_COUNTERS: "list[list[int]]" = []
+_PATCHED = False
+
+
+def _dispatch_call(self, method):  # noqa: ANN001 - unittest hook signature
+    if _COUNTERS:
+        _COUNTERS[-1][0] += 1
+    return _ORIGINAL_CALL_TEST_METHOD(self, method)
+
+
 def run_suite(suite: unittest.TestSuite) -> int:
     """Execute the suite and map the outcome to the documented exit codes."""
-    runner = unittest.TextTestRunner(verbosity=2, resultclass=OutcomeResult)
+    global _PATCHED
+    counter = [0]
+    _COUNTERS.append(counter)
+    if not _PATCHED:
+        unittest.TestCase._callTestMethod = _dispatch_call
+        _PATCHED = True
     try:
-        result = runner.run(suite)
-    except SystemExit as exc:  # a fixture raised SystemExit; unittest only catches Exception
-        print(f"ERROR: test fixture raised SystemExit({exc.code!r}) during execution")
-        return EXIT_FAILURES
+        try:
+            result = unittest.TextTestRunner(verbosity=2).run(suite)
+        except SystemExit:
+            print("ERROR: test fixture raised SystemExit during execution")
+            return EXIT_FAILURES
+    finally:
+        _COUNTERS.pop()
+        if not _COUNTERS:
+            unittest.TestCase._callTestMethod = _ORIGINAL_CALL_TEST_METHOD
+            _PATCHED = False
+    bodies = counter[0]
     print(
         "\nran={} failures={} errors={} skipped={} executed={}".format(
             result.testsRun,
             len(result.failures),
             len(result.errors),
             len(result.skipped),
-            result.executed,
+            bodies,
         )
     )
     if not result.wasSuccessful():
         return EXIT_FAILURES
-    if result.executed == 0:
-        print("ERROR: no test body ran (empty or fully skipped suite)")
+    if bodies == 0:
+        print("ERROR: no test body ran (empty, fully skipped or setup-skipped suite)")
         return EXIT_NO_TESTS
     return EXIT_OK
 
@@ -141,6 +157,9 @@ def main(argv: list[str]) -> int:
     except SelectionError as exc:
         print(f"ERROR: {exc}")
         return EXIT_NO_TESTS
+    except SystemExit:
+        print("ERROR: invalid test selection: SystemExit while selecting tests")
+        return EXIT_NO_TESTS
     except Exception as exc:  # noqa: BLE001 - selection must fail closed on any error
         try:
             detail = repr(exc)
@@ -152,5 +171,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # A suite may import ``run_tests`` to exercise build_suite/run_suite; bind
+    # that import to this very module object so the body-count patch and module
+    # state are not duplicated by a second copy of the runner.
+    sys.modules.setdefault("run_tests", sys.modules[__name__])
     raise SystemExit(main(sys.argv[1:]))
-
