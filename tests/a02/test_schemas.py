@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.schemas import (
     SUPPORTED_SCHEMA_VERSION,
     contract_dir_default,
@@ -162,6 +162,90 @@ class StateRejectTest(unittest.TestCase):
         state["schema_version"] = "1.1.0"
         with expect_reason(IntakeReason.SCHEMA_UNKNOWN_VERSION):
             validate_state(state)
+
+
+class UriFormatTest(unittest.TestCase):
+    """A02-12: RFC 3986 components are validated, not just ``urlsplit`` success."""
+
+    def _task_with_url(self, url: str) -> dict:
+        task = make_task()
+        task["upstream"]["compare_url"] = url
+        return task
+
+    def test_valid_uris_accepted(self) -> None:
+        for url in (
+            contract_fixture_json("task.valid.json")["upstream"]["compare_url"],
+            "https://example.com/a?b=1#c",
+            "https://example.com:443/path",
+            "ssh://git@example.com:22/x",
+            "urn:isbn:0451450523",
+            "mailto:user@example.com",
+            "https://127.0.0.1:8080/x",
+            "https://[2001:db8::1]/x",
+            "https://example.com/%7Euser",
+        ):
+            with self.subTest(url=url):
+                validate_task(self._task_with_url(url))
+
+    def test_malformed_uris_rejected(self) -> None:
+        for url in (
+            "https://example.com:99999/x",
+            "https://example.com:abc/x",
+            "https://example.com:/x",
+            "https://example.com/<x>",
+            "https://example.com/|",
+            "https://example.com/%zz",
+            "https://example.com/%2",
+            "https://example.com/a b",
+            "https://example.com/a\\b",
+            "https://[zz]/x",
+            "https://[2001:db8::1/x",
+            "https:///path",
+            "//example.com/x",
+            "not a uri",
+            "/relative/path",
+            "https://example.com/\u5408\u6210",
+            "https://exa<ml>.com/x",
+            "https://example.com/x#frag ment",
+        ):
+            with self.subTest(url=url):
+                with expect_reason(IntakeReason.SCHEMA_INVALID):
+                    validate_task(self._task_with_url(url))
+
+
+class DiagnosticCanaryTest(unittest.TestCase):
+    """A02-13: diagnostics never interpolate untrusted values."""
+
+    def test_unknown_version_canary_not_interpolated(self) -> None:
+        canary = "CANARY-9a2e11d4"
+        task = make_task()
+        task["schema_version"] = canary
+        error = None
+        try:
+            validate_task(task)
+        except IntakeError as exc:
+            error = exc
+        self.assertIsNotNone(error)
+        self.assertIs(error.reason, IntakeReason.SCHEMA_UNKNOWN_VERSION)
+        self.assertNotIn(canary, str(error))
+        self.assertNotIn(canary, repr(error))
+        self.assertNotIn(canary, error.detail)
+        self.assertNotIn(canary, str(error.as_dict()))
+
+    def test_rejected_value_canary_not_interpolated(self) -> None:
+        canary = "CANARY-5c7d0e18"
+        task = make_task()
+        task["upstream"]["compare_url"] = f"https://example.com/<{canary}>"
+        error = None
+        try:
+            validate_task(task)
+        except IntakeError as exc:
+            error = exc
+        self.assertIsNotNone(error)
+        self.assertIs(error.reason, IntakeReason.SCHEMA_INVALID)
+        self.assertNotIn(canary, str(error))
+        self.assertNotIn(canary, repr(error))
+        self.assertNotIn(canary, error.detail)
 
 
 class ContractLoadingTest(unittest.TestCase):

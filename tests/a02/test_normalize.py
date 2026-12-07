@@ -5,14 +5,13 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 
-from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.normalize import ManualIssueMeta, normalize_manual_issue
 from agent_loop.intake.schemas import validate_task
 from agent_loop.intake.taskid import compute_maintainer_task_id
 
 from .helpers import (
     DEFAULT_SCOPE,
-    MAINTAINER_ACTOR_ID,
     REPO_FULL_NAME,
     REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
@@ -201,6 +200,31 @@ class NormalizeRejectTest(unittest.TestCase):
     def test_declared_path_outside_scope_in_acceptance(self) -> None:
         with expect_reason(IntakeReason.SCOPE_DENIED):
             self._normalize(acceptance=("Verify .github/workflows/ci.yml",))
+
+    def test_declared_path_traversal_inside_scope_rejected(self) -> None:
+        # A path that *starts* with an approved prefix but escapes it must be
+        # rejected by the same validator require_scope uses.
+        for path in (
+            "src/agent_loop/intake/../../scripts/deploy.ps1",
+            "src/agent_loop/intake/../secrets/keys.py",
+            "src/agent_loop/intake/./x.py",
+        ):
+            with self.subTest(path=path):
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    self._normalize(requirements=(f"Touch {path}",))
+
+    def test_path_diagnostics_never_interpolate_canary(self) -> None:
+        canary = "CANARY-1d9c3ab0"
+        error = None
+        try:
+            self._normalize(requirements=(f"Touch src/agent_loop/intake/../{canary}/x.py",))
+        except IntakeError as exc:
+            error = exc
+        self.assertIsNotNone(error)
+        self.assertIs(error.reason, IntakeReason.SCOPE_DENIED)
+        self.assertNotIn(canary, str(error))
+        self.assertNotIn(canary, repr(error))
+        self.assertNotIn(canary, error.detail)
 
     def test_repository_mismatch(self) -> None:
         meta = make_manual_meta(issue=make_issue_metadata(repo_id=1))

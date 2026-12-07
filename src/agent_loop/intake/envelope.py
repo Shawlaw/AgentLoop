@@ -8,11 +8,17 @@ display-only text that must never influence authorization, scope or commands.
 The parser therefore refuses rather than repairs:
 
 * bodies above 64 KiB, non UTF-8 bytes and a UTF-8 BOM;
-* zero, several or out-of-order markers, alternative marker spellings and
-  marker versions other than ``v1``;
-* zero, several or non-``json`` fences, stray text inside the envelope and
-  trailing content after the closing fence;
+* zero, several or out-of-order markers, *any* alternative marker spelling
+  (spacing, case, extra version syntax) and marker versions other than ``v1``,
+  even when a valid envelope also exists in the display text;
+* zero, several or non-canonical fences (the block must open with exactly
+  ```` ```json ```` and close with exactly ```` ``` ```` at column 0), stray
+  text inside the envelope and trailing content after the closing fence;
 * empty fenced blocks and JSON payloads that do not decode to an object.
+
+Diagnostics never interpolate untrusted marker text: an unknown version is
+reported with a fixed identifier so a canary placed in the marker cannot reach
+an exception string, repr or audit record.
 
 The returned :class:`ParsedEnvelope` records the SHA-256 of the *raw body
 bytes*; that digest (not the display text) is what authorization binds.
@@ -44,13 +50,15 @@ MAX_BODY_BYTES: Final[int] = 65_536
 
 _UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
 
-# Marker scanners are deliberately permissive: they exist to *detect* variants
-# (spacing, version, case) so the parser can reject them explicitly instead of
-# silently ignoring an additional envelope hidden in the display text.
-_OPEN_MARKER_RE = re.compile(r"<!--\s*issue-task\s*:\s*([^\s<>]+)\s*-->")
-_CLOSE_MARKER_RE = re.compile(r"<!--\s*/\s*issue-task(?:\s*:\s*[^\s<>]+)?\s*-->")
+# Candidate scanner is deliberately permissive and case-insensitive: it exists
+# to *detect* variants (spacing, case, version) so the parser can reject them
+# explicitly instead of silently treating a second envelope as display text.
+_MARKER_CANDIDATE_RE = re.compile(
+    r"<!--\s*(/?)\s*issue-task(?:\s*:\s*([^\s<>]+))?\s*-->",
+    re.IGNORECASE,
+)
 
-_FENCE_OPEN_CHARS: Final[str] = "```"
+_FENCE_OPEN: Final[str] = "```json"
 _FENCE_CLOSE: Final[str] = "```"
 
 
@@ -77,7 +85,7 @@ def _split_lines(region: str) -> list[str]:
 
 
 def _extract_payload_text(region: str) -> str:
-    """Return the JSON text inside the single fenced block of ``region``."""
+    """Return the JSON text inside the single canonical fenced block."""
 
     lines = _split_lines(region)
     index = 0
@@ -87,24 +95,25 @@ def _extract_payload_text(region: str) -> str:
         raise IntakeError(IntakeReason.FENCE_INVALID, "empty_payload")
 
     opening = lines[index].rstrip()
-    if not opening.startswith(_FENCE_OPEN_CHARS):
+    if not opening.startswith("```"):
         raise IntakeError(IntakeReason.FENCE_INVALID, "fence_missing")
-    language = opening[len(_FENCE_OPEN_CHARS):].strip()
-    if language.lower() != "json":
-        raise IntakeError(IntakeReason.FENCE_INVALID, "fence_language")
+    if opening != _FENCE_OPEN:
+        # Rejects "```JSON", "``` json", "```json extra", "```js", ...
+        raise IntakeError(IntakeReason.FENCE_INVALID, "fence_marker_form")
 
     content: list[str] = []
     closing_index: int | None = None
     for position in range(index + 1, len(lines)):
-        candidate = lines[position].strip()
-        if candidate.startswith(_FENCE_CLOSE):
-            if candidate != _FENCE_CLOSE:
-                # ``\`\`\`json`` or ``\`\`\`python`` inside the block means a
-                # second/nested fence: always a rejection, never a guess.
+        raw = lines[position]
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            if raw.rstrip() != _FENCE_CLOSE:
+                # A second/nested fence, an indented closing fence or a
+                # language suffix on the closing fence: always a rejection.
                 raise IntakeError(IntakeReason.FENCE_INVALID, "fence_marker_form")
             closing_index = position
             break
-        content.append(lines[position])
+        content.append(raw)
     if closing_index is None:
         raise IntakeError(IntakeReason.FENCE_INVALID, "fence_unterminated")
 
@@ -118,6 +127,32 @@ def _extract_payload_text(region: str) -> str:
     return payload_text
 
 
+def _scan_markers(text: str) -> tuple[list[re.Match[str]], list[re.Match[str]]]:
+    """Reject every non-canonical marker, then split canonical opens/closes.
+
+    A case or spacing variant anywhere in the body is an ``ENVELOPE_INVALID``
+    rejection even when a well-formed envelope is also present: otherwise the
+    variant would be silently demoted to display text.
+    """
+
+    openings: list[re.Match[str]] = []
+    closings: list[re.Match[str]] = []
+    for candidate in _MARKER_CANDIDATE_RE.finditer(text):
+        spelling = candidate.group(0)
+        is_close = candidate.group(1) == "/"
+        if spelling not in {OPEN_MARKER, CLOSE_MARKER}:
+            if not is_close and candidate.group(2) is not None and candidate.group(2).lower() != "v1":
+                # Unknown envelope version (the version value itself is never
+                # interpolated into the diagnostic).
+                raise IntakeError(IntakeReason.SCHEMA_UNKNOWN_VERSION, "envelope_version")
+            raise IntakeError(IntakeReason.ENVELOPE_INVALID, "marker_spelling")
+        if is_close:
+            closings.append(candidate)
+        else:
+            openings.append(candidate)
+    return openings, closings
+
+
 def parse_issue_body(body: bytes | bytearray | memoryview) -> ParsedEnvelope:
     """Parse the single v1 envelope of an Issue body.
 
@@ -129,7 +164,7 @@ def parse_issue_body(body: bytes | bytearray | memoryview) -> ParsedEnvelope:
         raise TypeError("Issue body must be raw bytes")
     raw = bytes(body)
     if len(raw) > MAX_BODY_BYTES:
-        raise IntakeError(IntakeReason.BODY_TOO_LARGE, f"bytes_{len(raw)}")
+        raise IntakeError(IntakeReason.BODY_TOO_LARGE, "body_byte_limit")
     if raw.startswith(_UTF8_BOM):
         raise IntakeError(IntakeReason.BODY_BOM, "utf8_bom")
     try:
@@ -137,26 +172,17 @@ def parse_issue_body(body: bytes | bytearray | memoryview) -> ParsedEnvelope:
     except UnicodeDecodeError:
         raise IntakeError(IntakeReason.BODY_NOT_UTF8, "utf8_decode") from None
 
-    openings = list(_OPEN_MARKER_RE.finditer(text))
+    openings, closings = _scan_markers(text)
     if not openings:
         raise IntakeError(IntakeReason.ENVELOPE_MISSING, "open_marker")
     if len(openings) > 1:
         raise IntakeError(IntakeReason.ENVELOPE_DUPLICATE, "open_marker")
-    opening = openings[0]
-    version = opening.group(1)
-    if version != "v1":
-        raise IntakeError(IntakeReason.SCHEMA_UNKNOWN_VERSION, f"envelope_{version}")
-    if opening.group(0) != OPEN_MARKER:
-        raise IntakeError(IntakeReason.ENVELOPE_INVALID, "open_marker_form")
-
-    closings = list(_CLOSE_MARKER_RE.finditer(text))
     if not closings:
         raise IntakeError(IntakeReason.ENVELOPE_MISSING, "close_marker")
     if len(closings) > 1:
         raise IntakeError(IntakeReason.ENVELOPE_DUPLICATE, "close_marker")
+    opening = openings[0]
     closing = closings[0]
-    if closing.group(0) != CLOSE_MARKER:
-        raise IntakeError(IntakeReason.ENVELOPE_INVALID, "close_marker_form")
     if closing.start() < opening.end():
         raise IntakeError(IntakeReason.ENVELOPE_ORDER, "close_before_open")
 

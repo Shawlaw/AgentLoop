@@ -2,12 +2,17 @@
   "task_id": "task-7bff6c3e01aa1cc1bb892b6a1ef6cfd5bf76296aa684b134fc8ff69891d43f49",
   "source_repo_id": 5555,
   "workflow_id": 101,
+  "workflow_path": ".github/workflows/scan.yml",
+  "workflow_ref": "refs/heads/main",
   "source_sha": "cccccccccccccccccccccccccccccccccccccccc",
   "run_id": 314159,
   "run_attempt": 2,
   "event": "workflow_dispatch",
+  "actor_id": 7777,
+  "app_id": 202,
   "target_repo_id": 4242,
   "target_repository": "Example/Camera",
+  "target_issue_number": 7,
   "body": "Synthetic scanner payload body\n",
   "recorded_at": "2026-12-07T01:02:03Z"
 }

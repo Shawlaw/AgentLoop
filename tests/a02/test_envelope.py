@@ -10,7 +10,7 @@ from agent_loop.intake.envelope import (
     OPEN_MARKER,
     parse_issue_body,
 )
-from agent_loop.intake.errors import IntakeReason
+from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.strictjson import sha256_hex
 
 from .helpers import expect_reason, fixture_bytes, make_envelope_body
@@ -187,6 +187,111 @@ class EnvelopeRejectTest(unittest.TestCase):
     def test_non_bytes_body(self) -> None:
         with self.assertRaises(TypeError):
             parse_issue_body("not bytes")  # type: ignore[arg-type]
+
+
+class MarkerVariantTest(unittest.TestCase):
+    """A02-10: any marker variant is a rejection, even next to a valid envelope."""
+
+    def test_case_variant_alongside_valid_envelope_rejected(self) -> None:
+        body = make_envelope_body(PAYLOAD, after="\nquoted: <!-- ISSUE-TASK:V1 -->")
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            parse_issue_body(body)
+
+    def test_case_variant_close_alongside_valid_envelope_rejected(self) -> None:
+        body = make_envelope_body(PAYLOAD, after="\nquoted: <!-- /ISSUE-TASK -->")
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            parse_issue_body(body)
+
+    def test_case_variant_alone_rejected(self) -> None:
+        body = (
+            "<!-- ISSUE-TASK:V1 -->\n```json\n{}\n```\n<!-- /ISSUE-TASK -->"
+        ).encode("utf-8")
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            parse_issue_body(body)
+
+    def test_spacing_variant_close_rejected(self) -> None:
+        body = (OPEN_MARKER + '\n```json\n{}\n```\n<!--/issue-task-->').encode("utf-8")
+        with expect_reason(IntakeReason.ENVELOPE_INVALID):
+            parse_issue_body(body)
+
+    def test_two_open_markers_one_close_isolated(self) -> None:
+        # Isolates the duplicate-opening guard: with only one closing marker the
+        # close guard cannot be the reason for rejection.
+        body = (
+            OPEN_MARKER
+            + "\n"
+            + OPEN_MARKER
+            + '\n```json\n{}\n```\n'
+            + CLOSE_MARKER
+        ).encode("utf-8")
+        with expect_reason(IntakeReason.ENVELOPE_DUPLICATE):
+            parse_issue_body(body)
+
+    def test_one_open_marker_two_closes_isolated(self) -> None:
+        # Isolates the duplicate-closing guard: with one opening marker the open
+        # guard cannot be the reason for rejection.
+        body = (
+            OPEN_MARKER
+            + '\n```json\n{}\n```\n'
+            + CLOSE_MARKER
+            + "\n"
+            + CLOSE_MARKER
+        ).encode("utf-8")
+        with expect_reason(IntakeReason.ENVELOPE_DUPLICATE):
+            parse_issue_body(body)
+
+    def test_unknown_version_canary_not_interpolated(self) -> None:
+        canary = "CANARY-4f19b7c2"
+        body = make_envelope_body(PAYLOAD, open_marker=f"<!-- issue-task:{canary} -->")
+        error = None
+        try:
+            parse_issue_body(body)
+        except IntakeError as exc:
+            error = exc
+        self.assertIsNotNone(error)
+        self.assertIs(error.reason, IntakeReason.SCHEMA_UNKNOWN_VERSION)
+        self.assertNotIn(canary, str(error))
+        self.assertNotIn(canary, repr(error))
+        self.assertNotIn(canary, error.detail)
+        self.assertNotIn(canary, str(error.as_dict()))
+
+
+class StrictFenceTest(unittest.TestCase):
+    """A02-10: the fence spelling is exactly ```` ```json ````."""
+
+    def _body(self, opening: str) -> bytes:
+        return (
+            OPEN_MARKER + "\n" + opening + '\n{"a": 1}\n```\n' + CLOSE_MARKER
+        ).encode("utf-8")
+
+    def test_uppercase_language_rejected(self) -> None:
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(self._body("```JSON"))
+
+    def test_space_after_fence_rejected(self) -> None:
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(self._body("``` json"))
+
+    def test_extra_language_text_rejected(self) -> None:
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(self._body("```json extra"))
+
+    def test_language_suffix_rejected(self) -> None:
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(self._body("```jsonc"))
+
+    def test_bare_fence_rejected(self) -> None:
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(self._body("```"))
+
+    def test_indented_closing_fence_rejected(self) -> None:
+        body = (OPEN_MARKER + '\n```json\n{"a": 1}\n  ```\n' + CLOSE_MARKER).encode("utf-8")
+        with expect_reason(IntakeReason.FENCE_INVALID):
+            parse_issue_body(body)
+
+    def test_trailing_whitespace_after_fence_allowed(self) -> None:
+        body = (OPEN_MARKER + '\n```json   \n{"a": 1}\n```   \n' + CLOSE_MARKER).encode("utf-8")
+        self.assertEqual(parse_issue_body(body).payload, {"a": 1})
 
 
 if __name__ == "__main__":  # pragma: no cover

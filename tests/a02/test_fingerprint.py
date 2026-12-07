@@ -347,12 +347,104 @@ class KnownPrefixTest(unittest.TestCase):
             read,
             edits=(
                 read.edits[0],
-                EditRecord(edit_id="edit-forged", edited_at=read.edits[1].edited_at),
+                EditRecord(
+                    edit_id="edit-forged", edited_at=read.edits[1].edited_at, deleted=False
+                ),
             ),
         )
         expected = expectation_for(rewritten, known_prefix=("edit-1", "edit-2"))
         with expect_reason(IntakeReason.HISTORY_DRIFT):
             read_consensus(ScriptedReader([rewritten, rewritten]), expected)
+
+
+class MutableBufferReader:
+    """Reader that reuses one list buffer and mutates it during the second read.
+
+    The first observation is internally valid and the second one is valid too,
+    but a lazy comparison (key captured after the second call) would see the
+    same mutated buffer twice and wrongly accept the drift.
+    """
+
+    def __init__(self, base: IssueHistoryRead) -> None:
+        self._base = base
+        self._edits = list(base.edits)
+        self._pages = list(base.pages)
+        self.calls = 0
+
+    def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead:
+        self.calls += 1
+        if self.calls == 2:
+            self._pages[-1] = replace(
+                self._pages[-1], end_cursor="cursor-after-mutation"
+            )
+        return replace(self._base, edits=self._edits, pages=self._pages)
+
+
+class MutableBufferTest(unittest.TestCase):
+    """A02-07: the first read must be snapshotted before the second call."""
+
+    def test_reused_buffer_mutation_rejected(self) -> None:
+        base = make_edited_read(2)
+        reader = MutableBufferReader(base)
+        with expect_reason(IntakeReason.HISTORY_DRIFT):
+            read_consensus(reader, expectation_for(base), max_attempts=1)
+        self.assertEqual(reader.calls, 2)
+
+    def test_stable_buffer_still_accepted(self) -> None:
+        base = make_edited_read(2)
+        reader = ScriptedReader([base, base])
+        fingerprint = read_consensus(reader, expectation_for(base))
+        self.assertEqual(fingerprint.edit_ids, ("edit-1", "edit-2"))
+
+    def test_edit_record_requires_deletion_evidence(self) -> None:
+        class LazyReader:
+            def __init__(self, base: IssueHistoryRead) -> None:
+                self._base = base
+
+            def read(self, repo_full_name: str, issue_number: int) -> IssueHistoryRead:
+                # A reader that omits the deletion flag must not be able to
+                # rely on a "not deleted" default.
+                EditRecord(edit_id="edit-1", edited_at=timestamp(0.0))  # type: ignore[call-arg]
+                return self._base
+
+        base = make_edited_read(1)
+        with expect_reason(IntakeReason.EDIT_HISTORY_UNAVAILABLE):
+            read_consensus(LazyReader(base), expectation_for(base), max_attempts=1)
+
+
+class PaginationStrictnessTest(unittest.TestCase):
+    """A02-08: explicit flags, deviating cursors and page metadata are mandatory."""
+
+    def _reject(self, read: IssueHistoryRead) -> None:
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            read_consensus(ScriptedReader([read, read]), expectation_for(read))
+
+    def test_missing_has_next_page_flag_rejected(self) -> None:
+        read = make_edited_read(2)
+        page = read.pages[0]
+        broken = replace(read, pages=(replace(page, has_next_page=None),))  # type: ignore[arg-type]
+        self._reject(broken)
+
+    def test_missing_page_counts_rejected(self) -> None:
+        read = make_edited_read(2)
+        page = read.pages[0]
+        for field in ("edit_count", "total_count"):
+            with self.subTest(field=field):
+                self._reject(replace(read, pages=(replace(page, **{field: None}),)))
+
+    def test_repeated_continuation_cursor_rejected(self) -> None:
+        read = make_edited_read(4, page_count=4)
+        pages = list(read.pages)
+        pages[2] = replace(pages[2], end_cursor="cursor-1")
+        pages[3] = replace(pages[3], start_cursor="cursor-1")
+        self._reject(replace(read, pages=tuple(pages)))
+
+    def test_stalled_continuation_cursor_rejected(self) -> None:
+        read = make_edited_read(3, page_count=3)
+        pages = list(read.pages)
+        pages[1] = replace(pages[1], end_cursor=pages[1].start_cursor)
+        pages[2] = replace(pages[2], start_cursor=pages[1].start_cursor)
+        self._reject(replace(read, pages=tuple(pages)))
 
 
 class TimestampHelperTest(unittest.TestCase):

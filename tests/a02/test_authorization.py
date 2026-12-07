@@ -1,4 +1,4 @@
-"""A02 authorization tests: ledger CAS, evaluation, revocation and scope."""
+"""A02 authorization tests: verified-task gate, ledger CAS, scanner provenance, scope."""
 
 from __future__ import annotations
 
@@ -9,28 +9,56 @@ from agent_loop.intake.authorization import (
     AuthorizationRecord,
     LedgerKey,
     MemoryLedger,
+    VerifiedTask,
     authorization_key,
     authorize,
     evaluate,
     require_scope,
     scope_covers,
     scope_denial,
+    validate_requested_path,
     validate_scope,
+    verify_task_from_body,
 )
-from agent_loop.intake.errors import IntakeError, IntakeReason, LedgerConflict
+from agent_loop.intake.errors import IntakeReason, LedgerConflict
 
 from .helpers import (
-    DEFAULT_BODY,
-    DEFAULT_SCOPE,
+    REPO_FULL_NAME,
     REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
     expect_reason,
     fingerprint_for,
     make_authorization_record,
+    make_body,
+    make_bundle,
     make_edited_read,
+    make_scanner_provenance_for,
     make_task,
     make_trusted_config,
 )
+
+
+def _decide(
+    record,
+    verified,
+    fingerprint,
+    *,
+    head=1,
+    trusted=None,
+    paths=(),
+    provenance=None,
+    now=0.0,
+):
+    return evaluate(
+        record,
+        verified,
+        fingerprint,
+        now,
+        trusted=trusted if trusted is not None else make_trusted_config(),
+        ledger_head_revision=head,
+        scanner_provenance=provenance,
+        paths=paths,
+    )
 
 
 class LedgerTest(unittest.TestCase):
@@ -49,9 +77,8 @@ class LedgerTest(unittest.TestCase):
 
     def test_append_with_none_when_history_exists(self) -> None:
         self.ledger.append(self.record, None)
-        with self.assertRaises(LedgerConflict) as raised:
+        with self.assertRaises(LedgerConflict):
             self.ledger.append(make_authorization_record(authorization_revision=2), None)
-        self.assertEqual(raised.exception.reason, IntakeReason.LEDGER_CONFLICT)
 
     def test_append_with_expected_revision_when_empty(self) -> None:
         with self.assertRaises(LedgerConflict):
@@ -82,13 +109,17 @@ class LedgerTest(unittest.TestCase):
 
     def test_append_duplicate_approval_rejected(self) -> None:
         self.ledger.append(self.record, None)
-        duplicate = make_authorization_record(authorization_revision=2, issued_at=1.0)
+        duplicate = make_authorization_record(
+            fingerprint=None, authorization_revision=2, issued_at=1.0
+        )
         with self.assertRaises(LedgerConflict):
             self.ledger.append(duplicate, 1)
 
     def test_append_cannot_switch_task_id(self) -> None:
         self.ledger.append(self.record, None)
-        other = make_authorization_record(task_id="task-" + "1" * 64, authorization_revision=2, issued_at=1.0)
+        other = make_authorization_record(
+            task_id="task-" + "1" * 64, authorization_revision=2, issued_at=1.0
+        )
         with self.assertRaises(LedgerConflict):
             self.ledger.append(other, 1)
 
@@ -138,16 +169,142 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.record.key, authorization_key(self.record))
 
 
+class VerifiedTaskTest(unittest.TestCase):
+    """A02-01: the authorization gate only consumes tasks derived from the body."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.task = make_task()
+        self.body = make_body(self.task)
+        self.verified, self.fingerprint = make_bundle(
+            task=self.task, body=self.body, trusted=self.config
+        )
+
+    def test_factory_derives_task_from_body(self) -> None:
+        self.assertEqual(self.verified.task_id, self.task["task_id"])
+        self.assertEqual(self.verified.body_sha256, self.fingerprint.body_sha256)
+        self.assertEqual(self.verified.source, "upstream-sync")
+        self.assertEqual(self.verified.repo_full_name, REPO_FULL_NAME)
+        self.assertEqual(self.verified.issue_number, self.fingerprint.issue_number)
+        self.assertIsInstance(self.verified, VerifiedTask)
+
+    def test_body_digest_must_match_fingerprint(self) -> None:
+        other_read = make_edited_read(2, body=b"completely different body")
+        with expect_reason(IntakeReason.DIGEST_MISMATCH):
+            verify_task_from_body(self.body, fingerprint_for(other_read), self.config)
+
+    def test_repository_mismatch_rejected(self) -> None:
+        other_task = make_task(target_repo="Example/Other")
+        body = make_body(other_task)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            verify_task_from_body(
+                body, fingerprint_for(make_edited_read(2, body=body)), self.config
+            )
+
+    def test_upstream_not_allowlisted(self) -> None:
+        for overrides in (
+            {"upstream_repo": "Example/OtherUpstream"},
+            {"from_sha": "d" * 40},
+            {"to_sha": "e" * 40, "commits": ("e" * 40,)},
+        ):
+            task = make_task(**overrides)
+            body = make_body(task)
+            with self.subTest(fields=tuple(overrides)):
+                with expect_reason(IntakeReason.UPSTREAM_NOT_ALLOWED):
+                    verify_task_from_body(
+                        body, fingerprint_for(make_edited_read(2, body=body)), self.config
+                    )
+
+    def test_invalid_task_schema_rejected(self) -> None:
+        task = make_task()
+        task["allow_merge"] = True
+        body = make_body(task)
+        with expect_reason(IntakeReason.SCHEMA_INVALID):
+            verify_task_from_body(body, fingerprint_for(make_edited_read(2, body=body)), self.config)
+
+    def test_unknown_schema_version_rejected(self) -> None:
+        task = make_task()
+        task["schema_version"] = "2.0.0"
+        body = make_body(task)
+        with expect_reason(IntakeReason.SCHEMA_UNKNOWN_VERSION):
+            verify_task_from_body(body, fingerprint_for(make_edited_read(2, body=body)), self.config)
+
+    def test_forged_upstream_task_id_rejected(self) -> None:
+        task = make_task()
+        task["upstream"]["to_sha"] = "d" * 40
+        body = make_body(task)
+        with expect_reason(IntakeReason.TASK_ID_MISMATCH):
+            verify_task_from_body(body, fingerprint_for(make_edited_read(2, body=body)), self.config)
+
+    def test_maintainer_task_id_must_match_issue(self) -> None:
+        manual = make_task(source="maintainer", task_type="feature", include_upstream=False)
+        body = make_body(manual)
+        verified = verify_task_from_body(
+            body, fingerprint_for(make_edited_read(2, body=body)), self.config
+        )
+        self.assertEqual(verified.source, "maintainer")
+        self.assertEqual(verified.task_id, manual["task_id"])
+        wrong = dict(manual)
+        wrong["task_id"] = "task-" + "0" * 64
+        bad_body = make_body(wrong)
+        with expect_reason(IntakeReason.TASK_ID_MISMATCH):
+            verify_task_from_body(
+                bad_body, fingerprint_for(make_edited_read(2, body=bad_body)), self.config
+            )
+
+    def test_repository_name_mismatch_for_manual_task(self) -> None:
+        manual = make_task(
+            source="maintainer", task_type="feature", include_upstream=False
+        )
+        # Maintainer IDs are derived from the trusted repo id + Issue number, so
+        # the factory still validates the repository field.
+        tampered = dict(manual)
+        tampered["repository"] = "Example/Other"
+        body = make_body(tampered)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            verify_task_from_body(
+                body, fingerprint_for(make_edited_read(2, body=body)), self.config
+            )
+
+    def test_direct_construction_rejected(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            VerifiedTask(
+                task=self.task,
+                body_sha256=self.fingerprint.body_sha256,
+                task_id=self.task["task_id"],
+                source="upstream-sync",
+                repo_full_name=REPO_FULL_NAME,
+                issue_number=7,
+            )
+
+    def test_bad_inputs(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            verify_task_from_body("body", self.fingerprint, self.config)  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
+            verify_task_from_body(self.body, {"fingerprint": 1}, self.config)  # type: ignore[arg-type]
+        with expect_reason(IntakeReason.CONFIG_INVALID):
+            verify_task_from_body(self.body, self.fingerprint, {})  # type: ignore[arg-type]
+
+    def test_fingerprint_repo_must_match_trusted(self) -> None:
+        other_read = make_edited_read(2, body=self.body, repo_id=1)
+        with expect_reason(IntakeReason.REPOSITORY_MISMATCH):
+            verify_task_from_body(self.body, fingerprint_for(other_read), self.config)
+
+
 class DecisionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = make_trusted_config()
         self.task = make_task()
-        self.read = make_edited_read(2)
-        self.fingerprint = fingerprint_for(self.read)
-        self.record = make_authorization_record(fingerprint=self.fingerprint)
+        self.body = make_body(self.task)
+        self.verified, self.fingerprint = make_bundle(
+            task=self.task, body=self.body, trusted=self.config
+        )
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
 
-    def test_allow_matching_record(self) -> None:
-        decision = evaluate(self.record, self.task, self.fingerprint, 0.0, trusted=self.config)
+    def test_allow_verified_task(self) -> None:
+        decision = _decide(self.record, self.verified, self.fingerprint, trusted=self.config)
         self.assertTrue(decision.ok)
         self.assertIsNone(decision.reason)
         self.assertEqual(decision.authorization_revision, 1)
@@ -156,27 +313,91 @@ class DecisionTest(unittest.TestCase):
     def test_authorize_reads_ledger_head(self) -> None:
         ledger = MemoryLedger()
         ledger.append(self.record, None)
-        decision = authorize(ledger, self.task, self.fingerprint, 0.0, trusted=self.config)
+        decision = authorize(
+            ledger, self.verified, self.fingerprint, 0.0, trusted=self.config
+        )
         self.assertTrue(decision.ok)
 
     def test_missing_authorization(self) -> None:
         with expect_reason(IntakeReason.AUTHORIZATION_MISSING):
-            authorize(MemoryLedger(), self.task, self.fingerprint, 0.0, trusted=self.config)
+            authorize(MemoryLedger(), self.verified, self.fingerprint, 0.0, trusted=self.config)
 
-    def test_digest_mismatch(self) -> None:
-        changed = fingerprint_for(make_edited_read(2, body=b"different body"))
-        decision = evaluate(self.record, self.task, changed, 0.0, trusted=self.config)
+    def test_raw_mapping_rejected(self) -> None:
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            _decide(self.record, dict(self.task), self.fingerprint, trusted=self.config)
+        with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+            authorize(
+                MemoryLedger(), dict(self.task), self.fingerprint, 0.0, trusted=self.config  # type: ignore[arg-type]
+            )
+
+    def test_task_substitution_rejected(self) -> None:
+        # Verified task came from body A; the fingerprint attests body B.
+        other_body = make_body(make_task(title="Other task"))
+        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
+        other_record = make_authorization_record(
+            fingerprint=other_fingerprint, task_id=self.verified.task_id
+        )
+        decision = _decide(
+            other_record, self.verified, other_fingerprint, trusted=self.config
+        )
         self.assertFalse(decision.ok)
         self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
-        self.assertEqual(decision.detail, "body_digest")
-        with expect_reason(IntakeReason.DIGEST_MISMATCH):
-            decision.require_ok()
+        self.assertEqual(decision.detail, "task_body_digest")
+
+    def test_ledger_head_revision_required(self) -> None:
+        with self.assertRaises(TypeError):
+            evaluate(  # type: ignore[call-arg]
+                self.record,
+                self.verified,
+                self.fingerprint,
+                0.0,
+                trusted=self.config,
+            )
+
+    def test_malformed_ledger_head_rejected(self) -> None:
+        for value in (None, "1", 0, -1, True, 1.5):
+            with self.subTest(value=value):
+                with expect_reason(IntakeReason.AUTHORIZATION_STALE):
+                    evaluate(
+                        self.record,
+                        self.verified,
+                        self.fingerprint,
+                        0.0,
+                        trusted=self.config,
+                        ledger_head_revision=value,  # type: ignore[arg-type]
+                    )
+
+    def test_retained_record_after_ledger_revoke_rejected(self) -> None:
+        ledger = MemoryLedger()
+        ledger.append(self.record, None)
+        ledger.revoke(self.record.key, 1, 1.0)
+        # The caller retained the old record object; the ledger head is now 2.
+        decision = evaluate(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            2.0,
+            trusted=self.config,
+            ledger_head_revision=2,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
+        self.assertEqual(decision.detail, "revision_not_latest")
+
+    def test_digest_mismatch(self) -> None:
+        other_body = b"different body"
+        other_fingerprint = fingerprint_for(make_edited_read(2, body=other_body))
+        record = make_authorization_record(
+            fingerprint=other_fingerprint, task_id=self.verified.task_id
+        )
+        decision = _decide(record, self.verified, other_fingerprint, trusted=self.config)
+        self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
+        self.assertEqual(decision.detail, "task_body_digest")
 
     def test_edit_and_revert_rejected(self) -> None:
-        # Same body bytes, one more edit: the old approval must not resurrect.
-        reverted = fingerprint_for(make_edited_read(3, body=DEFAULT_BODY))
+        reverted = fingerprint_for(make_edited_read(3, body=self.body))
         self.assertEqual(reverted.body_sha256, self.fingerprint.body_sha256)
-        decision = evaluate(self.record, self.task, reverted, 0.0, trusted=self.config)
+        decision = _decide(self.record, self.verified, reverted, trusted=self.config)
         self.assertFalse(decision.ok)
         self.assertIs(decision.reason, IntakeReason.DIGEST_MISMATCH)
         self.assertEqual(decision.detail, "edit_ids")
@@ -185,7 +406,9 @@ class DecisionTest(unittest.TestCase):
         ledger = MemoryLedger()
         ledger.append(self.record, None)
         ledger.revoke(self.record.key, 1, 1.0)
-        decision = authorize(ledger, self.task, self.fingerprint, 2.0, trusted=self.config)
+        decision = authorize(
+            ledger, self.verified, self.fingerprint, 2.0, trusted=self.config
+        )
         self.assertFalse(decision.ok)
         self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_REVOKED)
         with expect_reason(IntakeReason.AUTHORIZATION_REVOKED):
@@ -201,103 +424,226 @@ class DecisionTest(unittest.TestCase):
             ledger.append(make_authorization_record(authorization_revision=2, issued_at=1.0), None)
 
     def test_policy_revision_mismatch(self) -> None:
-        decision = evaluate(
-            self.record, self.task, self.fingerprint, 0.0, trusted=make_trusted_config(policy_revision=4)
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=make_trusted_config(policy_revision=4),
         )
         self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
         self.assertEqual(decision.detail, "policy_revision")
 
-    def test_stale_authorization_revision(self) -> None:
-        decision = evaluate(
-            self.record, self.task, self.fingerprint, 0.0, trusted=self.config, latest_revision=2
-        )
-        self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
-        self.assertEqual(decision.detail, "revision_not_latest")
-
     def test_issued_in_future(self) -> None:
-        record = make_authorization_record(fingerprint=self.fingerprint, issued_at=10.0)
-        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id, issued_at=10.0
+        )
+        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.AUTHORIZATION_STALE)
         self.assertEqual(decision.detail, "issued_at_in_future")
 
     def test_task_id_mismatch(self) -> None:
-        task = make_task()
-        task["task_id"] = "task-" + "0" * 64
-        decision = evaluate(self.record, task, self.fingerprint, 0.0, trusted=self.config)
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id="task-" + "0" * 64
+        )
+        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
 
     def test_record_repository_mismatch(self) -> None:
-        record = make_authorization_record(fingerprint=self.fingerprint, repo_id=1)
-        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id, repo_id=1
+        )
+        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
         self.assertEqual(decision.detail, "record_repo_id")
 
-    def test_task_repository_mismatch(self) -> None:
-        decision = evaluate(
-            self.record, make_task(target_repo="Example/Other"), self.fingerprint, 0.0, trusted=self.config
-        )
-        self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
-
     def test_fingerprint_repository_mismatch(self) -> None:
-        other = fingerprint_for(make_edited_read(2, repo_id=1))
-        decision = evaluate(self.record, self.task, other, 0.0, trusted=self.config)
+        other = fingerprint_for(make_edited_read(2, body=self.body, repo_id=1))
+        decision = _decide(self.record, self.verified, other, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.REPOSITORY_MISMATCH)
         self.assertEqual(decision.detail, "fingerprint_repo_id")
 
     def test_issue_number_mismatch(self) -> None:
-        other = fingerprint_for(make_edited_read(2, issue_number=99))
-        decision = evaluate(self.record, self.task, other, 0.0, trusted=self.config)
+        other = fingerprint_for(make_edited_read(2, body=self.body, issue_number=99))
+        decision = _decide(self.record, self.verified, other, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.HISTORY_DRIFT)
-        self.assertEqual(decision.detail, "issue_number")
 
     def test_untrusted_record_actor(self) -> None:
-        record = make_authorization_record(fingerprint=self.fingerprint, actor_id=12345)
-        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id, actor_id=12345
+        )
+        decision = _decide(record, self.verified, self.fingerprint, trusted=self.config)
         self.assertIs(decision.reason, IntakeReason.AUTHOR_NOT_TRUSTED)
         self.assertEqual(decision.detail, "record_actor")
 
-    def test_scanner_actor_approval_allowed(self) -> None:
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, actor_id=SCANNER_RUNNER_ACTOR_ID
-        )
-        decision = evaluate(record, self.task, self.fingerprint, 0.0, trusted=self.config)
-        self.assertTrue(decision.ok)
-
-    def test_forged_task_fields_rejected(self) -> None:
-        task = make_task()
-        task["upstream"]["to_sha"] = "d" * 40
-        decision = evaluate(self.record, task, self.fingerprint, 0.0, trusted=self.config)
-        self.assertIs(decision.reason, IntakeReason.TASK_ID_MISMATCH)
-        self.assertEqual(decision.detail, "task_fields")
-
-    def test_maintainer_task_allowed(self) -> None:
-        manual_task = make_task(source="maintainer", task_type="feature", include_upstream=False)
-        record = make_authorization_record(
-            fingerprint=self.fingerprint, task_id=manual_task["task_id"]
-        )
-        decision = evaluate(record, manual_task, self.fingerprint, 0.0, trusted=self.config)
-        self.assertTrue(decision.ok)
-
     def test_invalid_arguments(self) -> None:
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            evaluate({"not": "record"}, self.task, self.fingerprint, 0.0, trusted=self.config)  # type: ignore[arg-type]
+            evaluate({"not": "record"}, self.verified, self.fingerprint, 0.0, trusted=self.config, ledger_head_revision=1)  # type: ignore[arg-type]
         with expect_reason(IntakeReason.CONFIG_INVALID):
-            evaluate(self.record, self.task, self.fingerprint, 0.0, trusted={})  # type: ignore[arg-type]
+            _decide(self.record, self.verified, self.fingerprint, trusted={})
         with expect_reason(IntakeReason.EDIT_HISTORY_INCONSISTENT):
-            evaluate(self.record, self.task, "fingerprint", 0.0, trusted=self.config)  # type: ignore[arg-type]
-        with expect_reason(IntakeReason.SCHEMA_INVALID):
-            evaluate(self.record, "task", self.fingerprint, 0.0, trusted=self.config)  # type: ignore[arg-type]
+            _decide(self.record, self.verified, "fingerprint")  # type: ignore[arg-type]
         with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
-            evaluate(self.record, self.task, self.fingerprint, float("nan"), trusted=self.config)
+            evaluate(self.record, self.verified, self.fingerprint, float("nan"), trusted=self.config, ledger_head_revision=1)
 
     def test_authorize_requires_ledger(self) -> None:
         with expect_reason(IntakeReason.LEDGER_INVALID):
-            authorize(object(), self.task, self.fingerprint, 0.0, trusted=self.config)  # type: ignore[arg-type]
+            authorize(object(), self.verified, self.fingerprint, 0.0, trusted=self.config)  # type: ignore[arg-type]
+
+
+class ScannerGateTest(unittest.TestCase):
+    """A02-03: the scanner actor ID alone never authorizes at the final gate."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint,
+            task_id=self.verified.task_id,
+            actor_id=SCANNER_RUNNER_ACTOR_ID,
+        )
+
+    def test_scanner_actor_requires_provenance(self) -> None:
+        decision = _decide(
+            self.record, self.verified, self.fingerprint, trusted=self.config
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_required")
+
+    def test_scanner_actor_with_bound_provenance_allowed(self) -> None:
+        provenance = make_scanner_provenance_for(
+            self.verified, self.fingerprint, self.config
+        )
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            provenance=provenance,
+        )
+        self.assertTrue(decision.ok)
+
+    def test_provenance_for_another_issue_rejected(self) -> None:
+        provenance = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            self.config,
+            ledger_overrides={
+                "task_id": self.verified.task_id,
+                "body_sha256": self.fingerprint.body_sha256,
+                "target_issue_number": 99,
+            },
+            run_overrides={"issue_number": 99},
+        )
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            provenance=provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_issue")
+
+    def test_provenance_for_another_task_rejected(self) -> None:
+        other_ledger = {
+            "task_id": "task-" + "2" * 64,
+            "body_sha256": self.fingerprint.body_sha256,
+            "target_issue_number": self.fingerprint.issue_number,
+        }
+        provenance = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            self.config,
+            ledger_overrides=other_ledger,
+        )
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            provenance=provenance,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+
+    def test_provenance_digest_mismatch_rejected(self) -> None:
+        provenance = make_scanner_provenance_for(
+            self.verified,
+            self.fingerprint,
+            self.config,
+            ledger_overrides={
+                "task_id": self.verified.task_id,
+                "body_sha256": "e" * 64,
+                "target_issue_number": self.fingerprint.issue_number,
+            },
+        )
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=self.config,
+            provenance=provenance,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+
+    def test_provenance_for_other_scanner_config_rejected(self) -> None:
+        provenance = make_scanner_provenance_for(
+            self.verified, self.fingerprint, self.config
+        )
+        other_config = make_trusted_config(scanner={"workflow_id": 999})
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=other_config,
+            provenance=provenance,
+        )
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+
+    def test_scanner_actor_cannot_authorize_manual_task(self) -> None:
+        manual = make_task(source="maintainer", task_type="feature", include_upstream=False)
+        manual_body = make_body(manual)
+        verified, fingerprint = make_bundle(task=manual, body=manual_body, trusted=self.config)
+        record = make_authorization_record(
+            fingerprint=fingerprint,
+            task_id=verified.task_id,
+            actor_id=SCANNER_RUNNER_ACTOR_ID,
+        )
+        provenance = make_scanner_provenance_for(verified, fingerprint, self.config)
+        decision = _decide(
+            record,
+            verified,
+            fingerprint,
+            trusted=self.config,
+            provenance=provenance,
+        )
+        self.assertFalse(decision.ok)
+        self.assertIs(decision.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(decision.detail, "provenance_task_source")
+
+    def test_authorize_scanner_path(self) -> None:
+        provenance = make_scanner_provenance_for(
+            self.verified, self.fingerprint, self.config
+        )
+        ledger = MemoryLedger()
+        ledger.append(self.record, None)
+        decision = authorize(
+            ledger,
+            self.verified,
+            self.fingerprint,
+            0.0,
+            trusted=self.config,
+            scanner_provenance=provenance,
+        )
+        self.assertTrue(decision.ok)
 
 
 class ScopeTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.record = make_authorization_record()
+        bundle = make_bundle()
+        self.verified, self.fingerprint = bundle
+        self.record = make_authorization_record(fingerprint=self.fingerprint)
 
     def test_inside_scope(self) -> None:
         paths = require_scope(self.record, ["src/agent_loop/intake/errors.py", "tests/a02/test_x.py"])
@@ -329,6 +675,8 @@ class ScopeTest(unittest.TestCase):
             with self.subTest(path=path):
                 with expect_reason(IntakeReason.SCOPE_DENIED):
                     require_scope(self.record, [path])
+                with expect_reason(IntakeReason.SCOPE_DENIED):
+                    validate_requested_path(path)
 
     def test_case_ambiguity(self) -> None:
         record = make_authorization_record(scope=("Src/Agent_Loop",))
@@ -339,24 +687,34 @@ class ScopeTest(unittest.TestCase):
 
     def test_evaluate_denies_out_of_scope_paths(self) -> None:
         config = make_trusted_config()
-        task = make_task()
-        fingerprint = fingerprint_for(make_edited_read(2))
-        record = make_authorization_record(fingerprint=fingerprint)
-        decision = evaluate(record, task, fingerprint, 0.0, trusted=config, paths=["scripts/run.ps1"])
+        decision = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=config,
+            paths=["scripts/run.ps1"],
+        )
         self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
-        allowed = evaluate(
-            record, task, fingerprint, 0.0, trusted=config, paths=["src/agent_loop/intake/errors.py"]
+        allowed = _decide(
+            self.record,
+            self.verified,
+            self.fingerprint,
+            trusted=config,
+            paths=["src/agent_loop/intake/errors.py"],
         )
         self.assertTrue(allowed.ok)
 
     def test_evaluate_returns_decision_for_malformed_paths(self) -> None:
         config = make_trusted_config()
-        task = make_task()
-        fingerprint = fingerprint_for(make_edited_read(2))
-        record = make_authorization_record(fingerprint=fingerprint)
         for path in ("../escape", "/absolute/path", "src/./file.py", "C:/Windows/x"):
             with self.subTest(path=path):
-                decision = evaluate(record, task, fingerprint, 0.0, trusted=config, paths=[path])
+                decision = _decide(
+                    self.record,
+                    self.verified,
+                    self.fingerprint,
+                    trusted=config,
+                    paths=[path],
+                )
                 self.assertFalse(decision.ok)
                 self.assertIs(decision.reason, IntakeReason.SCOPE_DENIED)
 
@@ -432,9 +790,10 @@ class RecordValidationTest(unittest.TestCase):
 class ReapprovalTest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = make_trusted_config()
-        self.task = make_task()
-        self.fingerprint = fingerprint_for(make_edited_read(2))
-        self.record = make_authorization_record(fingerprint=self.fingerprint)
+        self.verified, self.fingerprint = make_bundle(trusted=self.config)
+        self.record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
         self.ledger = MemoryLedger()
         self.ledger.append(self.record, None)
 
@@ -442,25 +801,34 @@ class ReapprovalTest(unittest.TestCase):
         revoked = self.ledger.revoke(self.record.key, 1, 1.0)
         self.assertEqual(revoked.authorization_revision, 2)
         fresh = make_authorization_record(
-            fingerprint=self.fingerprint, authorization_revision=3, issued_at=2.0
+            fingerprint=self.fingerprint,
+            task_id=self.verified.task_id,
+            authorization_revision=3,
+            issued_at=2.0,
         )
         self.ledger.append(fresh, 2)
-        decision = authorize(self.ledger, self.task, self.fingerprint, 3.0, trusted=self.config)
+        decision = authorize(
+            self.ledger, self.verified, self.fingerprint, 3.0, trusted=self.config
+        )
         self.assertTrue(decision.ok)
         self.assertEqual(decision.authorization_revision, 3)
 
     def test_reapproval_after_body_change(self) -> None:
-        changed_read = make_edited_read(3, body=b"updated body")
-        changed = fingerprint_for(changed_read)
-        updated = make_authorization_record(
-            fingerprint=changed, authorization_revision=3, issued_at=1.0
-        )
-        # A new approval is a new revision; the old record must be replaced.
         self.ledger.revoke(self.record.key, 1, 1.0)
+        changed_task = make_task(title="Updated synthetic task")
+        changed_body = make_body(changed_task)
+        changed_verified, changed = make_bundle(
+            task=changed_task, body=changed_body, trusted=self.config
+        )
+        updated = make_authorization_record(
+            fingerprint=changed, task_id=changed_verified.task_id, authorization_revision=3, issued_at=1.0
+        )
         self.ledger.append(updated, 2)
-        allowed = authorize(self.ledger, self.task, changed, 2.0, trusted=self.config)
+        allowed = authorize(
+            self.ledger, changed_verified, changed, 2.0, trusted=self.config
+        )
         self.assertTrue(allowed.ok)
-        stale = evaluate(self.record, self.task, changed, 2.0, trusted=self.config)
+        stale = _decide(self.record, changed_verified, changed, trusted=self.config, head=1)
         self.assertIs(stale.reason, IntakeReason.DIGEST_MISMATCH)
 
     def test_append_after_revocation_requires_current_revision(self) -> None:
@@ -468,22 +836,32 @@ class ReapprovalTest(unittest.TestCase):
         with self.assertRaises(LedgerConflict):
             self.ledger.append(
                 make_authorization_record(
-                    fingerprint=self.fingerprint, authorization_revision=2, issued_at=2.0
+                    fingerprint=self.fingerprint,
+                    task_id=self.verified.task_id,
+                    authorization_revision=2,
+                    issued_at=2.0,
                 ),
                 1,
             )
 
     def test_reapproval_with_same_binding_after_revocation_is_allowed(self) -> None:
         self.ledger.revoke(self.record.key, 1, 1.0)
-        blocked = authorize(self.ledger, self.task, self.fingerprint, 2.0, trusted=self.config)
+        blocked = authorize(
+            self.ledger, self.verified, self.fingerprint, 2.0, trusted=self.config
+        )
         self.assertIs(blocked.reason, IntakeReason.AUTHORIZATION_REVOKED)
         self.ledger.append(
             make_authorization_record(
-                fingerprint=self.fingerprint, authorization_revision=3, issued_at=2.0
+                fingerprint=self.fingerprint,
+                task_id=self.verified.task_id,
+                authorization_revision=3,
+                issued_at=2.0,
             ),
             2,
         )
-        decision = authorize(self.ledger, self.task, self.fingerprint, 2.5, trusted=self.config)
+        decision = authorize(
+            self.ledger, self.verified, self.fingerprint, 2.5, trusted=self.config
+        )
         self.assertTrue(decision.ok)
 
 

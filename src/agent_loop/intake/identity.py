@@ -340,6 +340,7 @@ class ScanRunEvidence:
     workflow_ref: str
     run_id: int
     run_attempt: int
+    issue_number: int
     head_sha: str
     event: str
     actor: ActorIdentity
@@ -350,17 +351,28 @@ class ScanRunEvidence:
 
 @dataclass(frozen=True)
 class ScanLedgerEntry:
-    """Protected scan-ledger record written by the trusted scanner itself."""
+    """Protected scan-ledger record written by the trusted scanner itself.
+
+    The ledger attests the workflow path/ref, the machine actor/app identity and
+    the target Issue number in addition to the run identity, so a scanner-task
+    approval can be bound to one specific Issue and cannot be replayed for
+    another one.
+    """
 
     task_id: str
     source_repo_id: int
     workflow_id: int
+    workflow_path: str
+    workflow_ref: str
     source_sha: str
     run_id: int
     run_attempt: int
     event: str
+    actor_id: int
+    app_id: int
     target_repo_id: int
     target_repository: str
+    target_issue_number: int
     body_sha256: str
     recorded_at: str = ""
 
@@ -382,6 +394,7 @@ class ScannerProvenance:
     task_id: str
     target_repo_id: int
     target_repository: str
+    target_issue_number: int
     body_sha256: str
     source_repo_id: int
     source_sha: str
@@ -408,9 +421,12 @@ def validate_scanner_provenance(
     """Require a complete, ledger-backed scanner provenance match.
 
     Checks source repository, workflow id/path/ref, run id/attempt, head SHA,
-    event, actor id, app id, conclusion, task ID, target repository and body
-    digest.  Any single divergence is ``SCANNER_PROVENANCE_MISMATCH``; the
-    ``github-actions[bot]`` login is never sufficient on its own.
+    event, actor id, app id, conclusion, target Issue number, task ID, target
+    repository and body digest.  Any single divergence is
+    ``SCANNER_PROVENANCE_MISMATCH``; the ``github-actions[bot]`` login is never
+    sufficient on its own, and an attestation for one Issue cannot be replayed
+    for another because the Issue number is part of both the ledger record and
+    the run evidence.
     """
 
     if not isinstance(cfg, TrustedConfig):
@@ -425,12 +441,20 @@ def validate_scanner_provenance(
 
     if run_evidence.source_repo_id != scanner.repo_id:
         raise _provenance_mismatch("source_repo_id")
+    if ledger_entry.source_repo_id != scanner.repo_id:
+        raise _provenance_mismatch("ledger_source_repo_id")
     if run_evidence.workflow_id != scanner.workflow_id:
         raise _provenance_mismatch("workflow_id")
+    if ledger_entry.workflow_id != scanner.workflow_id:
+        raise _provenance_mismatch("ledger_workflow_id")
     if run_evidence.workflow_path != scanner.workflow_path:
         raise _provenance_mismatch("workflow_path")
+    if ledger_entry.workflow_path != scanner.workflow_path:
+        raise _provenance_mismatch("ledger_workflow_path")
     if run_evidence.workflow_ref != scanner.workflow_ref:
         raise _provenance_mismatch("workflow_ref")
+    if ledger_entry.workflow_ref != scanner.workflow_ref:
+        raise _provenance_mismatch("ledger_workflow_ref")
     if not _is_positive_int(run_evidence.run_id):
         raise _provenance_mismatch("run_id")
     if not _is_positive_int(run_evidence.run_attempt):
@@ -447,18 +471,24 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("actor")
     if run_evidence.actor.actor_id != scanner.runner_actor_id:
         raise _provenance_mismatch("actor_id")
+    if ledger_entry.actor_id != scanner.runner_actor_id:
+        raise _provenance_mismatch("ledger_actor_id")
     if run_evidence.app_id != scanner.app_id:
         raise _provenance_mismatch("app_id")
+    if ledger_entry.app_id != scanner.app_id:
+        raise _provenance_mismatch("ledger_app_id")
     if run_evidence.event != ledger_entry.event:
         raise _provenance_mismatch("ledger_event")
     if run_evidence.event not in scanner.allowed_events:
         raise _provenance_mismatch("event")
     if run_evidence.conclusion != "success":
         raise _provenance_mismatch("conclusion")
-    if ledger_entry.source_repo_id != scanner.repo_id:
-        raise _provenance_mismatch("ledger_source_repo_id")
-    if ledger_entry.workflow_id != scanner.workflow_id:
-        raise _provenance_mismatch("ledger_workflow_id")
+    if not _is_positive_int(run_evidence.issue_number):
+        raise _provenance_mismatch("issue_number")
+    if not _is_positive_int(ledger_entry.target_issue_number):
+        raise _provenance_mismatch("target_issue_number")
+    if run_evidence.issue_number != ledger_entry.target_issue_number:
+        raise _provenance_mismatch("ledger_issue_number")
     if not is_task_id(ledger_entry.task_id):
         raise _provenance_mismatch("ledger_task_id")
     if record.task_id != ledger_entry.task_id:
@@ -473,25 +503,26 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("body_digest")
     if record.body_sha256 != ledger_entry.body_sha256:
         raise _provenance_mismatch("ledger_body_digest")
-    if not isinstance(record.source_sha, str) or record.source_sha != ledger_entry.source_sha:
-        raise _provenance_mismatch("source_sha")
     if not isinstance(ledger_entry.body_sha256, str) or not _DIGEST_RE.match(ledger_entry.body_sha256):
         raise _provenance_mismatch("ledger_body_digest_format")
+    if not isinstance(record.source_sha, str) or record.source_sha != ledger_entry.source_sha:
+        raise _provenance_mismatch("source_sha")
 
     return ScannerProvenance(
         task_id=ledger_entry.task_id,
         target_repo_id=ledger_entry.target_repo_id,
         target_repository=ledger_entry.target_repository,
+        target_issue_number=ledger_entry.target_issue_number,
         body_sha256=ledger_entry.body_sha256,
         source_repo_id=ledger_entry.source_repo_id,
         source_sha=ledger_entry.source_sha,
         workflow_id=ledger_entry.workflow_id,
-        workflow_path=scanner.workflow_path,
-        workflow_ref=scanner.workflow_ref,
+        workflow_path=ledger_entry.workflow_path,
+        workflow_ref=ledger_entry.workflow_ref,
         run_id=ledger_entry.run_id,
         run_attempt=ledger_entry.run_attempt,
-        actor_id=scanner.runner_actor_id,
-        app_id=scanner.app_id,
+        actor_id=ledger_entry.actor_id,
+        app_id=ledger_entry.app_id,
         event=ledger_entry.event,
     )
 
@@ -505,12 +536,20 @@ def authorize_scanner_issue(
 ) -> ScannerProvenance:
     """Composite gate for scanner-created Issues.
 
-    The author must be the trusted machine actor *and* the full provenance must
-    match the protected ledger.  A maintainer-authored Issue cannot use this
-    path, and an Issue merely authored by a bot-like account is rejected.
+    The author must be the trusted machine actor, the full provenance must match
+    the protected ledger, and the attestation must be bound to *this* Issue and
+    repository (a maintainer-authored Issue cannot use this path, and an
+    attestation minted for another Issue or repository is rejected).
     """
 
     author = validate_issue_author(meta, cfg)
     if author.kind is not AuthorKind.SCANNER:
         raise IntakeError(IntakeReason.AUTHOR_NOT_TRUSTED, "author_not_scanner")
-    return validate_scanner_provenance(record, run_evidence, ledger_entry, cfg)
+    provenance = validate_scanner_provenance(record, run_evidence, ledger_entry, cfg)
+    if provenance.target_issue_number != meta.issue_number:
+        raise _provenance_mismatch("issue_binding")
+    if provenance.target_repo_id != meta.repo_id:
+        raise _provenance_mismatch("repo_id_binding")
+    if provenance.target_repository != meta.repo_full_name:
+        raise _provenance_mismatch("repo_name_binding")
+    return provenance

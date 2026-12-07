@@ -33,7 +33,12 @@ import re
 from dataclasses import dataclass
 from typing import Any, Final, Iterable
 
-from .authorization import AuthorizationRecord, scope_denial, validate_scope
+from .authorization import (
+    AuthorizationRecord,
+    scope_denial,
+    validate_requested_path,
+    validate_scope,
+)
 from .errors import IntakeError, IntakeReason
 from .identity import (
     AuthorKind,
@@ -144,11 +149,27 @@ def _declared_file_paths(text: str) -> list[str]:
 
 
 def _check_declared_paths(scope: tuple[str, ...], items: Iterable[str], *, field: str) -> None:
+    """Require every declared file path to pass the same validation as scope.
+
+    Extracted paths go through :func:`agent_loop.intake.authorization.validate_requested_path`
+    first, exactly like :func:`require_scope` does, so a token that starts with
+    an approved prefix but contains ``..`` traversal is rejected instead of
+    matching lexically.  Diagnostics keep only fixed codes, never the path text.
+    """
+
     for index, item in enumerate(items):
         for path in _declared_file_paths(item):
-            denial = scope_denial(scope, path)
+            try:
+                validated = validate_requested_path(path)
+            except IntakeError as exc:
+                raise IntakeError(
+                    IntakeReason.SCOPE_DENIED, f"{field}_{exc.detail}_at_{index}"
+                ) from None
+            denial = scope_denial(scope, validated)
             if denial is not None:
-                raise IntakeError(IntakeReason.SCOPE_DENIED, f"{field}_{index}:{denial}")
+                raise IntakeError(
+                    IntakeReason.SCOPE_DENIED, f"{field}_{denial}_at_{index}"
+                )
 
 
 def normalize_manual_issue(

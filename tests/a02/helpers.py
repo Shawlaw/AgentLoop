@@ -13,7 +13,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
-from agent_loop.intake.authorization import AuthorizationRecord
+from agent_loop.intake.authorization import (
+    AuthorizationRecord,
+    VerifiedTask,
+    verify_task_from_body,
+)
 from agent_loop.intake.envelope import CLOSE_MARKER, OPEN_MARKER
 from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.fingerprint import (
@@ -30,9 +34,11 @@ from agent_loop.intake.identity import (
     ScanLedgerEntry,
     ScanRunEvidence,
     ScannerIdentity,
+    ScannerProvenance,
     ScannerTaskRecord,
     TrustedConfig,
     UpstreamAllowance,
+    validate_scanner_provenance,
 )
 from agent_loop.intake.normalize import ManualIssueMeta
 from agent_loop.intake.strictjson import sha256_hex
@@ -220,7 +226,7 @@ def _as_edit(item: Any) -> EditRecord:
         raise TypeError("edits must be (edit_id, edited_at[, deleted]) tuples")
     values = tuple(item)
     if len(values) == 2:
-        return EditRecord(edit_id=values[0], edited_at=values[1])
+        return EditRecord(edit_id=values[0], edited_at=values[1], deleted=False)
     return EditRecord(edit_id=values[0], edited_at=values[1], deleted=bool(values[2]))
 
 
@@ -358,6 +364,48 @@ class ScriptedReader:
         return item
 
 
+def make_body(task: dict[str, Any] | None = None) -> bytes:
+    """Return a synthetic Issue body carrying ``task`` (default upstream task)."""
+
+    return make_envelope_body(make_task() if task is None else task)
+
+
+def make_verified_task(
+    *,
+    task: dict[str, Any] | None = None,
+    body: bytes | str | None = None,
+    trusted: TrustedConfig | None = None,
+    issue_number: int = ISSUE_NUMBER,
+) -> VerifiedTask:
+    """Build a VerifiedTask from an envelope body and its matching fingerprint."""
+
+    config = trusted if trusted is not None else make_trusted_config()
+    body_bytes = bytes(body) if body is not None else make_body(task)
+    read = make_read(
+        body=body_bytes,
+        edits=[("edit-1", timestamp(0.0))],
+        issue_number=issue_number,
+    )
+    return verify_task_from_body(body_bytes, fingerprint_for(read), config)
+
+
+def make_bundle(
+    *,
+    task: dict[str, Any] | None = None,
+    body: bytes | str | None = None,
+    trusted: TrustedConfig | None = None,
+    issue_number: int = ISSUE_NUMBER,
+    edit_count: int = 2,
+) -> tuple[VerifiedTask, HistoryFingerprint]:
+    """Return a verified task and a fingerprint bound to the same body bytes."""
+
+    config = trusted if trusted is not None else make_trusted_config()
+    body_bytes = bytes(body) if body is not None else make_body(task)
+    read = make_edited_read(edit_count, body=body_bytes, issue_number=issue_number)
+    fingerprint = fingerprint_for(read)
+    return verify_task_from_body(body_bytes, fingerprint, config), fingerprint
+
+
 def expectation_for(
     read: IssueHistoryRead,
     *,
@@ -488,6 +536,32 @@ def make_scanner_record(
     return ScannerTaskRecord(**data)
 
 
+def make_scanner_provenance_for(
+    verified: VerifiedTask,
+    fingerprint: HistoryFingerprint,
+    trusted: TrustedConfig | None = None,
+    *,
+    run_overrides: dict[str, Any] | None = None,
+    ledger_overrides: dict[str, Any] | None = None,
+) -> ScannerProvenance:
+    """Return ledger-backed provenance bound to this verified task/fingerprint."""
+
+    config = trusted if trusted is not None else make_trusted_config()
+    ledger_data: dict[str, Any] = {
+        "task_id": verified.task_id,
+        "body_sha256": fingerprint.body_sha256,
+        "target_issue_number": fingerprint.issue_number,
+        "target_repository": verified.repo_full_name,
+    }
+    ledger_data.update(ledger_overrides or {})
+    ledger = make_ledger_entry(**ledger_data)
+    run_data: dict[str, Any] = {"issue_number": fingerprint.issue_number}
+    run_data.update(run_overrides or {})
+    run = make_run_evidence(**run_data)
+    record = make_scanner_record(ledger=ledger)
+    return validate_scanner_provenance(record, run, ledger, config)
+
+
 # ---------------------------------------------------------------------------
 # manual issues and authorization records
 # ---------------------------------------------------------------------------
@@ -526,11 +600,12 @@ def make_authorization_record(
     issued_at: float = 0.0,
     revoked_at: float | None = None,
 ) -> AuthorizationRecord:
-    bound = fingerprint if fingerprint is not None else fingerprint_for(make_edited_read(2))
+    default_verified, default_bound = make_bundle()
+    bound = fingerprint if fingerprint is not None else default_bound
     return AuthorizationRecord(
         repo_id=repo_id,
         issue_number=issue_number,
-        task_id=make_task()["task_id"] if task_id is None else task_id,
+        task_id=default_verified.task_id if task_id is None else task_id,
         body_sha256=bound.body_sha256 if body_sha256 is None else body_sha256,
         edit_ids=tuple(bound.edit_ids) if edit_ids is None else tuple(edit_ids),
         actor_id=actor_id,

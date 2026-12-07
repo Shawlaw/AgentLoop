@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -64,11 +64,16 @@ _CURSOR_RE = re.compile(r"^[!-~]{1,512}$")
 
 @dataclass(frozen=True)
 class EditRecord:
-    """One ``userContentEdits`` node, in API order."""
+    """One ``userContentEdits`` node, in API order.
+
+    ``deleted`` is a **required** field: a reader must state the deletion
+    evidence explicitly, because an omitted flag defaulting to "not deleted"
+    would silently pass as trustworthy history.
+    """
 
     edit_id: str
     edited_at: str
-    deleted: bool = False
+    deleted: bool
 
 
 @dataclass(frozen=True)
@@ -326,7 +331,11 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
     for index, page in enumerate(read.pages):
         if not isinstance(page, PageBoundary):
             raise _inconsistent("page_type")
-        if page.page_index != index:
+        if not isinstance(page.has_next_page, bool):
+            # An omitted/None flag must never count as a confirmed final page.
+            raise _inconsistent("page_flags")
+        page_index = _require_int(page.page_index, "page_index")
+        if page_index != index:
             raise _inconsistent("page_index")
         if page.node_id != read.node_id:
             raise _inconsistent("page_node_id")
@@ -347,7 +356,7 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
                 raise _inconsistent("first_page_cursor")
         else:
             previous = read.pages[index - 1]
-            if not previous.has_next_page:
+            if not isinstance(previous.has_next_page, bool) or not previous.has_next_page:
                 raise _inconsistent("page_chain_truncated")
             if page.start_cursor is None or page.start_cursor != previous.end_cursor:
                 raise _inconsistent("page_cursor_gap")
@@ -355,6 +364,9 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
             raise _inconsistent("page_chain_truncated")
         if page.has_next_page and page.end_cursor is None:
             raise _inconsistent("page_end_cursor")
+        if page.has_next_page and page.start_cursor is not None and page.end_cursor == page.start_cursor:
+            # A continuation whose cursor never moved cannot prove progress.
+            raise _inconsistent("page_cursor_stalled")
         if page.start_cursor is not None:
             _require_text(page.start_cursor, "page_start_cursor", pattern=_CURSOR_RE)
         if page.end_cursor is not None:
@@ -364,6 +376,14 @@ def _validate_read(read: IssueHistoryRead, expected: HistoryExpectation) -> None
         raise _inconsistent("page_chain_not_final")
     if page_edit_total != total_count:
         raise _inconsistent("page_edit_total_mismatch")
+
+    # A continuation cursor may legitimately appear once as the previous page's
+    # end and once as the next page's start.  Repeats *within* either position
+    # class, however, mean the chain looped instead of advancing.
+    end_cursors = [page.end_cursor for page in read.pages if page.end_cursor is not None]
+    start_cursors = [page.start_cursor for page in read.pages if page.start_cursor is not None]
+    if len(end_cursors) != len(set(end_cursors)) or len(start_cursors) != len(set(start_cursors)):
+        raise _inconsistent("page_cursor_repeated")
 
     edit_ids: list[str] = []
     edit_times: list[datetime] = []
@@ -448,6 +468,13 @@ def _build_fingerprint(read: IssueHistoryRead) -> HistoryFingerprint:
     )
 
 
+def _freeze_read(read: IssueHistoryRead) -> IssueHistoryRead:
+    """Copy mutable collections into tuples so a reused reader buffer cannot
+    change an observation that has already been recorded."""
+
+    return replace(read, pages=tuple(read.pages), edits=tuple(read.edits))
+
+
 def _read_once(reader: HistoryReader, expected: HistoryExpectation) -> IssueHistoryRead:
     try:
         read = reader.read(expected.repo_full_name, expected.issue_number)
@@ -460,7 +487,7 @@ def _read_once(reader: HistoryReader, expected: HistoryExpectation) -> IssueHist
     if not isinstance(read, IssueHistoryRead):
         raise IntakeError(IntakeReason.EDIT_HISTORY_UNAVAILABLE, "reader_result_type")
     _validate_read(read, expected)
-    return read
+    return _freeze_read(read)
 
 
 def read_consensus(
@@ -476,6 +503,11 @@ def read_consensus(
     ``EDIT_HISTORY_UNAVAILABLE``).  Structural inconsistency (truncated pages,
     deleted edits, mismatched counts) is rejected immediately - re-reading
     cannot make untrustworthy history trustworthy.
+
+    The first read is validated and snapshotted into immutable tuples, and its
+    comparison key is captured, *before* the reader is invoked a second time, so
+    a reader that recycles a mutable list cannot make two different
+    observations compare equal.
     """
 
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
@@ -485,14 +517,15 @@ def read_consensus(
     for _attempt in range(max_attempts):
         try:
             first = _read_once(reader, expected)
+            first_key = first.structural_key()
             second = _read_once(reader, expected)
         except IntakeError as exc:
             if exc.reason is IntakeReason.EDIT_HISTORY_UNAVAILABLE:
                 last_error = exc
                 continue
             raise
-        if first.structural_key() == second.structural_key():
-            return _build_fingerprint(second)
+        if first_key == second.structural_key():
+            return _build_fingerprint(first)
         last_error = IntakeError(IntakeReason.HISTORY_DRIFT, "read_mismatch")
     raise last_error if last_error is not None else IntakeError(
         IntakeReason.EDIT_HISTORY_UNAVAILABLE, "no_attempts"

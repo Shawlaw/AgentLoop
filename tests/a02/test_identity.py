@@ -26,7 +26,6 @@ from .helpers import (
     SCANNER_REPO_ID,
     SCANNER_RUNNER_ACTOR_ID,
     SECOND_MAINTAINER_ACTOR_ID,
-    TO_SHA,
     expect_reason,
     make_issue_metadata,
     make_ledger_entry,
@@ -288,6 +287,11 @@ class ScannerProvenanceTest(unittest.TestCase):
         self.assertEqual(provenance.run_attempt, ledger_entry.run_attempt)
         self.assertEqual(provenance.body_sha256, ledger_entry.body_sha256)
         self.assertEqual(provenance.target_repo_id, ledger_entry.target_repo_id)
+        self.assertEqual(provenance.target_issue_number, ledger_entry.target_issue_number)
+        self.assertEqual(provenance.workflow_path, ledger_entry.workflow_path)
+        self.assertEqual(provenance.workflow_ref, ledger_entry.workflow_ref)
+        self.assertEqual(provenance.actor_id, ledger_entry.actor_id)
+        self.assertEqual(provenance.app_id, ledger_entry.app_id)
         self.assertEqual(provenance.actor_id, SCANNER_RUNNER_ACTOR_ID)
         self.assertEqual(provenance.event, ledger_entry.event)
 
@@ -303,6 +307,7 @@ class ScannerProvenanceTest(unittest.TestCase):
             "actor": {"actor_actor_id": 1},
             "app_id": {"app_id": 1},
             "event": {"event": "push"},
+            "issue_number": {"issue_number": 8},
             "conclusion": {"conclusion": "failure"},
         }
         for name, overrides in cases.items():
@@ -316,6 +321,12 @@ class ScannerProvenanceTest(unittest.TestCase):
             "run_id": {"run_id": 1},
             "run_attempt": {"run_attempt": 1},
             "source_sha": {"source_sha": "d" * 40},
+            "workflow_path": {"workflow_path": ".github/workflows/other.yml"},
+            "workflow_ref": {"workflow_ref": "refs/heads/other"},
+            "actor_id": {"actor_id": 1},
+            "app_id": {"app_id": 1},
+            "target_issue_number": {"target_issue_number": 8},
+            "target_issue_number_zero": {"target_issue_number": 0},
             "target_repository": {"target_repository": "Example/Other"},
             "target_repo_id": {"target_repo_id": 1},
             "body_sha256_format": {"body_sha256": "not-a-digest"},
@@ -366,6 +377,31 @@ class ScannerProvenanceTest(unittest.TestCase):
         self.assertIsInstance(make_scanner_record(), ScannerTaskRecord)
         self.assertIsInstance(run.actor, ActorIdentity)
         self.assertIsInstance(self.config.scanner, ScannerIdentity)
+
+
+class ScannerIssueBindingTest(unittest.TestCase):
+    """A02-03: the attestation must be bound to this Issue, not just this repo."""
+
+    def setUp(self) -> None:
+        self.config = make_trusted_config()
+        self.ledger_entry = make_ledger_entry()
+        self.record = make_scanner_record(ledger=self.ledger_entry)
+        self.run = make_run_evidence()
+
+    def test_other_issue_metadata_rejected(self) -> None:
+        meta = make_issue_metadata(issue_number=8, actor_id=SCANNER_RUNNER_ACTOR_ID)
+        with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+            authorize_scanner_issue(meta, self.record, self.run, self.ledger_entry, self.config)
+
+    def test_matching_issue_passes(self) -> None:
+        meta = make_issue_metadata(
+            issue_number=self.ledger_entry.target_issue_number,
+            actor_id=SCANNER_RUNNER_ACTOR_ID,
+        )
+        provenance = authorize_scanner_issue(
+            meta, self.record, self.run, self.ledger_entry, self.config
+        )
+        self.assertEqual(provenance.target_issue_number, meta.issue_number)
 
 
 class ScannerCompositeTest(unittest.TestCase):

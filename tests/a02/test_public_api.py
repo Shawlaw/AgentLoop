@@ -8,14 +8,24 @@ import unittest
 from pathlib import Path
 
 import agent_loop.intake as intake
-from agent_loop.intake.authorization import AuthorizationRecord
+from agent_loop.intake.authorization import AuthorizationRecord, evaluate
 from agent_loop.intake.envelope import ParsedEnvelope
 from agent_loop.intake.errors import IntakeReason
-from agent_loop.intake.fingerprint import HistoryFingerprint, HistoryReader, IssueHistoryRead
-from agent_loop.intake.freshness import MonotonicClock
-from agent_loop.intake.identity import TrustedConfig
+from agent_loop.intake.fingerprint import (
+    EditRecord,
+    HistoryFingerprint,
+    HistoryReader,
+    IssueHistoryRead,
+)
+from agent_loop.intake.freshness import AuthorizationWindow, MonotonicClock, RoundVerification
+from agent_loop.intake.identity import ScanLedgerEntry, TrustedConfig
 
-from .helpers import make_edited_read, make_run_evidence
+from .helpers import (
+    make_bundle,
+    make_edited_read,
+    make_run_evidence,
+    make_trusted_config,
+)
 
 PACKAGE_DIR = Path(intake.__file__).resolve().parent
 
@@ -30,6 +40,7 @@ REQUIRED_REASONS = {
     "JSON_INVALID",
     "JSON_DUPLICATE_KEY",
     "JSON_NONSTANDARD_NUMBER",
+    "JSON_INTEGER_TOO_LARGE",
     "JSON_TOO_DEEP",
     "SCHEMA_UNKNOWN_VERSION",
     "SCHEMA_INVALID",
@@ -85,8 +96,12 @@ REQUIRED_PUBLIC_NAMES = {
         "AuthorizationRecord",
         "AuthorizationLedger",
         "MemoryLedger",
+        "VerifiedTask",
+        "verify_task_from_body",
         "evaluate",
+        "authorize",
         "require_scope",
+        "validate_requested_path",
     },
     "agent_loop.intake.freshness": {
         "MonotonicClock",
@@ -97,6 +112,10 @@ REQUIRED_PUBLIC_NAMES = {
         "issue_capability",
         "accept",
         "should_accept_late_result",
+        "RoundVerification",
+        "run_round",
+        "MAX_VALIDITY_S",
+        "MAX_REVALIDATE_AFTER_S",
     },
     "agent_loop.intake.normalize": {"normalize_manual_issue"},
 }
@@ -213,6 +232,84 @@ class DataTypeShapeTest(unittest.TestCase):
     def test_scan_run_evidence_ignores_display_title(self) -> None:
         evidence = make_run_evidence(display_title="totally different title")
         self.assertEqual(evidence.display_title, "totally different title")
+
+
+    def test_edit_record_requires_deletion_flag(self) -> None:
+        fields = {field.name for field in dataclasses.fields(EditRecord)}
+        self.assertIn("deleted", fields)
+        with self.assertRaises(TypeError):
+            EditRecord(edit_id="edit-1", edited_at="2026-12-01T10:00:00Z")  # type: ignore[call-arg]
+
+    def test_scan_ledger_attests_workflow_and_issue(self) -> None:
+        fields = {field.name for field in dataclasses.fields(ScanLedgerEntry)}
+        expected = {
+            "workflow_path",
+            "workflow_ref",
+            "actor_id",
+            "app_id",
+            "target_issue_number",
+            "task_id",
+            "body_sha256",
+        }
+        self.assertEqual(expected - fields, set())
+
+    def test_round_verification_fields(self) -> None:
+        fields = {field.name for field in dataclasses.fields(RoundVerification)}
+        expected = {
+            "round_id",
+            "started_at",
+            "completed_at",
+            "reader_reads",
+            "fingerprint",
+            "authorization_revision",
+            "decision",
+        }
+        self.assertEqual(expected - fields, set())
+
+    def test_authorization_window_fields(self) -> None:
+        fields = {field.name for field in dataclasses.fields(AuthorizationWindow)}
+        expected = {"round_id", "started_at", "valid_until", "fingerprint_sha256", "authorization_revision"}
+        self.assertEqual(expected - fields, set())
+
+
+class DecisionCanaryTest(unittest.TestCase):
+    """A02-13: denial decisions never echo untrusted path text."""
+
+    def test_scope_denial_detail_has_no_path_text(self) -> None:
+        canary = "CANARY-8bd2e607"
+        trusted = make_trusted_config()
+        verified, fingerprint = make_bundle(trusted=trusted)
+        record = make_authorized_record_for(verified, fingerprint)
+        decision = evaluate(
+            record,
+            verified,
+            fingerprint,
+            0.0,
+            trusted=trusted,
+            ledger_head_revision=1,
+            paths=[f"scripts/{canary}.py"],
+        )
+        self.assertFalse(decision.ok)
+        self.assertNotIn(canary, decision.detail)
+        self.assertNotIn(canary, repr(decision))
+        self.assertNotIn(canary, str(decision.require_ok.__self__.detail))
+
+
+def make_authorized_record_for(verified, fingerprint):
+    from agent_loop.intake.authorization import AuthorizationRecord
+
+    return AuthorizationRecord(
+        repo_id=4242,
+        issue_number=fingerprint.issue_number,
+        task_id=verified.task_id,
+        body_sha256=fingerprint.body_sha256,
+        edit_ids=tuple(fingerprint.edit_ids),
+        actor_id=9001,
+        policy_revision=3,
+        authorization_revision=1,
+        scope=("src/agent_loop/intake",),
+        issued_at=0.0,
+    )
 
 
 class OfflineImportTest(unittest.TestCase):

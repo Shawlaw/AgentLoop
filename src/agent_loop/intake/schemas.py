@@ -9,9 +9,16 @@ is missing, tampered with, meta-invalid or uses a ``format`` the installed
 validator cannot check: an unchecked ``format`` would silently accept values
 the frozen contract declares invalid (for example a malformed ``compare_url``).
 
+The installed ``jsonschema`` build ships no ``uri``/``date-time`` checkers, so
+this module supplies RFC 3986 / RFC 3339 checkers implemented with the standard
+library.  The URI checker validates every component (authority, path, query,
+fragment, percent escapes, port syntax) instead of trusting ``urlsplit`` to
+parse a value.
+
 ``schema_version`` is checked before structural validation so that a future
-protocol version produces ``SCHEMA_UNKNOWN_VERSION`` instead of an opaque
-property error.
+protocol version produces ``SCHEMA_UNKNOWN_VERSION``.  Diagnostics never
+interpolate the untrusted version, format name or value: only fixed identifiers
+and JSON pointers reach the error detail.
 
 Schema validation only proves the *shape* of untrusted data.  Authorization,
 provenance and scope decisions are made by
@@ -20,7 +27,9 @@ provenance and scope decisions are made by
 
 from __future__ import annotations
 
+import ipaddress
 import re
+import string
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -59,12 +68,20 @@ SCHEMA_FILES: Final[Mapping[str, str]] = MappingProxyType(
 _CONTRACT_SUBPATH: Final[tuple[str, str, str]] = ("contracts", "issue-task", "v1")
 _CHECKSUMS_NAME: Final[str] = "SHA256SUMS"
 
-_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*$")
-_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+\-.]*$")
 _DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_UNRESERVED: Final[frozenset[str]] = frozenset(string.ascii_letters + string.digits + "-._~")
+_SUB_DELIMS: Final[frozenset[str]] = frozenset("!$&'()*+,;=")
+_USERINFO: Final[frozenset[str]] = _UNRESERVED | _SUB_DELIMS | {":"}
+_REG_NAME: Final[frozenset[str]] = _UNRESERVED | _SUB_DELIMS
+_PCHAR: Final[frozenset[str]] = _UNRESERVED | _SUB_DELIMS | {":", "@"}
+_PATH: Final[frozenset[str]] = _PCHAR | {"/"}
+_QUERY_OR_FRAGMENT: Final[frozenset[str]] = _PCHAR | {"/", "?"}
+_HEX_DIGITS: Final[frozenset[str]] = frozenset(string.hexdigits)
 
 
 def contract_dir_default() -> Path:
@@ -78,33 +95,107 @@ def contract_dir_default() -> Path:
     return Path(__file__).resolve().parents[3].joinpath(*_CONTRACT_SUBPATH)
 
 
-def _check_uri(value: object) -> bool:
-    """RFC 3986 absolute-URI check used for the ``uri`` schema format.
+def _check_component(value: str, allowed: frozenset[str]) -> bool:
+    """Validate one URI component against an RFC 3986 character set.
 
-    The installed ``jsonschema`` build has no ``uri`` checker (its optional
-    RFC 3986/RFC 3987 helpers are absent), so the frozen schema's declared
-    format would otherwise be ignored.  This checker is minimal but strict:
-    a scheme token is mandatory, whitespace/control characters are rejected and
-    percent escapes must be well formed.
+    Percent escapes must be ``%`` followed by two hex digits; raw non-ASCII
+    (IRI) characters are rejected because the frozen schema declares ``uri``,
+    not ``iri``.
     """
+
+    index = 0
+    length = len(value)
+    while index < length:
+        char = value[index]
+        if char == "%":
+            if index + 2 >= length:
+                return False
+            if value[index + 1] not in _HEX_DIGITS or value[index + 2] not in _HEX_DIGITS:
+                return False
+            index += 3
+            continue
+        code = ord(char)
+        if code <= 0x20 or code >= 0x7F:
+            return False
+        if char not in allowed:
+            return False
+        index += 1
+    return True
+
+
+def _check_host_port(host_port: str) -> bool:
+    """Validate ``host[:port]`` where host is an IP-literal, IPv4 or reg-name."""
+
+    if host_port.startswith("["):
+        closing = host_port.find("]")
+        if closing < 0:
+            return False
+        literal = host_port[1:closing]
+        remainder = host_port[closing + 1:]
+        if not literal or "%" in literal:
+            # RFC 6874 zone identifiers are deliberately unsupported: the
+            # frozen contract is an ordinary https URL.
+            return False
+        try:
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            return False
+        if not remainder:
+            return True
+        if not remainder.startswith(":"):
+            return False
+        return _check_port(remainder[1:])
+    host, separator, port = host_port.partition(":")
+    if separator:
+        if ":" in port:
+            return False
+        if not _check_port(port):
+            return False
+    if not host:
+        return False
+    return _check_component(host, _REG_NAME)
+
+
+def _check_port(port: str) -> bool:
+    if not port or not port.isdigit() or len(port) > 5:
+        return False
+    return int(port) <= 65535
+
+
+def _check_authority(authority: str) -> bool:
+    if "@" in authority:
+        userinfo, _, host_port = authority.rpartition("@")
+        if not _check_component(userinfo, _USERINFO):
+            return False
+    else:
+        host_port = authority
+    return _check_host_port(host_port)
+
+
+def _check_uri(value: object) -> bool:
+    """RFC 3986 absolute-URI check used for the ``uri`` schema format."""
 
     if not isinstance(value, str):
         return True
     if not value or len(value) > 2048:
         return False
-    if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in value):
-        return False
     try:
         parts = urlsplit(value)
     except ValueError:
-        # ``urlsplit`` raises for malformed authority components such as an
-        # unterminated IPv6 literal; an unparseable URI is simply invalid.
         return False
     if not parts.scheme or not _SCHEME_RE.match(parts.scheme):
         return False
-    if parts.scheme.lower() in {"http", "https"} and not parts.netloc:
+    if parts.netloc:
+        if not _check_authority(parts.netloc):
+            return False
+    elif parts.scheme.lower() in {"http", "https"}:
+        # An http(s) URI without an authority is not a fetchable URL.
         return False
-    if _PERCENT_RE.search(value):
+    if parts.path and not _check_component(parts.path, _PATH):
+        return False
+    if parts.query and not _check_component(parts.query, _QUERY_OR_FRAGMENT):
+        return False
+    if parts.fragment and not _check_component(parts.fragment, _QUERY_OR_FRAGMENT):
         return False
     return True
 
@@ -202,15 +293,15 @@ def verify_contract_integrity(contract_dir: Path | str | None = None) -> tuple[s
         expected = entries.get(file_name)
         path = directory / file_name
         if expected is None:
-            raise IntakeError(IntakeReason.SCHEMA_INVALID, f"checksum_absent_{file_name}")
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksum_absent")
         if not path.is_file():
-            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, f"schema_missing_{file_name}")
+            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_missing")
         try:
             actual = sha256_hex(path.read_bytes())
         except OSError:
-            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, f"schema_unreadable_{file_name}") from None
+            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_unreadable") from None
         if actual != expected:
-            raise IntakeError(IntakeReason.SCHEMA_INVALID, f"checksum_mismatch_{file_name}")
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "checksum_mismatch")
         verified.append(file_name)
     return tuple(verified)
 
@@ -243,27 +334,25 @@ def load_contract_schemas(contract_dir: Path | str | None = None) -> ContractSch
         try:
             raw = path.read_bytes()
         except OSError:
-            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, f"schema_unreadable_{file_name}") from None
+            raise IntakeError(IntakeReason.SCHEMA_UNAVAILABLE, "schema_unreadable") from None
         try:
             schema = loads_strict(raw)
         except IntakeError:
             raise
         if not isinstance(schema, dict):
-            raise IntakeError(IntakeReason.SCHEMA_INVALID, f"schema_not_object_{file_name}")
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "schema_not_object")
         try:
             Draft202012Validator.check_schema(schema)
         except SchemaError:
-            raise IntakeError(IntakeReason.SCHEMA_INVALID, f"schema_meta_invalid_{file_name}") from None
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "schema_meta_invalid") from None
         formats: set[str] = set()
         _collect_formats(schema, formats)
         unchecked = sorted(formats - set(_FORMAT_CHECKER.checkers))
         if unchecked:
             # Fail closed: an unchecked ``format`` would silently widen the
-            # contract (e.g. accept a malformed compare_url).
-            raise IntakeError(
-                IntakeReason.SCHEMA_INVALID,
-                "format_unchecked_" + ",".join(unchecked),
-            )
+            # contract (e.g. accept a malformed compare_url).  The format name
+            # comes from the pinned snapshot but is still not interpolated.
+            raise IntakeError(IntakeReason.SCHEMA_INVALID, "format_unchecked")
         loaded[kind] = MappingProxyType(schema)
 
     return ContractSchemas(
@@ -294,7 +383,8 @@ def _validate(kind: str, obj: Any, contract_dir: Path | str | None) -> None:
     if not isinstance(version, str):
         raise IntakeError(IntakeReason.SCHEMA_INVALID, "schema_version_type")
     if version != SUPPORTED_SCHEMA_VERSION:
-        raise IntakeError(IntakeReason.SCHEMA_UNKNOWN_VERSION, f"version_{version}")
+        # The untrusted version value is deliberately not interpolated.
+        raise IntakeError(IntakeReason.SCHEMA_UNKNOWN_VERSION, "schema_version")
     validator = Draft202012Validator(schemas.schema_for(kind), format_checker=_FORMAT_CHECKER)
     try:
         errors = sorted(
@@ -305,6 +395,8 @@ def _validate(kind: str, obj: Any, contract_dir: Path | str | None) -> None:
         raise IntakeError(IntakeReason.SCHEMA_INVALID, f"validator_{type(exc).__name__}") from None
     if errors:
         first = errors[0]
+        # Only the JSON pointer and keyword reach the diagnostic, never the
+        # rejected value.
         raise IntakeError(
             IntakeReason.SCHEMA_INVALID,
             f"{_json_path(first)}:{first.validator}",

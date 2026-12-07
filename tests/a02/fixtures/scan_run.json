@@ -5,6 +5,7 @@
   "workflow_ref": "refs/heads/main",
   "run_id": 314159,
   "run_attempt": 2,
+  "issue_number": 7,
   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
   "event": "workflow_dispatch",
   "actor_actor_id": 7777,

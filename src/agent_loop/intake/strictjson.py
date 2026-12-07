@@ -9,6 +9,9 @@ meaning is implementation-defined:
 * non UTF-8 byte sequences, UTF-8 BOM and lone surrogate code points;
 * duplicate object keys (``json`` keeps the last one by default);
 * non-standard numbers (``NaN``/``Infinity`` literals and overflow to ``inf``);
+* integer tokens beyond :data:`MAX_INTEGER_DIGITS` (the interpreter's own
+  decimal conversion limit is not a contract, so it is bounded explicitly and
+  mapped to a stable reason instead of leaking a bare ``ValueError``);
 * unbounded nesting depth and unbounded node counts (parser DoS);
 * payloads larger than the envelope budget.
 
@@ -34,6 +37,7 @@ from .errors import IntakeError, IntakeReason
 
 __all__ = [
     "MAX_DEPTH",
+    "MAX_INTEGER_DIGITS",
     "MAX_NODES",
     "MAX_TEXT_BYTES",
     "canonical_json_bytes",
@@ -47,6 +51,8 @@ MAX_DEPTH: Final[int] = 32
 MAX_NODES: Final[int] = 20_000
 #: Maximum size of a strict-JSON document, in bytes.
 MAX_TEXT_BYTES: Final[int] = 262_144
+#: Maximum number of decimal digits in one integer token.
+MAX_INTEGER_DIGITS: Final[int] = 20
 
 _UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
 
@@ -69,6 +75,10 @@ class _NonStandardNumber(Exception):
     """Internal signal raised for ``NaN``/``Infinity`` literals."""
 
 
+class _IntegerTooLarge(Exception):
+    """Internal signal raised for an integer token beyond the explicit bound."""
+
+
 def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -80,6 +90,20 @@ def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_constant(name: str) -> Any:
     raise _NonStandardNumber(name)
+
+
+def _parse_int(token: str) -> int:
+    """Parse an integer token under an explicit, interpreter-independent bound.
+
+    ``json`` lets ``parse_int`` see the raw token, so the digit count can be
+    checked *before* CPython's decimal conversion limit (a host setting) ever
+    raises a bare ``ValueError``.
+    """
+
+    digits = token[1:] if token[:1] in {"-", "+"} else token
+    if not digits.isdigit() or len(digits) > MAX_INTEGER_DIGITS:
+        raise _IntegerTooLarge(token)
+    return int(token)
 
 
 def _check_string(value: str) -> None:
@@ -168,17 +192,24 @@ def loads_strict(
             text,
             object_pairs_hook=_pairs_hook,
             parse_constant=_reject_constant,
+            parse_int=_parse_int,
         )
     except _DuplicateKey:
         raise IntakeError(IntakeReason.JSON_DUPLICATE_KEY, "duplicate_key") from None
     except _NonStandardNumber:
         raise IntakeError(IntakeReason.JSON_NONSTANDARD_NUMBER, "constant_literal") from None
+    except _IntegerTooLarge:
+        raise IntakeError(IntakeReason.JSON_INTEGER_TOO_LARGE, "integer_token_limit") from None
     except RecursionError:
         raise IntakeError(IntakeReason.JSON_TOO_DEEP, "parser_recursion") from None
     except json.JSONDecodeError as exc:
         raise IntakeError(
             IntakeReason.JSON_INVALID, f"parse_error_line_{exc.lineno}_col_{exc.colno}"
         ) from None
+    except ValueError:
+        # Any other conversion failure (for example a host-specific decimal
+        # limit) is still a stable, fail-closed JSON rejection.
+        raise IntakeError(IntakeReason.JSON_INVALID, "parse_error") from None
     _walk_and_limit(parsed, max_depth=max_depth, max_nodes=max_nodes)
     return parsed
 

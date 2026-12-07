@@ -1,4 +1,4 @@
-"""Authorization records, protected-ledger CAS and evaluation (A02).
+"""Authorization records, protected-ledger CAS and verified-task gating (A02).
 
 Threat boundary
 ---------------
@@ -6,25 +6,39 @@ Authorization may only come from a maintainer (or a fully provenance-verified
 scanner) and is stored in a protected, append-only ledger.  Everything else is
 untrusted data.
 
-An :class:`AuthorizationRecord` binds *all* of the following to one approval:
-repository ID, Issue number, task ID, raw body SHA-256, ordered edit IDs,
-authorizing actor ID, policy revision, authorization revision and the allowed
-path prefixes (scope).  Any change to body, version, scope or policy therefore
-requires a new approval: the old record either fails evaluation or is
-superseded by a CAS append.
+Two independent things must line up before :func:`-evaluate` can allow work:
+
+1. **What was approved.**  An :class:`AuthorizationRecord` binds repository ID,
+   Issue number, task ID, raw body SHA-256, ordered edit IDs, authorizing actor
+   ID, policy revision, authorization revision and the allowed path prefixes.
+2. **What is being executed.**  :func:`verify_task_from_body` parses the exact
+   raw body bytes whose SHA-256 the history fingerprint attests, applies the
+   frozen task schema, recomputes the source-specific ``task_id`` and enforces
+   the protected upstream allowlist.  The resulting :class:`VerifiedTask` is
+   the *only* task form :func:`evaluate` / :func:`authorize` accept, so a task
+   mapping that was never derived from the approved Issue cannot be substituted
+   in.
 
 Fail-closed rules implemented here:
 
 * no record -> ``AUTHORIZATION_MISSING``;
+* missing/malformed ledger-head revision -> ``AUTHORIZATION_STALE`` /
+  ``AUTHORIZATION_INVALID`` (a cached approval can never skip the head check);
 * revoked record -> ``AUTHORIZATION_REVOKED``;
 * stale policy revision / stale authorization revision -> ``AUTHORIZATION_STALE``;
 * body digest or edit-ID mismatch -> ``DIGEST_MISMATCH`` (includes "edit the
   body and revert it byte for byte": the body digest matches but the edit IDs
   moved);
+* scanner-actor approvals additionally require an Issue-bound
+  :class:`~agent_loop.intake.identity.ScannerProvenance`; the actor ID alone is
+  never sufficient;
 * path outside the approved prefixes, absolute paths, ``..`` traversal and
   case-ambiguous matches -> ``SCOPE_DENIED``;
 * a compare-and-swap append/revoke based on a stale revision ->
   :class:`~agent_loop.intake.errors.LedgerConflict`.
+
+Diagnostics never interpolate untrusted path or value text: only fixed codes
+reach the error detail.
 
 ``MemoryLedger`` is the deterministic local implementation for tests and
 offline runs.  Durable/cloud CAS and leases belong to A03; the protocol defined
@@ -36,13 +50,28 @@ from __future__ import annotations
 import math
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Final, Iterable, Mapping, Protocol, Sequence, runtime_checkable
 
+from .envelope import parse_issue_body
 from .errors import IntakeError, IntakeReason, LedgerConflict
 from .fingerprint import HistoryFingerprint
-from .identity import TrustedConfig
-from .taskid import UPSTREAM_SOURCE, expected_upstream_task_id, is_task_id
+from .identity import (
+    ScannerProvenance,
+    TrustedConfig,
+    validate_task_repository,
+    validate_upstream,
+)
+from .schemas import validate_task
+from .strictjson import sha256_hex
+from .taskid import (
+    MAINTAINER_SOURCE,
+    UPSTREAM_SOURCE,
+    compute_maintainer_task_id,
+    is_task_id,
+    verify_upstream_task_id,
+)
 
 __all__ = [
     "AuthorizationDecision",
@@ -50,13 +79,16 @@ __all__ = [
     "AuthorizationRecord",
     "LedgerKey",
     "MemoryLedger",
+    "VerifiedTask",
     "authorization_key",
     "authorize",
     "evaluate",
     "require_scope",
     "scope_covers",
     "scope_denial",
+    "validate_requested_path",
     "validate_scope",
+    "verify_task_from_body",
 ]
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -64,14 +96,18 @@ _EDIT_ID_RE = re.compile(r"^[!-~]{1,128}$")
 _MAX_PATH_LENGTH: Final[int] = 1_024
 _MAX_SCOPE_LENGTH: Final[int] = 512
 
+#: Sentinel that makes :class:`VerifiedTask` constructible only through
+#: :func:`verify_task_from_body`.
+_VERIFIED_TASK_TOKEN: Final[object] = object()
+
 
 def _is_positive_int(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 1
 
 
-def _require_positive_int(value: object, detail: str) -> int:
+def _require_positive_int(value: object, detail: str, reason: IntakeReason = IntakeReason.AUTHORIZATION_INVALID) -> int:
     if not _is_positive_int(value):
-        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, detail)
+        raise IntakeError(reason, detail)
     return value  # type: ignore[return-value]
 
 
@@ -127,7 +163,14 @@ def validate_scope(scope: Iterable[str]) -> tuple[str, ...]:
     return entries
 
 
-def _validate_requested_path(path: object) -> str:
+def validate_requested_path(path: object) -> str:
+    """Validate one candidate path before any scope comparison.
+
+    Rejects absolute paths (including Windows drive letters), backslashes,
+    empty/``.``/``..`` segments, trailing separators/dots and control characters.
+    The diagnostic is a fixed code, never the untrusted path text.
+    """
+
     if not isinstance(path, str) or not path or len(path) > _MAX_PATH_LENGTH:
         raise IntakeError(IntakeReason.SCOPE_DENIED, "path_shape")
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in path):
@@ -172,13 +215,18 @@ def scope_covers(scope: Sequence[str], path: str) -> bool:
 
 
 def require_scope(record: AuthorizationRecord, paths: Iterable[str]) -> tuple[str, ...]:
-    """Raise ``SCOPE_DENIED`` unless every requested path is inside the scope."""
+    """Validate and authorize candidate paths against the record's scope.
 
-    normalized = tuple(_validate_requested_path(path) for path in paths)
+    Every path goes through :func:`validate_requested_path` first, so a path
+    that merely *starts* with an approved prefix but contains ``..`` traversal
+    is rejected exactly like any other out-of-scope path.
+    """
+
+    normalized = tuple(validate_requested_path(path) for path in paths)
     for path in normalized:
         denial = scope_denial(record.scope, path)
         if denial is not None:
-            raise IntakeError(IntakeReason.SCOPE_DENIED, f"{denial}:{path}")
+            raise IntakeError(IntakeReason.SCOPE_DENIED, denial)
     return normalized
 
 
@@ -380,6 +428,117 @@ class MemoryLedger:
 
 
 # ---------------------------------------------------------------------------
+# verified task
+# ---------------------------------------------------------------------------
+
+
+def _freeze_value(value: Any) -> Any:
+    """Recursively freeze a JSON-ish value so a verified task cannot be edited."""
+
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_value(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class VerifiedTask:
+    """A task proven to come from the exact body bytes a fingerprint attests.
+
+    Instances are only constructible through :func:`verify_task_from_body`; the
+    private sentinel makes a hand-assembled task (or a substituted mapping)
+    unusable at the authorization gate.  The embedded task is recursively
+    frozen, so later mutation of the source dictionaries is impossible.
+    """
+
+    task: Mapping[str, Any]
+    body_sha256: str
+    task_id: str
+    source: str
+    repo_full_name: str
+    issue_number: int
+    _token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._token is not _VERIFIED_TASK_TOKEN:
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "unverified_task")
+        if not isinstance(self.task, Mapping):
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_type")
+        if not isinstance(self.body_sha256, str) or not _DIGEST_RE.match(self.body_sha256):
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_digest")
+        if not is_task_id(self.task_id):
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_id")
+        if self.source not in {UPSTREAM_SOURCE, MAINTAINER_SOURCE}:
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_source")
+        if not isinstance(self.repo_full_name, str) or not self.repo_full_name:
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_repository")
+        if not _is_positive_int(self.issue_number):
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_issue")
+        if self.task.get("task_id") != self.task_id:
+            raise IntakeError(IntakeReason.TASK_ID_MISMATCH, "verified_task_binding")
+        if self.task.get("source") != self.source:
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_source_binding")
+        if self.task.get("repository") != self.repo_full_name:
+            raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "verified_task_repository_binding")
+        object.__setattr__(self, "task", _freeze_value(dict(self.task)))
+
+
+def verify_task_from_body(
+    body: bytes | bytearray | memoryview,
+    fingerprint: HistoryFingerprint,
+    trusted: TrustedConfig,
+) -> VerifiedTask:
+    """Derive a verified task from the exact approved body bytes.
+
+    Steps (all fail-closed): raw digest must equal ``fingerprint.body_sha256``;
+    the frozen envelope parser must find one v1 envelope; the frozen task schema
+    must accept the payload; the source-specific ``task_id`` must recompute; the
+    target repository must equal the trusted repository; upstream tasks must
+    match the protected upstream allowlist.
+    """
+
+    if not isinstance(body, (bytes, bytearray, memoryview)):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "body_type")
+    if not isinstance(fingerprint, HistoryFingerprint):
+        raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
+    if not isinstance(trusted, TrustedConfig):
+        raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
+    raw = bytes(body)
+    digest = sha256_hex(raw)
+    if digest != fingerprint.body_sha256:
+        raise IntakeError(IntakeReason.DIGEST_MISMATCH, "body_digest")
+    if fingerprint.repo_id != trusted.repo_id:
+        raise IntakeError(IntakeReason.REPOSITORY_MISMATCH, "fingerprint_repo_id")
+
+    envelope = parse_issue_body(raw)
+    task = dict(envelope.payload)
+    validate_task(task)
+    source = task.get("source")
+    if source == UPSTREAM_SOURCE:
+        verify_upstream_task_id(task)
+        validate_task_repository(task, trusted)
+        validate_upstream(task, trusted)
+    elif source == MAINTAINER_SOURCE:
+        expected = compute_maintainer_task_id(trusted.repo_id, fingerprint.issue_number)
+        if task.get("task_id") != expected:
+            raise IntakeError(IntakeReason.TASK_ID_MISMATCH, "maintainer_task_id")
+        validate_task_repository(task, trusted)
+    else:  # pragma: no cover - frozen schema already restricts ``source``
+        raise IntakeError(IntakeReason.SCHEMA_INVALID, "task_source")
+
+    return VerifiedTask(
+        task=task,
+        body_sha256=digest,
+        task_id=task["task_id"],
+        source=source,
+        repo_full_name=trusted.repo_full_name,
+        issue_number=fingerprint.issue_number,
+        _token=_VERIFIED_TASK_TOKEN,
+    )
+
+
+# ---------------------------------------------------------------------------
 # evaluation
 # ---------------------------------------------------------------------------
 
@@ -422,66 +581,129 @@ def _deny(record: AuthorizationRecord, reason: IntakeReason, detail: str) -> Aut
     )
 
 
+def _scanner_binding_detail(
+    record: AuthorizationRecord,
+    verified: VerifiedTask,
+    fingerprint: HistoryFingerprint,
+    trusted: TrustedConfig,
+    provenance: ScannerProvenance,
+) -> str | None:
+    """Return a fixed mismatch code, or ``None`` when the attestation is bound.
+
+    The attestation itself was produced by the ledger-backed identity gate; here
+    it is re-bound to the trusted scanner identity, the approval record, the
+    verified task and the authoritative fingerprint so a valid attestation for
+    another task/Issue/repository cannot be replayed.
+    """
+
+    scanner = trusted.scanner
+    if not isinstance(provenance, ScannerProvenance):  # pragma: no cover - typed
+        return "provenance_type"
+    if provenance.actor_id != scanner.runner_actor_id:
+        return "provenance_actor"
+    if provenance.app_id != scanner.app_id:
+        return "provenance_app"
+    if provenance.workflow_id != scanner.workflow_id:
+        return "provenance_workflow_id"
+    if provenance.workflow_path != scanner.workflow_path:
+        return "provenance_workflow_path"
+    if provenance.workflow_ref != scanner.workflow_ref:
+        return "provenance_workflow_ref"
+    if provenance.source_repo_id != scanner.repo_id:
+        return "provenance_source_repo"
+    if not _is_positive_int(provenance.run_id) or not _is_positive_int(provenance.run_attempt):
+        return "provenance_run"
+    if provenance.event not in scanner.allowed_events:
+        return "provenance_event"
+    if verified.source != UPSTREAM_SOURCE:
+        # Machine attestations cover scanned upstream tasks, never manual ones.
+        return "provenance_task_source"
+    if provenance.target_repo_id != trusted.repo_id or record.repo_id != trusted.repo_id:
+        return "provenance_repo_id"
+    if provenance.target_repository != trusted.repo_full_name:
+        return "provenance_repository"
+    if provenance.target_issue_number != fingerprint.issue_number:
+        return "provenance_issue"
+    if record.issue_number != provenance.target_issue_number:
+        return "provenance_record_issue"
+    if provenance.task_id != record.task_id or record.task_id != verified.task_id:
+        return "provenance_task_id"
+    if (
+        provenance.body_sha256 != record.body_sha256
+        or record.body_sha256 != fingerprint.body_sha256
+        or verified.body_sha256 != fingerprint.body_sha256
+    ):
+        return "provenance_body_digest"
+    return None
+
+
 def evaluate(
     record: AuthorizationRecord,
-    task: Mapping[str, Any],
+    verified: VerifiedTask,
     fingerprint: HistoryFingerprint,
     now: float,
     *,
     trusted: TrustedConfig,
+    ledger_head_revision: int,
+    scanner_provenance: ScannerProvenance | None = None,
     paths: Sequence[str] = (),
-    latest_revision: int | None = None,
 ) -> AuthorizationDecision:
-    """Evaluate an approval against the current authoritative version.
+    """Evaluate an approval against a *verified* task and authoritative version.
 
-    ``trusted`` supplies the repo ID, full name and current policy revision;
-    ``latest_revision`` lets a caller that may hold a cached record prove it is
-    still the ledger head.  ``paths`` are the candidate paths to authorize
-    (empty means "binding checks only").
+    ``ledger_head_revision`` is the protected ledger head revision for this
+    Issue and is mandatory: an allow decision can never be produced from a
+    cached record without proving it is still the head.  ``scanner_provenance``
+    is mandatory when the approval actor is the scanner machine actor.
     """
 
     if not isinstance(record, AuthorizationRecord):
         raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "record_type")
+    if not isinstance(verified, VerifiedTask):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_type")
     if not isinstance(trusted, TrustedConfig):
         raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
     if not isinstance(fingerprint, HistoryFingerprint):
         raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
-    if not isinstance(task, Mapping):
-        raise IntakeError(IntakeReason.SCHEMA_INVALID, "task_type")
+    head_revision = _require_positive_int(
+        ledger_head_revision,
+        "ledger_head_revision",
+        IntakeReason.AUTHORIZATION_STALE,
+    )
     check_time = _require_finite(now, "now")
 
     if record.repo_id != trusted.repo_id:
         return _deny(record, IntakeReason.REPOSITORY_MISMATCH, "record_repo_id")
-    if task.get("repository") != trusted.repo_full_name:
-        return _deny(record, IntakeReason.REPOSITORY_MISMATCH, "task_repository")
+    if verified.repo_full_name != trusted.repo_full_name:
+        return _deny(record, IntakeReason.REPOSITORY_MISMATCH, "verified_task_repository")
     if fingerprint.repo_id != trusted.repo_id:
         return _deny(record, IntakeReason.REPOSITORY_MISMATCH, "fingerprint_repo_id")
+    if verified.issue_number != fingerprint.issue_number:
+        return _deny(record, IntakeReason.HISTORY_DRIFT, "verified_task_issue")
     if record.issue_number != fingerprint.issue_number:
         return _deny(record, IntakeReason.HISTORY_DRIFT, "issue_number")
-    if record.task_id != task.get("task_id"):
+    if verified.body_sha256 != fingerprint.body_sha256:
+        return _deny(record, IntakeReason.DIGEST_MISMATCH, "task_body_digest")
+    if record.task_id != verified.task_id:
         return _deny(record, IntakeReason.TASK_ID_MISMATCH, "record_task_id")
-    if task.get("source") == UPSTREAM_SOURCE:
-        # The protocol ID must still match the task's own fields: a forged or
-        # stale task object cannot be carried by a matching approval ID.
-        try:
-            recomputed = expected_upstream_task_id(task)
-        except IntakeError:
-            return _deny(record, IntakeReason.TASK_ID_INVALID, "task_fields")
-        if task.get("task_id") != recomputed:
-            return _deny(record, IntakeReason.TASK_ID_MISMATCH, "task_fields")
-    if (
-        record.actor_id not in trusted.maintainer_actor_ids
-        and record.actor_id != trusted.scanner.runner_actor_id
-    ):
-        # An approval by an actor that is no longer trusted (policy/config
-        # change) is stale authority, not a valid approval.
+
+    if record.actor_id in trusted.maintainer_actor_ids:
+        pass
+    elif record.actor_id == trusted.scanner.runner_actor_id:
+        if scanner_provenance is None:
+            return _deny(record, IntakeReason.SCANNER_PROVENANCE_MISMATCH, "provenance_required")
+        detail = _scanner_binding_detail(record, verified, fingerprint, trusted, scanner_provenance)
+        if detail is not None:
+            return _deny(record, IntakeReason.SCANNER_PROVENANCE_MISMATCH, detail)
+    else:
         return _deny(record, IntakeReason.AUTHOR_NOT_TRUSTED, "record_actor")
+
     if record.is_revoked:
         return _deny(record, IntakeReason.AUTHORIZATION_REVOKED, "revoked")
+    if record.authorization_revision != head_revision:
+        # A retained/cached approval is not the current authority.
+        return _deny(record, IntakeReason.AUTHORIZATION_STALE, "revision_not_latest")
     if record.policy_revision != trusted.policy_revision:
         return _deny(record, IntakeReason.AUTHORIZATION_STALE, "policy_revision")
-    if latest_revision is not None and record.authorization_revision != latest_revision:
-        return _deny(record, IntakeReason.AUTHORIZATION_STALE, "revision_not_latest")
     if check_time < record.issued_at:
         return _deny(record, IntakeReason.AUTHORIZATION_STALE, "issued_at_in_future")
     if record.body_sha256 != fingerprint.body_sha256:
@@ -493,34 +715,38 @@ def evaluate(
     if paths:
         for path in paths:
             try:
-                normalized = _validate_requested_path(path)
+                normalized = validate_requested_path(path)
             except IntakeError as exc:
                 # A malformed candidate path is still a scope rejection, not a
                 # crash: evaluation always answers "allow" or a specific reason.
                 return _deny(record, IntakeReason.SCOPE_DENIED, exc.detail)
             denial = scope_denial(record.scope, normalized)
             if denial is not None:
-                return _deny(record, IntakeReason.SCOPE_DENIED, f"{denial}:{normalized}")
+                return _deny(record, IntakeReason.SCOPE_DENIED, denial)
     return _allow(record)
 
 
 def authorize(
     ledger: AuthorizationLedger,
-    task: Mapping[str, Any],
+    verified: VerifiedTask,
     fingerprint: HistoryFingerprint,
     now: float,
     *,
     trusted: TrustedConfig,
+    scanner_provenance: ScannerProvenance | None = None,
     paths: Sequence[str] = (),
 ) -> AuthorizationDecision:
-    """Fetch the ledger head for this Issue and evaluate it.
+    """Fetch the ledger head for this Issue and evaluate the verified task.
 
     A missing record is ``AUTHORIZATION_MISSING``: absence of an approval is a
-    rejection, never an implicit allow.
+    rejection, never an implicit allow.  The head revision comes from the
+    protected ledger, not from the caller or the record.
     """
 
     if not hasattr(ledger, "latest"):
         raise IntakeError(IntakeReason.LEDGER_INVALID, "ledger_type")
+    if not isinstance(verified, VerifiedTask):
+        raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "verified_task_type")
     if not isinstance(fingerprint, HistoryFingerprint):
         raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
     if not isinstance(trusted, TrustedConfig):
@@ -531,10 +757,11 @@ def authorize(
         raise IntakeError(IntakeReason.AUTHORIZATION_MISSING, "no_record")
     return evaluate(
         latest,
-        task,
+        verified,
         fingerprint,
         now,
         trusted=trusted,
+        ledger_head_revision=latest.authorization_revision,
+        scanner_provenance=scanner_provenance,
         paths=paths,
-        latest_revision=latest.authorization_revision,
     )

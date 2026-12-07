@@ -8,6 +8,7 @@ import unittest
 from agent_loop.intake.errors import IntakeError, IntakeReason
 from agent_loop.intake.strictjson import (
     MAX_DEPTH,
+    MAX_INTEGER_DIGITS,
     MAX_NODES,
     canonical_json_bytes,
     loads_strict,
@@ -111,6 +112,34 @@ class LoadsStrictTest(unittest.TestCase):
         document = '{"a": "' + "x" * 300_000 + '"}'
         with expect_reason(IntakeReason.JSON_TOO_LARGE):
             loads_strict(document)
+
+    def test_integer_digit_bound(self) -> None:
+        accepted = '{"a": ' + "9" * MAX_INTEGER_DIGITS + "}"
+        self.assertEqual(loads_strict(accepted)["a"], int("9" * MAX_INTEGER_DIGITS))
+        for token in ("9" * (MAX_INTEGER_DIGITS + 1), "9" * 5000, "-" + "9" * 5000):
+            with self.subTest(length=len(token)):
+                with expect_reason(IntakeReason.JSON_INTEGER_TOO_LARGE):
+                    loads_strict('{"a": ' + token + "}")
+
+    def test_oversized_integer_is_stable_reason_not_value_error(self) -> None:
+        # CPython's own decimal limit is host configuration; the strict parser
+        # must reject the token with a stable intake reason instead of letting a
+        # bare ValueError escape.
+        error = None
+        try:
+            loads_strict('{"a": ' + "9" * 5000 + "}")
+        except Exception as exc:  # noqa: BLE001 - assert the exact class/reason
+            error = exc
+        self.assertIsInstance(error, IntakeError)
+        self.assertIs(error.reason, IntakeReason.JSON_INTEGER_TOO_LARGE)
+        self.assertNotIn("Exceeds the limit", str(error))
+
+    def test_oversized_integer_in_array_and_nested(self) -> None:
+        token = "9" * 5000
+        for document in ("[" + token + "]", '{"a": {"b": [' + token + "]}}"):
+            with self.subTest(document=document[:20]):
+                with expect_reason(IntakeReason.JSON_INTEGER_TOO_LARGE):
+                    loads_strict(document)
 
     def test_unsupported_payload_type(self) -> None:
         with self.assertRaises(TypeError):
