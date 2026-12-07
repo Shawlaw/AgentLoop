@@ -34,6 +34,8 @@ CANARY_CAPABILITY_TOKEN = "synthetic-canary-capability-a01-0001"
 #: grammar, used to exercise token-as-key / token-as-session boundaries.
 #: Built by concatenation so no secret-looking literal appears in the tree.
 ALNUM_CAPABILITY_TOKEN = "canarytoken" + "000000000001"
+#: Decimal-only token used to exercise numeric serialization/reflection paths.
+NUMERIC_CAPABILITY_TOKEN = "1234567890" + "123456"
 
 MODEL = "opencode-go/mock-model"
 OTHER_MODEL = "opencode-go/other-model"

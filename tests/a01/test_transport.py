@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import unittest
-from datetime import timedelta
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 
 from agent_loop.providers.opencode_go import (
     ALLOWED_METHODS,
@@ -36,6 +37,24 @@ from . import support
 REQUEST_UA = support.USER_AGENT
 
 
+class _UnexpandableMapping(Mapping):
+    """Mapping whose iteration must never be reached for oversized input."""
+
+    def __init__(self) -> None:
+        self.iterated = False
+
+    def __len__(self) -> int:
+        return 1_000_000
+
+    def __iter__(self):
+        self.iterated = True
+        raise AssertionError("oversized mapping must be rejected by len()")
+
+    def __getitem__(self, key: object) -> object:
+        self.iterated = True
+        raise AssertionError("oversized mapping must be rejected by len()")
+
+
 class BrokerRequestTests(unittest.TestCase):
     def test_valid_request_is_normalized_and_immutable(self) -> None:
         request = support.broker_request(method="post")
@@ -59,21 +78,37 @@ class BrokerRequestTests(unittest.TestCase):
     def test_session_header_is_never_accepted_from_headers(self) -> None:
         for name in (SESSION_HEADER, SESSION_HEADER.upper(), "X-OpenCode-Session"):
             with self.subTest(name=name):
-                headers = support.request_headers(**{name: support.SESSION_VALUE})
+                headers = {"content-type": "application/json", name: support.SESSION_VALUE}
                 with self.assertRaises(HeaderForbidden) as caught:
                     support.broker_request(headers=headers)
                 self.assertIs(caught.exception.reason, ReasonCode.HEADER_FORBIDDEN)
 
     def test_non_allowlisted_and_credential_headers_are_rejected(self) -> None:
-        for name in ("x-custom", "content-length", "host", "connection"):
+        for name in ("x-custom", "content-length", "host", "connection", "authorization", "cookie"):
             with self.subTest(name=name):
-                headers = support.request_headers(**{name: "value"})
+                headers = {"content-type": "application/json", name: "value"}
                 with self.assertRaises(HeaderForbidden):
                     support.broker_request(headers=headers)
         for name in ("authorization", "cookie", "set-cookie", "proxy-authorization"):
             with self.subTest(name=name):
                 with self.assertRaises(HeaderForbidden):
                     support.broker_request(headers={name: "canary"})
+
+    def test_rejects_too_many_request_headers_before_copying(self) -> None:
+        headers = {
+            "content-type": "application/json",
+            "user-agent": REQUEST_UA,
+            "x-extra": "value",
+        }
+        with self.assertRaises(ConfigInvalid) as caught:
+            support.broker_request(headers=headers)
+        self.assertIn("headers:count", caught.exception.detail)
+
+        evil = _UnexpandableMapping()
+        with self.assertRaises(ConfigInvalid) as caught:
+            support.broker_request(headers=evil)  # type: ignore[arg-type]
+        self.assertIn("headers:count", caught.exception.detail)
+        self.assertFalse(evil.iterated)
 
     def test_session_is_required_and_validated(self) -> None:
         with self.assertRaises(ConfigInvalid):
@@ -188,8 +223,7 @@ class BrokerRequestTests(unittest.TestCase):
     def test_rejects_malformed_headers_and_body(self) -> None:
         for headers in (
             {"bad header": "value"},
-            {"x-a": "line\nbreak"},
-            {"x-a": "café"},
+            {"header:name": "value"},
             {1: "value"},
             {"x-a": 1},
             "x-a: b",
@@ -197,6 +231,13 @@ class BrokerRequestTests(unittest.TestCase):
             with self.subTest(headers=headers):
                 with self.assertRaises(ConfigInvalid):
                     support.broker_request(headers=headers)
+        # Value malformation under an allowlisted name is a config error; a
+        # non-allowlisted name is rejected by the allowlist first.
+        with self.assertRaises(ConfigInvalid) as caught:
+            support.broker_request(headers={"content-type": "application/json", "user-agent": "bad\nvalue"})
+        self.assertIn("value_charset", caught.exception.detail)
+        with self.assertRaises(HeaderForbidden):
+            support.broker_request(headers={"content-type": "application/json", "x-a": "bad\nvalue"})
         for body in ("text", 42, None):
             with self.subTest(body=body):
                 with self.assertRaises(ConfigInvalid):
@@ -372,6 +413,26 @@ class BrokerTransportTests(unittest.TestCase):
                 with self.assertRaises(ConfigInvalid):
                     transport.send(request)
                 self.assertEqual(egress.calls, [])
+
+    def test_handoff_rejects_oversized_header_mapping_early(self) -> None:
+        transport, egress = self.transport()
+        request = support.broker_request()
+        evil = _UnexpandableMapping()
+        object.__setattr__(request, "headers", evil)
+        with self.assertRaises(ConfigInvalid) as caught:
+            transport.send(request)
+        self.assertIn("headers:count", caught.exception.detail)
+        self.assertFalse(evil.iterated)
+        self.assertEqual(egress.calls, [])
+
+    def test_boundary_clock_deadline_overflow_is_stable(self) -> None:
+        transport, egress = self.transport(
+            clock=lambda: datetime.max.replace(tzinfo=timezone.utc)
+        )
+        with self.assertRaises(DeadlineExceeded) as caught:
+            transport.send(support.broker_request())
+        self.assertIs(caught.exception.reason, ReasonCode.DEADLINE_EXCEEDED)
+        self.assertEqual(egress.calls, [])
 
     def test_handoff_revalidates_mutated_session_string(self) -> None:
         transport, egress = self.transport()

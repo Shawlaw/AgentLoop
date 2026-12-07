@@ -51,10 +51,21 @@ _SNAPSHOT_KEYS: Final = frozenset({"windows"})
 _WINDOW_INDEX: Final = {kind: index for index, kind in enumerate(WINDOW_KINDS)}
 _RESET_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
 #: Only the IMF-fixdate form is accepted for Retry-After; obsolete RFC 850 /
-#: asctime forms are rejected as untrusted (fail closed).
+#: asctime forms are rejected as untrusted (fail closed).  The weekday is
+#: captured so its spelling/calendar agreement can be validated.
 _HTTP_DATE_RE: Final = re.compile(
-    r"^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$"
 )
+_WEEKDAY_NAMES: Final = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _safe_add_seconds(now: datetime, seconds: float) -> datetime | None:
+    """Add a bounded delay, returning None when the timestamp is not representable."""
+
+    try:
+        return now + timedelta(seconds=seconds)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _require_utc_now(now: object, name: str) -> datetime:
@@ -301,7 +312,8 @@ def _parse_retry_after(
         except (ValueError, OverflowError):
             return None, False
     else:
-        if not _HTTP_DATE_RE.fullmatch(raw):
+        match = _HTTP_DATE_RE.fullmatch(raw)
+        if match is None:
             return None, False
         try:
             moment = parsedate_to_datetime(raw)
@@ -311,8 +323,13 @@ def _parse_retry_after(
         if moment.tzinfo is None or offset is None:
             return None, False
         try:
-            delay = (moment.astimezone(timezone.utc) - now).total_seconds()
+            moment_utc = moment.astimezone(timezone.utc)
+            delay = (moment_utc - now).total_seconds()
         except (OverflowError, ValueError):
+            return None, False
+        # The weekday must be a real abbreviation and agree with the calendar
+        # date; parser libraries otherwise discard a mismatched weekday.
+        if _WEEKDAY_NAMES[moment_utc.weekday()] != match.group(1):
             return None, False
         if delay <= 0:
             return None, False
@@ -320,10 +337,10 @@ def _parse_retry_after(
     if delay > policy.max_retry_after_s:
         delay = policy.max_retry_after_s
         clamped = True
-    try:
-        return now + timedelta(seconds=delay), clamped
-    except (OverflowError, ValueError):
+    retry_at = _safe_add_seconds(now, delay)
+    if retry_at is None:
         return None, False
+    return retry_at, clamped
 
 
 def _retry_candidates(
@@ -401,9 +418,10 @@ def classify(
         if retry_at is not None:
             reason = REASON_RETRY_AFTER_CLAMPED if clamped else REASON_RATE_LIMITED
             return QuotaDecision(DecisionKind.RATE_LIMITED, retry_at, clamped, reason)
+        bounded_backoff = _safe_add_seconds(now_utc, policy.bounded_backoff_s)
         return QuotaDecision(
             DecisionKind.RATE_LIMITED,
-            now_utc + timedelta(seconds=policy.bounded_backoff_s),
+            bounded_backoff,
             True,
             REASON_RATE_LIMITED_NO_RESET,
         )

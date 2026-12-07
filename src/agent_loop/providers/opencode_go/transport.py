@@ -57,6 +57,7 @@ from .session import SESSION_HEADER, SessionId
 
 ALLOWED_METHODS: Final = frozenset({"GET", "POST"})
 REQUEST_HEADER_ALLOWLIST: Final = frozenset({"content-type", "user-agent"})
+MAX_REQUEST_HEADERS: Final = len(REQUEST_HEADER_ALLOWLIST)
 MAX_PATH_CHARS: Final = 2048
 MAX_ORIGIN_CHARS: Final = 512
 MAX_HEADER_VALUE_CHARS: Final = 4096
@@ -135,6 +136,45 @@ def is_json_content_type(value: object) -> bool:
         return False
     charset = match.group(1) if match.group(1) is not None else match.group(2)
     return charset.lower() == "utf-8"
+
+
+def _normalize_request_headers(headers: object) -> dict[str, str]:
+    """Bounded request-header normalization (R4/A01-R3-08).
+
+    Rejects oversized mappings from ``len()`` and rejects each entry as soon
+    as its name is not allowlisted, *before* copying/validating the rest of a
+    hostile replacement mapping.  Only the two allowlisted request headers are
+    ever accumulated, and the session header is never accepted from a caller.
+    """
+
+    if not isinstance(headers, Mapping):
+        raise ConfigInvalid("headers:type")
+    try:
+        count = len(headers)
+    except TypeError:
+        raise ConfigInvalid("headers:type") from None
+    if count > MAX_REQUEST_HEADERS:
+        raise ConfigInvalid("headers:count")
+    normalized: dict[str, str] = {}
+    for raw_name, raw_value in headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            raise ConfigInvalid("headers:types")
+        name = raw_name.lower()
+        if not _HEADER_NAME_RE.fullmatch(name) or len(name) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("headers:name_shape")
+        if name == SESSION_HEADER:
+            # Derived from the validated session at handoff, never caller-supplied.
+            raise HeaderForbidden("header.session")
+        if name not in REQUEST_HEADER_ALLOWLIST:
+            raise HeaderForbidden("header.not_allowed")
+        if len(raw_value) > MAX_HEADER_VALUE_CHARS:
+            raise ConfigInvalid("headers:length")
+        if not _is_printable(raw_value):
+            raise ConfigInvalid("headers:value_charset")
+        if name in normalized:
+            raise ConfigInvalid("headers:duplicate")
+        normalized[name] = raw_value
+    return normalized
 
 
 def _normalize_headers(headers: object) -> dict[str, str]:
@@ -230,15 +270,9 @@ def _validate_session(session: object) -> SessionId:
 
 
 def _validate_handoff_headers(headers: object, method: str) -> dict[str, str]:
-    """Revalidate every header value and enforce the handoff allowlist."""
+    """Revalidate every header value and enforce the handoff allowlist (bounded)."""
 
-    normalized = _normalize_headers(headers)
-    for name in normalized:
-        if name == SESSION_HEADER:
-            # Derived from the validated session at handoff, never caller-supplied.
-            raise HeaderForbidden("header.session")
-        if name not in REQUEST_HEADER_ALLOWLIST:
-            raise HeaderForbidden("header.not_allowed")
+    normalized = _normalize_request_headers(headers)
     content_type = normalized.get("content-type")
     if content_type is None:
         if method == "POST":
@@ -312,12 +346,7 @@ class BrokerRequest:
         object.__setattr__(self, "method", method)
         object.__setattr__(self, "path", _validate_path(self.path))
 
-        headers = _normalize_headers(self.headers)
-        for name in headers:
-            if name == SESSION_HEADER:
-                raise HeaderForbidden("header.session")
-            if name not in REQUEST_HEADER_ALLOWLIST:
-                raise HeaderForbidden("header.not_allowed")
+        headers = _normalize_request_headers(self.headers)
         if "content-type" in headers and not is_json_content_type(headers["content-type"]):
             raise ConfigInvalid("request.content_type")
         if method == "POST" and "content-type" not in headers:
@@ -564,7 +593,12 @@ class BrokerTransport:
         )
 
     def _deadline(self, deadline: datetime | None) -> datetime:
-        derived = _now_utc(self._clock) + timedelta(seconds=self._pin.max_total_s)
+        try:
+            derived = _now_utc(self._clock) + timedelta(seconds=self._pin.max_total_s)
+        except (OverflowError, ValueError):
+            # An injected clock near datetime.max cannot produce a representable
+            # deadline; fail closed instead of raising a raw OverflowError.
+            raise DeadlineExceeded("request.deadline") from None
         if deadline is None:
             return derived
         if not isinstance(deadline, datetime):
@@ -610,6 +644,7 @@ class MockTransport:
 __all__ = [
     "ALLOWED_METHODS",
     "REQUEST_HEADER_ALLOWLIST",
+    "MAX_REQUEST_HEADERS",
     "MAX_RESPONSE_HEADERS",
     "BrokerRequest",
     "BrokerResponse",

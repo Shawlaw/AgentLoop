@@ -253,5 +253,35 @@ class TaskResultNegativeTests(unittest.TestCase):
             )
 
 
+class ValidateFieldsWithoutUsageTests(unittest.TestCase):
+    def test_returns_model_for_valid_non_usage_fields(self) -> None:
+        obj = support.missing_usage_result_object()
+        self.assertEqual(
+            TaskResult.validate_fields_without_usage(obj, expected_session=SESSION),
+            support.MODEL,
+        )
+
+    def test_rejects_invalid_non_usage_fields(self) -> None:
+        cases = [
+            {"status": "done"},
+            {"summary": "line\nbreak"},
+            {"files_changed": ["/etc/passwd"]},
+            {"model": ""},
+            {"session_id": "different-session-0001"},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                obj = support.missing_usage_result_object(**overrides)
+                with self.assertRaises(ProtocolViolation):
+                    TaskResult.validate_fields_without_usage(obj, expected_session=SESSION)
+
+    def test_rejects_wrong_key_set(self) -> None:
+        obj = support.missing_usage_result_object()
+        obj["extra"] = "value"
+        with self.assertRaises(ProtocolViolation) as caught:
+            TaskResult.validate_fields_without_usage(obj, expected_session=SESSION)
+        self.assertIn("fields", caught.exception.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

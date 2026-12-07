@@ -55,7 +55,7 @@ from .errors import (
     TransportTimeout,
     UnknownUsage,
 )
-from .result import TaskResult
+from .result import RESULT_KEYS_WITHOUT_USAGE, TaskResult
 from .session import (
     DEFAULT_USER_AGENT,
     SESSION_HEADER,
@@ -94,10 +94,6 @@ _TASK_ID_RE: Final = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _ROLE_RE: Final = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TOKEN_MIN_CHARS: Final = 16
 TOKEN_MAX_CHARS: Final = 512
-
-_RESULT_KEYS_WITHOUT_USAGE: Final = frozenset(
-    {"status", "summary", "files_changed", "model", "session_id"}
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,20 +221,26 @@ class OpenCodeGoClient:
         """
 
         self._pin.require_verified()
-        self._check_capability(capability)
+        self._check_capability(capability, self._now())
 
         model, task = self._validate_payload(payload)
         self._pin.require_model(model)
 
         if session is None:
-            session_id = self._mint_session()
+            validated_session = self._mint_session()
         else:
-            session_id = SessionId.coerce(session)
-        # Caller-selected session/user-agent values must not carry the known
-        # capability token either; rejection happens before any transport call.
-        self._reject_outbound_token(capability.token, session_id, self._user_agent)
+            validated_session = SessionId.coerce(session)
+        # Detach the validated value: the caller's SessionId object may be
+        # mutated afterwards; every later use reads this immutable instance.
+        session_id = SessionId(validated_session.value)
 
         body = self._build_body(model, task, capability)
+        # Caller-selected session/user-agent/model values and the serialized
+        # body (including numeric forms of a decimal-only token) must not carry
+        # the known capability token; rejection happens before any transport.
+        self._reject_outbound_token(
+            capability.token, session_id.value, self._user_agent, model, body
+        )
         headers = build_headers(session_id, self._user_agent)
         # The session travels as a validated field; its header is derived at
         # broker handoff and may not be caller-injected.
@@ -252,13 +254,19 @@ class OpenCodeGoClient:
             session=session_id,
         )
 
-        deadline = self._now() + timedelta(seconds=self._pin.max_total_s)
+        now = self._now()
+        try:
+            deadline = now + timedelta(seconds=self._pin.max_total_s)
+        except (OverflowError, ValueError):
+            raise DeadlineExceeded("client.deadline") from None
         attempt = 1
         while True:
-            # Inclusive expiry boundary, immediately before each attempt.
-            if self._now() >= deadline:
+            # One current timestamp for both pre-dispatch checks; the inclusive
+            # expiry boundary refuses an attempt at exactly the deadline.
+            now = self._now()
+            if now >= deadline:
                 raise DeadlineExceeded("client.deadline")
-            self._check_capability(capability)
+            self._check_capability(capability, now)
             response = self._send(request, deadline)
             if self._now() >= deadline:
                 raise DeadlineExceeded("response.deadline")
@@ -292,10 +300,10 @@ class OpenCodeGoClient:
             raise ConfigInvalid("clock.invalid")
         return now.astimezone(timezone.utc)
 
-    def _check_capability(self, capability: object) -> None:
+    def _check_capability(self, capability: object, now: datetime) -> None:
         if not isinstance(capability, Capability):
             raise ConfigInvalid("capability.type")
-        if capability.expires_at <= self._now():
+        if capability.expires_at <= now:
             raise AuthBlocked("capability.expired")
 
     def _mint_session(self) -> SessionId:
@@ -319,19 +327,28 @@ class OpenCodeGoClient:
         return model, payload["task"]
 
     @staticmethod
-    def _reject_outbound_token(token: str, session_id: SessionId, user_agent: str) -> None:
-        """Reject the known capability token in caller-controlled wire fields.
+    def _reject_outbound_token(
+        token: str, session_value: str, user_agent: str, model: str, body: bytes
+    ) -> None:
+        """Reject the known capability token in every outbound field.
 
-        This closes the paths that do not go through the task projection: the
-        caller-selected session id and the configured user agent are sent to
-        the provider verbatim, so an echoed token there would leak the
-        supervisor credential.
+        This covers the caller-selected session and user-agent, the allowlisted
+        model value and the *serialized* body (so a decimal-only token that was
+        supplied as a JSON integer is still caught).
         """
 
-        if token in session_id.value:
+        if token in session_value:
             raise ProtocolViolation("session.capability_reflection")
         if token in user_agent:
             raise ProtocolViolation("user_agent.capability_reflection")
+        if token in model:
+            raise ProtocolViolation("model.capability_reflection")
+        try:
+            body_text = body.decode("ascii")
+        except UnicodeDecodeError:
+            raise ProtocolViolation("payload.capability_reflection") from None
+        if token in body_text:
+            raise ProtocolViolation("payload.capability_reflection")
 
     def _build_body(self, model: str, task: object, capability: Capability) -> bytes:
         # Size the envelope exactly (compact, ASCII-only) before the task
@@ -392,14 +409,12 @@ class OpenCodeGoClient:
                 response.body, session_id, max_bytes=self._pin.max_response_bytes
             )
         except ProtocolViolation:
-            # Strict TaskResult validation stays in force, but an otherwise
-            # valid success response that simply lacks usage is an unknown
-            # quota outcome, not a protocol violation: surface UNKNOWN_USAGE so
-            # the caller performs a manual check.
-            if self._is_missing_usage_response(
-                response.body, session_id, self._pin.max_response_bytes
-            ):
-                raise UnknownUsage("usage.missing") from None
+            # Strict TaskResult validation stays in force.  Only an *otherwise
+            # valid* success response that merely lacks usage is an unknown
+            # quota outcome; the non-usage fields are revalidated through the
+            # same TaskResult field rules and the model allowlist first, so an
+            # invalid status/summary/files/model can never be relabeled.
+            self._raise_for_missing_usage(response.body, session_id)
             raise
         decision = classify(
             200,
@@ -414,21 +429,34 @@ class OpenCodeGoClient:
         self._reject_capability_reflection(result, capability.token)
         return result
 
-    @staticmethod
-    def _is_missing_usage_response(
-        payload: bytes, session_id: SessionId, max_bytes: int
-    ) -> bool:
+    def _raise_for_missing_usage(self, payload: bytes, session_id: SessionId) -> None:
+        """Raise ``UnknownUsage`` only for an otherwise-valid usage omission.
+
+        Returns silently when the payload is not a result object with exactly
+        the five non-usage fields, so the caller re-raises the original
+        protocol violation.
+        """
+
         try:
-            data = strict_load_object(payload, max_bytes=max_bytes)
+            data = strict_load_object(payload, max_bytes=self._pin.max_response_bytes)
         except JsonRejected:
-            return False
-        if set(data.keys()) != _RESULT_KEYS_WITHOUT_USAGE:
-            return False
-        return data.get("session_id") == session_id.value
+            return
+        if not isinstance(data, dict) or set(data.keys()) != RESULT_KEYS_WITHOUT_USAGE:
+            # Not the usage-omission shape: keep the original protocol error.
+            return
+        model = TaskResult.validate_fields_without_usage(
+            data, expected_session=session_id
+        )
+        self._pin.require_model(model)
+        raise UnknownUsage("usage.missing")
 
     @staticmethod
     def _reject_capability_reflection(result: TaskResult, token: str) -> None:
         haystacks = [result.summary, result.model, result.session_id, *result.files_changed]
+        for window in result.usage.windows:
+            # A decimal-only token can be reflected inside a usage counter.
+            haystacks.append(str(window.remaining))
+            haystacks.append(str(window.limit))
         for value in haystacks:
             if token in value:
                 raise ProtocolViolation("result.capability_reflection")

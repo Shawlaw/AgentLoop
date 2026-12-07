@@ -57,32 +57,39 @@ before returning any response.
    `cli_version: null` / `cli_sha256: null` - no invented facts.
 2. **No credentials in the adapter.** The broker handoff builds an immutable
    snapshot of the exact fields to be sent: every header **value** (not just
-   its name) is revalidated against the allowlist, the session's underlying
-   string is revalidated, and the session header is derived from that validated
-   `SessionId`. Replacement mappings or mutated `SessionId` instances therefore
-   cannot reach egress (zero-egress tests). Callers cannot inject the session
+   its name) is revalidated against a bounded allowlist (oversized replacement
+   mappings are rejected by `len()`/the first disallowed entry before being
+   copied), the session's underlying string is revalidated, and the session
+   header is derived from that validated `SessionId`. The client detaches the
+   validated session value once and uses only that detached value for token
+   screening, transport and response correlation, so a caller cannot mutate
+   the session object after validation. Callers cannot inject the session
    header, `authorization`, `cookie` or transport-control headers. The
    capability token is checked for expiry before every attempt, masked to
-   `role=... task=<first 8>`, rejected in outbound task keys/values, in the
-   caller-selected session and user-agent, and in provider results (including
-   `session_id` echoes).
+   `role=... task=<first 8>`, and rejected in outbound task keys/values, in the
+   serialized body (covering decimal-only tokens supplied as JSON integers),
+   in the caller-selected session/user-agent, and in the allowlisted model
+   value, as well as in provider results (summary, files, model, session_id and
+   usage counters).
 3. **Control-plane projection before serialization.** `project_task()` copies
    caller data into a detached JSON-only tree: credential-shaped field names
    (e.g. `api_key`, `client_secret`, `privateKey`) and the capability token are
    rejected at any depth (keys included), mapping keys must be strings with
    no lone surrogates, and integers are bit-bounded before `str()`. Depth/node/
    string budgets and an **exact compact-ASCII-JSON byte budget** (mirroring
-   `ensure_ascii=True` escaping, envelope reserved by the client) are enforced
-   before the encoder builds a body. Callers must still apply data
-   minimisation; the projection cannot detect an arbitrary secret under a
-   benign field name.
+   `ensure_ascii=True` escaping, including the client envelope) are enforced
+   before the encoder builds the task fragment; a test spies on `json.dumps`
+   to prove the task fragment is never serialized when the envelope budget is
+   exceeded. Callers must still apply data minimisation; the projection cannot
+   detect an arbitrary secret under a benign field name.
 4. **Exact egress allowlist.** Requests are accepted only for an exact
    `https://host[:port]` pin origin, a relative path (never a URL, no dot
    segments, no percent-escapes that could decode to a separator/delimiter -
-   including DEL, `?` and `#`) and `GET`/`POST`; responses over the aggregate
-   header+body budget, over the header count bound, or with any `3xx` redirect
-   are refused (`REDIRECT_REFUSED`), unrelated to whether `Location` is
-   present.
+   including DEL, `?` and `#`) and `GET`/`POST`; request headers are limited to
+   the two-header allowlist with a count bound checked before copying;
+   responses over the aggregate header+body budget, over the header count
+   bound, or with any `3xx` redirect are refused (`REDIRECT_REFUSED`),
+   unrelated to whether `Location` is present.
 5. **Strict untrusted-data parsing.** Duplicate JSON keys, unknown/missing
    fields, non-finite numbers, BOM/non-UTF-8, explicit JSON depth overruns,
    naive or UTC-overflowing timestamps, oversize payloads and ambiguous paths
@@ -91,22 +98,28 @@ before returning any response.
    (1..3), never past the run deadline, and with capability expiry rechecked
    before every attempt. The run deadline is the pin-derived
    `now + max_total_s`; the broker transport forwards the **earlier** of the
-   caller deadline and its pin-derived deadline. The client checks the
-   inclusive expiry boundary immediately before each send and again after the
-   transport returns (a late `200` is refused). `429`, timeouts and unknown
-   outcomes are never retried; timeouts map to
-   `POSSIBLY_BILLED_TIMEOUT` and expired deadlines to `DEADLINE_EXCEEDED`.
+   caller deadline and its pin-derived deadline. Each attempt reads the clock
+   **once** and uses that single timestamp for both the inclusive deadline
+   check and the capability check, then checks the inclusive deadline again
+   after the transport returns (a late `200` is refused). Deadline/backoff
+   arithmetic near `datetime.max` fails closed (`DEADLINE_EXCEEDED` or an
+   unscheduled manual-review quota decision) instead of raising
+   `OverflowError`. `429`, timeouts and unknown outcomes are never retried;
+   timeouts map to `POSSIBLY_BILLED_TIMEOUT`.
 7. **429 bounded/trusted reset.** Only future `Retry-After` (numeric seconds
    or IMF-fixdate HTTP-date) and future usage resets are trusted, producing
    `RATE_LIMITED.retry_at` = latest applicable reset; with no valid candidate
    the adapter asks for a bounded backoff **and**
-   `requires_manual_check=True`. HTTP-date parsing is form-validated and its
-   UTC/arithmetic guarded; non-future dates are untrusted (numeric `0` keeps
-   its explicit "retry now" meaning). Expired resets are never trusted.
+   `requires_manual_check=True` (with `retry_at=None` when that backoff is not
+   representable). HTTP-date values are form-validated: the weekday must be a
+   real abbreviation and agree with the calendar date, UTC conversion and
+   arithmetic are guarded, and non-future dates are untrusted (numeric `0`
+   keeps its explicit "retry now" meaning). Expired resets are never trusted.
    Exhausted usage yields `QUOTA_EXHAUSTED`; missing usage on a `200` is
-   surfaced as `UNKNOWN_USAGE` for manual review (under every policy) while
-   `TaskResult` keeps its strict `usage` requirement. No pay-as-you-go
-   fallback.
+   surfaced as `UNKNOWN_USAGE` for manual review (under every policy) only
+   after the remaining fields pass the same strict result validation and the
+   model allowlist; `TaskResult` keeps its strict `usage` requirement. No
+   pay-as-you-go fallback.
 8. **Metadata-only `repr`.** `BrokerRequest`, `BrokerResponse`, `TaskResult`
    (including the provider-supplied `model` value) and `Capability` render only
    counts/ids/status: no bodies, header values, summary text, model text,

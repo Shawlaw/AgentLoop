@@ -16,6 +16,7 @@ details never echo field values.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final
@@ -34,6 +35,11 @@ MAX_SESSION_CHARS: Final = 128
 _RESULT_KEYS: Final = frozenset(
     {"status", "summary", "files_changed", "usage", "model", "session_id"}
 )
+_RESULT_KEYS_WITHOUT_USAGE: Final = frozenset(
+    {"status", "summary", "files_changed", "model", "session_id"}
+)
+#: Public name used by the client's missing-usage fallback.
+RESULT_KEYS_WITHOUT_USAGE: Final = _RESULT_KEYS_WITHOUT_USAGE
 
 
 class TaskStatus(str, Enum):
@@ -185,6 +191,34 @@ class TaskResult:
         return result
 
     @classmethod
+    def validate_fields_without_usage(
+        cls, obj: object, *, expected_session: SessionId | str
+    ) -> str:
+        """Validate every non-usage result field; returns the validated model.
+
+        Used by the client's missing-usage fallback so that an invalid status,
+        summary, file list, model or session cannot be relabeled as
+        ``UNKNOWN_USAGE``.
+        """
+
+        expected = SessionId.coerce(expected_session)
+        if not isinstance(obj, Mapping):
+            raise ProtocolViolation("result.object_required")
+        if set(obj.keys()) != _RESULT_KEYS_WITHOUT_USAGE:
+            raise ProtocolViolation("result.fields")
+        try:
+            _normalize_status(obj["status"])
+            _normalize_summary(obj["summary"])
+            _normalize_files_changed(obj["files_changed"])
+            model = _normalize_model(obj["model"])
+            session_id = _normalize_session_id(obj["session_id"])
+        except ConfigInvalid as exc:
+            raise ProtocolViolation(f"result.{exc.detail}") from None
+        if session_id != expected.value:
+            raise ProtocolViolation("session.mismatch")
+        return model
+
+    @classmethod
     def parse(
         cls,
         payload: str | bytes | bytearray,
@@ -205,6 +239,7 @@ __all__ = [
     "MAX_SUMMARY_CHARS",
     "MAX_FILES_CHANGED",
     "MAX_PATH_CHARS",
+    "RESULT_KEYS_WITHOUT_USAGE",
     "TaskStatus",
     "TaskResult",
 ]

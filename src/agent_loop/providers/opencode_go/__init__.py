@@ -116,6 +116,7 @@ from .session import (
 )
 from .transport import (
     ALLOWED_METHODS,
+    MAX_REQUEST_HEADERS,
     MAX_RESPONSE_HEADERS,
     REQUEST_HEADER_ALLOWLIST,
     BrokerRequest,
@@ -219,6 +220,7 @@ __all__ = [
     "response_size",
     "is_json_content_type",
     "REQUEST_HEADER_ALLOWLIST",
+    "MAX_REQUEST_HEADERS",
     "MAX_RESPONSE_HEADERS",
     "ALLOWED_METHODS",
     # usage

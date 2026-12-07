@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from agent_loop.providers.opencode_go import (
     ConfigInvalid,
@@ -314,6 +314,44 @@ class ClassifyTests(unittest.TestCase):
                 self.assertIsNone(decision.retry_at)
                 self.assertFalse(decision.requires_manual_check)
                 self.assertEqual(decision.reason, f"status:{status}")
+
+    def test_http_date_weekday_must_match_calendar(self) -> None:
+        # 2026-12-07 is a Monday; other spellings/calendar-invalid dates are
+        # untrusted and must fall back to bounded backoff + manual review.
+        for value in (
+            "Tue, 07 Dec 2026 13:00:00 GMT",
+            "Xyz, 07 Dec 2026 13:00:00 GMT",
+            "Mon, 32 Dec 2026 13:00:00 GMT",
+            "Mon, 31 Feb 2026 13:00:00 GMT",
+        ):
+            with self.subTest(value=value):
+                decision = self.decide(429, {"retry-after": value})
+                self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+                self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+                self.assertTrue(decision.requires_manual_check)
+
+    def test_valid_weekday_http_date_is_trusted(self) -> None:
+        decision = self.decide(429, {"retry-after": "Mon, 07 Dec 2026 13:00:00 GMT"})
+        self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+        self.assertEqual(decision.retry_at, NOW + timedelta(hours=1))
+        self.assertFalse(decision.requires_manual_check)
+
+    def test_boundary_clock_backoff_overflow_is_unscheduled_manual(self) -> None:
+        max_now = datetime.max.replace(tzinfo=timezone.utc)
+        for headers in ({}, {"retry-after": "60"}):
+            with self.subTest(headers=headers):
+                decision = classify(429, headers, None, max_now, QuotaPolicy())
+                self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+                self.assertIsNone(decision.retry_at)
+                self.assertTrue(decision.requires_manual_check)
+                self.assertEqual(decision.reason, "rate_limited_no_reset")
+
+    def test_numeric_zero_retry_now_is_representable_at_boundary(self) -> None:
+        max_now = datetime.max.replace(tzinfo=timezone.utc)
+        decision = classify(429, {"retry-after": "0"}, None, max_now, QuotaPolicy())
+        self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+        self.assertEqual(decision.retry_at, max_now)
+        self.assertFalse(decision.requires_manual_check)
 
     def test_timeout_is_unknown_and_manual(self) -> None:
         decision = self.decide(None)

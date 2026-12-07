@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import unittest
 from collections.abc import Iterable
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from agent_loop.providers.opencode_go import (
     DEFAULT_USER_AGENT,
@@ -324,6 +325,77 @@ class ClientProjectionTests(unittest.TestCase):
             )
         self.assertEqual(rejected_transport.requests, [])
 
+    def test_numeric_capability_token_in_payload_is_rejected(self) -> None:
+        token = support.NUMERIC_CAPABILITY_TOKEN
+        client, transport = make_client()
+        capability = support.capability(token=token)
+        payload = {"model": support.MODEL, "task": {"count": int(token)}}
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(payload, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("payload.capability_reflection", caught.exception.detail)
+        self.assertEqual(transport.requests, [])
+
+    def test_numeric_capability_token_in_model_is_rejected(self) -> None:
+        token = support.NUMERIC_CAPABILITY_TOKEN
+        model = f"opencode-go/{token}"
+        pin = support.verified_pin(model_allowlist=[model])
+        client, transport = make_client(pin=pin)
+        capability = support.capability(token=token)
+        payload = {"model": model, "task": {"prompt": "x"}}
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(payload, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("model.capability_reflection", caught.exception.detail)
+        self.assertEqual(transport.requests, [])
+
+    def test_numeric_capability_token_in_usage_counter_is_rejected(self) -> None:
+        token = support.NUMERIC_CAPABILITY_TOKEN
+        windows = [
+            support.window("five_hour", int(token), int(token) + 1, "2026-12-07T13:00:00Z"),
+            support.window("weekly", 10, 20, "2026-12-10T00:00:00Z"),
+            support.window("monthly", 10, 20, "2027-01-01T00:00:00Z"),
+        ]
+        body = support.json_bytes(support.result_object(usage=support.usage_object(windows)))
+        client, transport = make_client([support.success_response(body=body)])
+        capability = support.capability(token=token)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("result.capability_reflection", caught.exception.detail)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_oversized_envelope_is_rejected_before_task_serialization(self) -> None:
+        import agent_loop.providers.opencode_go.client as client_module
+
+        model = support.MODEL
+        task = {"prompt": "x" * 32}
+        model_json = json.dumps(model, ensure_ascii=True, separators=(",", ":"))
+        task_json = json.dumps(task, ensure_ascii=True, separators=(",", ":"))
+        envelope = len('{"model":') + len(model_json) + len(',"task":') + len("}")
+        fragment = len(task_json)
+        cap = envelope + fragment - 1
+        # The fragment alone fits the cap; only the envelope pushes it over.
+        self.assertLessEqual(fragment, cap)
+        self.assertGreater(envelope + fragment, cap)
+
+        client, transport = make_client(pin=support.verified_pin(max_request_bytes=cap))
+        real_dumps = client_module.json.dumps
+        calls: list[object] = []
+
+        def spy(value, *args, **kwargs):
+            calls.append(value)
+            return real_dumps(value, *args, **kwargs)
+
+        with mock.patch.object(client_module.json, "dumps", side_effect=spy):
+            with self.assertRaises(RequestTooLarge):
+                client.run_task(
+                    {"model": model, "task": task},
+                    SessionId(support.SESSION_VALUE),
+                    support.capability(),
+                )
+        self.assertEqual(transport.requests, [])
+        # Only the model fragment was (small) serialized; the task fragment was
+        # rejected by the pre-serialization budget.
+        self.assertEqual(calls, [model])
+
     def test_model_and_payload_shape_still_strict(self) -> None:
         client, transport = make_client()
         for payload in (
@@ -530,6 +602,34 @@ class ClientClassificationTests(unittest.TestCase):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertIs(caught.exception.reason, ReasonCode.PROTOCOL_VIOLATION)
 
+    def test_missing_usage_with_invalid_fields_stays_protocol_violation(self) -> None:
+        for overrides in (
+            {"status": "done"},
+            {"summary": "bad\nsummary"},
+            {"files_changed": ["/etc/passwd"]},
+            {"model": ""},
+        ):
+            with self.subTest(overrides=overrides):
+                body = support.json_bytes(
+                    support.missing_usage_result_object(**overrides)
+                )
+                client, transport = make_client([support.success_response(body=body)])
+                with self.assertRaises(ProtocolViolation) as caught:
+                    client.run_task(
+                        PAYLOAD, SessionId(support.SESSION_VALUE), support.capability()
+                    )
+                self.assertIs(caught.exception.reason, ReasonCode.PROTOCOL_VIOLATION)
+                self.assertEqual(len(transport.requests), 1)
+
+    def test_missing_usage_with_unallowlisted_model_is_rejected(self) -> None:
+        body = support.json_bytes(
+            support.missing_usage_result_object(model=support.OTHER_MODEL)
+        )
+        client, transport = make_client([support.success_response(body=body)])
+        with self.assertRaises(ModelNotAllowed):
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertEqual(len(transport.requests), 1)
+
     def test_429_malformed_content_type_parameters_are_untrusted(self) -> None:
         body = json.dumps(support.usage_object())
         for content_type in (
@@ -539,6 +639,24 @@ class ClientClassificationTests(unittest.TestCase):
             with self.subTest(content_type=content_type):
                 client, _ = make_client(
                     [support.response(429, body=body, headers={"content-type": content_type})]
+                )
+                with self.assertRaises(RateLimited) as caught:
+                    client.run_task(
+                        PAYLOAD, SessionId(support.SESSION_VALUE), support.capability()
+                    )
+                self.assertIn("manual:1", caught.exception.detail)
+
+    def test_429_http_date_weekday_must_match_calendar(self) -> None:
+        # 2026-12-07 is a Monday; other spellings/calendar-invalid dates are
+        # untrusted and fall back to bounded backoff + manual review.
+        for value in (
+            "Tue, 07 Dec 2026 13:00:00 GMT",
+            "Xyz, 07 Dec 2026 13:00:00 GMT",
+            "Mon, 32 Dec 2026 13:00:00 GMT",
+        ):
+            with self.subTest(value=value):
+                client, _ = make_client(
+                    [support.response(429, headers={"retry-after": value})]
                 )
                 with self.assertRaises(RateLimited) as caught:
                     client.run_task(
@@ -774,6 +892,69 @@ class ClientRetryTests(unittest.TestCase):
         self.assertIs(caught.exception.reason, ReasonCode.DEADLINE_EXCEEDED)
         self.assertEqual(transport.calls, 1)
 
+    def test_session_object_mutated_after_validation_is_ignored(self) -> None:
+        original = SessionId(support.SESSION_VALUE)
+        transport = _MutatingSessionTransport(original, [support.success_response()])
+        client = OpenCodeGoClient(
+            support.verified_pin(),
+            transport,
+            support.deterministic_session_factory(),
+            support.FixedClock(),
+        )
+        result = client.run_task(PAYLOAD, original, support.capability())
+        # The detached snapshot is used for transport and response correlation.
+        self.assertEqual(transport.requests[0].session.value, support.SESSION_VALUE)
+        self.assertEqual(result.session_id, support.SESSION_VALUE)
+
+    def test_pre_send_checks_use_one_clock_read(self) -> None:
+        clock = _CountingClock()
+        transport = _CapturingTransport(clock, support.success_response())
+        client = OpenCodeGoClient(
+            support.verified_pin(),
+            transport,
+            support.deterministic_session_factory(),
+            clock,
+        )
+        client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        # capability pre-check + deadline construction + one combined loop read
+        self.assertEqual(transport.reads_at_send, 3)
+
+    def test_retry_suppressed_when_retry_check_crosses_deadline(self) -> None:
+        deadline = support.FIXED_NOW + timedelta(seconds=30)
+        fixed = support.FIXED_NOW
+        # Fixed read order: cap pre-check, deadline calc, attempt-1 now,
+        # post-send now, classify now, attempt-2 now -> attempt-2 read is
+        # exactly the deadline and must suppress the retry.  A pre-fix client
+        # reads the clock twice per iteration, so its loop-2 reads land later.
+        clock = _SequenceClock(
+            [fixed, fixed, fixed, fixed, fixed, deadline, fixed, deadline]
+        )
+        transport = MockTransport([support.response(500), support.success_response()])
+        client = OpenCodeGoClient(
+            support.verified_pin(),
+            transport,
+            support.deterministic_session_factory(),
+            clock,
+        )
+        with self.assertRaises(DeadlineExceeded) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIs(caught.exception.reason, ReasonCode.DEADLINE_EXCEEDED)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_boundary_clock_deadline_overflow_is_stable(self) -> None:
+        clock = _MaxAfterCapabilityClock()
+        transport = MockTransport([support.success_response()])
+        client = OpenCodeGoClient(
+            support.verified_pin(),
+            transport,
+            support.deterministic_session_factory(),
+            clock,
+        )
+        with self.assertRaises(DeadlineExceeded) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertIs(caught.exception.reason, ReasonCode.DEADLINE_EXCEEDED)
+        self.assertEqual(transport.requests, [])
+
     def test_capability_expiry_during_transient_is_auth_blocked(self) -> None:
         clock = support.ManualClock()
         capability = support.capability(
@@ -851,6 +1032,72 @@ class _ExactBoundaryClock:
         if self.calls <= 2:
             return support.FIXED_NOW
         return support.FIXED_NOW + timedelta(seconds=30)
+
+
+class _CountingClock:
+    """Fixed clock that counts reads."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return support.FIXED_NOW
+
+
+class _CapturingTransport:
+    """Returns one outcome and records how many clock reads preceded the send."""
+
+    def __init__(self, clock: _CountingClock, outcome: object) -> None:
+        self.clock = clock
+        self.outcome = outcome
+        self.calls = 0
+        self.reads_at_send: int | None = None
+
+    def send(self, request, *, deadline=None):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        self.reads_at_send = self.clock.calls
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+class _SequenceClock:
+    """Clock returning scripted values per read (last value repeats)."""
+
+    def __init__(self, values: list[datetime]) -> None:
+        self.values = values
+        self.calls = 0
+
+    def __call__(self):
+        index = min(self.calls, len(self.values) - 1)
+        self.calls += 1
+        return self.values[index]
+
+
+class _MaxAfterCapabilityClock:
+    """Normal time for the capability pre-check, datetime.max afterwards."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 1:
+            return support.FIXED_NOW
+        return datetime.max.replace(tzinfo=timezone.utc)
+
+
+class _MutatingSessionTransport(MockTransport):
+    """Mutates the caller-owned SessionId during send, then replays outcomes."""
+
+    def __init__(self, original: SessionId, outcomes: Iterable[BrokerResponse | BaseException]) -> None:
+        super().__init__(outcomes)
+        self.original = original
+
+    def send(self, request, *, deadline=None):  # type: ignore[override]
+        object.__setattr__(self.original, "value", "attacker-session-0001")
+        return super().send(request, deadline=deadline)
 
 
 class ClientDependencyTests(unittest.TestCase):
