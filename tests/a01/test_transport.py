@@ -317,6 +317,27 @@ class BrokerResponseTests(unittest.TestCase):
         with self.assertRaises(HeaderForbidden):
             BrokerResponse(status=200, headers={"authorization": "canary"}, body=b"")
 
+    def test_rejects_oversized_header_mapping_before_iteration(self) -> None:
+        headers = _UnexpandableMapping()
+        with self.assertRaises(ConfigInvalid) as caught:
+            BrokerResponse(status=200, headers=headers, body=b"")
+        self.assertEqual(caught.exception.detail, "headers:count")
+        self.assertFalse(headers.iterated)
+
+    def test_caps_header_iteration_when_mapping_underreports_length(self) -> None:
+        class UnderreportedHeaders(dict[str, str]):
+            def __len__(self) -> int:
+                return 0
+
+            def items(self):
+                for index in range(MAX_RESPONSE_HEADERS + 1):
+                    yield f"x-test-{index}", "v"
+                raise AssertionError("header iteration continued past the count limit")
+
+        with self.assertRaises(ConfigInvalid) as caught:
+            BrokerResponse(status=200, headers=UnderreportedHeaders(), body=b"")
+        self.assertEqual(caught.exception.detail, "headers:count")
+
     def test_repr_is_metadata_only(self) -> None:
         response = BrokerResponse(
             status=429, headers={"retry-after": "canary-value"}, body=b"canary-body"
@@ -582,6 +603,22 @@ class BrokerTransportTests(unittest.TestCase):
         transport, _ = self.transport(clock=lambda: "not-a-clock")
         with self.assertRaises(ConfigInvalid):
             transport.send(support.broker_request())
+
+    def test_broker_clock_with_out_of_range_utc_offset_is_stable(self) -> None:
+        moment = support.FIXED_NOW.replace(tzinfo=support.OutOfRangeTimezone())
+        transport, egress = self.transport(clock=support.FixedClock(moment))
+        with self.assertRaises(ConfigInvalid) as caught:
+            transport.send(support.broker_request())
+        self.assertEqual(caught.exception.detail, "clock.invalid")
+        self.assertEqual(egress.calls, [])
+
+    def test_broker_deadline_with_out_of_range_utc_offset_is_stable(self) -> None:
+        moment = support.FIXED_NOW.replace(tzinfo=support.OutOfRangeTimezone())
+        transport, egress = self.transport()
+        with self.assertRaises(ConfigInvalid) as caught:
+            transport.send(support.broker_request(), deadline=moment)
+        self.assertEqual(caught.exception.detail, "deadline:range")
+        self.assertEqual(egress.calls, [])
 
     def test_response_aggregate_budget_includes_headers(self) -> None:
         transport, egress = self.transport(

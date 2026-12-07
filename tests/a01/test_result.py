@@ -286,6 +286,32 @@ class ValidateFieldsWithoutUsageTests(unittest.TestCase):
 
 
 class StrictJsonLoaderTests(unittest.TestCase):
+    def test_rejects_oversized_bytearray_before_copying(self) -> None:
+        class NoCopyBytearray(bytearray):
+            def __bytes__(self) -> bytes:
+                raise AssertionError("oversized bytearray copied")
+
+        with self.assertRaises(JsonRejected) as caught:
+            strict_load_object(NoCopyBytearray(b"{} "), max_bytes=2)
+        self.assertEqual(caught.exception.detail, "json.too_large")
+
+    def test_rejects_oversized_string_before_encoding(self) -> None:
+        class NoEncodeString(str):
+            def encode(self, *args, **kwargs) -> bytes:
+                raise AssertionError("oversized string encoded")
+
+        with self.assertRaises(JsonRejected) as caught:
+            strict_load_object(NoEncodeString("{} "), max_bytes=2)
+        self.assertEqual(caught.exception.detail, "json.too_large")
+
+    def test_string_byte_limit_counts_multibyte_utf8(self) -> None:
+        payload = '{"x":"é"}'
+        with self.assertRaises(JsonRejected) as caught:
+            strict_load_object(payload, max_bytes=len(payload))
+        self.assertEqual(caught.exception.detail, "json.too_large")
+        exact_size = len(payload.encode("utf-8"))
+        self.assertEqual(strict_load_object(payload, max_bytes=exact_size), {"x": "é"})
+
     def test_rejects_exponent_overflow_floats(self) -> None:
         for text in ('{"x": 1e309}', '{"x": -1e309}', '{"x": 1E400}', '{"x": 1e999}'):
             with self.subTest(text=text):

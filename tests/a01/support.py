@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 from agent_loop.providers.opencode_go import (
@@ -43,6 +43,11 @@ ORIGIN = "https://broker.test.invalid"
 OTHER_ORIGIN = "https://other.test.invalid"
 SESSION_VALUE = "deterministic-session-0001"
 USER_AGENT = "agent-loop-test/1"
+
+
+class OutOfRangeTimezone(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=24)
 
 
 class FixedClock:

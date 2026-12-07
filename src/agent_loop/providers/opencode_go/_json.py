@@ -90,7 +90,7 @@ def _parse_finite_float(text: str) -> float:
 def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> dict[str, Any]:
     """Decode ``payload`` as a UTF-8 JSON object or raise :class:`JsonRejected`.
 
-    Rejects: non str/bytes input, size over ``max_bytes``, UTF-8 BOM,
+    Rejects: unsupported input types, size over ``max_bytes``, UTF-8 BOM,
     invalid UTF-8, JSON syntax errors, ``NaN``/``Infinity`` constants,
     duplicate object keys at any depth and non-object top levels.
     """
@@ -99,6 +99,8 @@ def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> d
         raise ValueError("max_bytes must be a positive int")
 
     if isinstance(payload, (bytes, bytearray)):
+        if isinstance(payload, bytearray) and len(payload) > max_bytes:
+            raise JsonRejected("json.too_large")
         raw = bytes(payload)
         if raw.startswith(_UTF8_BOM):
             raise JsonRejected("json.bom")
@@ -109,6 +111,9 @@ def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> d
         except UnicodeDecodeError:
             raise JsonRejected("json.encoding") from None
     elif isinstance(payload, str):
+        # UTF-8 needs at least one byte per character.
+        if len(payload) > max_bytes:
+            raise JsonRejected("json.too_large")
         try:
             raw = payload.encode("utf-8")
         except UnicodeEncodeError:

@@ -123,11 +123,11 @@ class Capability:
         expires_at = self.expires_at
         if not isinstance(expires_at, datetime):
             raise ConfigInvalid("capability.expires_at:type")
-        if expires_at.tzinfo is None or expires_at.utcoffset() is None:
-            raise ConfigInvalid("capability.expires_at:naive")
         try:
+            if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+                raise ConfigInvalid("capability.expires_at:naive")
             normalized_expiry = expires_at.astimezone(timezone.utc)
-        except (OverflowError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             raise ConfigInvalid("capability.expires_at:range") from None
         object.__setattr__(self, "expires_at", normalized_expiry)
 
@@ -148,9 +148,9 @@ def _system_clock() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _decision_detail(decision: QuotaDecision) -> str:
-    retry_at = decision.retry_at.isoformat() if decision.retry_at is not None else "none"
-    return f"retry_at:{retry_at};manual:{int(decision.requires_manual_check)}"
+def _utc_timestamp_renderings(moment: datetime) -> tuple[str, str]:
+    iso_timestamp = moment.isoformat()
+    return iso_timestamp, iso_timestamp.removesuffix("+00:00") + "Z"
 
 
 class OpenCodeGoClient:
@@ -239,18 +239,16 @@ class OpenCodeGoClient:
         session_id = SessionId(validated_session.value)
 
         body = self._build_body(model, task, capability)
-        # Caller-selected session/user-agent/model values and the serialized
-        # body (including numeric forms of a decimal-only token) must not carry
-        # the known capability token; rejection happens before any transport.
+        origin = self._pin.primary_origin
         self._reject_outbound_token(
-            capability.token, session_id.value, self._user_agent, model, body
+            capability.token, session_id.value, self._user_agent, model, origin, body
         )
         headers = build_headers(session_id, self._user_agent)
         # The session travels as a validated field; its header is derived at
         # broker handoff and may not be caller-injected.
         headers.pop(SESSION_HEADER, None)
         request = BrokerRequest(
-            origin=self._pin.primary_origin,
+            origin=origin,
             method=REQUEST_METHOD,
             path=INFERENCE_PATH,
             headers=headers,
@@ -300,13 +298,11 @@ class OpenCodeGoClient:
             now = self._clock()  # type: ignore[operator]
         except Exception:
             raise ConfigInvalid("clock.invalid") from None
-        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
-            raise ConfigInvalid("clock.invalid")
         try:
+            if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+                raise ConfigInvalid("clock.invalid")
             return now.astimezone(timezone.utc)
-        except (OverflowError, ValueError):
-            # An aware datetime near a representable boundary can overflow when
-            # converted to UTC; fail closed with a stable config detail.
+        except (OverflowError, TypeError, ValueError):
             raise ConfigInvalid("clock.invalid") from None
 
     def _check_capability(self, capability: object, now: datetime) -> None:
@@ -337,13 +333,12 @@ class OpenCodeGoClient:
 
     @staticmethod
     def _reject_outbound_token(
-        token: str, session_value: str, user_agent: str, model: str, body: bytes
+        token: str, session_value: str, user_agent: str, model: str, origin: str, body: bytes
     ) -> None:
-        """Reject the known capability token in every outbound field.
+        """Reject the known capability token in outbound data and metadata.
 
         This covers the caller-selected session and user-agent, the allowlisted
-        model value and the *serialized* body (so a decimal-only token that was
-        supplied as a JSON integer is still caught).
+        model and origin, and the serialized body including JSON integers.
         """
 
         if token in session_value:
@@ -352,6 +347,8 @@ class OpenCodeGoClient:
             raise ProtocolViolation("user_agent.capability_reflection")
         if token in model:
             raise ProtocolViolation("model.capability_reflection")
+        if token in origin:
+            raise ProtocolViolation("origin.capability_reflection")
         try:
             body_text = body.decode("ascii")
         except UnicodeDecodeError:
@@ -469,8 +466,7 @@ class OpenCodeGoClient:
                 (
                     str(window.remaining),
                     str(window.limit),
-                    window.reset_at.isoformat(),
-                    window.reset_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    *_utc_timestamp_renderings(window.reset_at),
                 )
             )
         for value in haystacks:
@@ -492,23 +488,22 @@ class OpenCodeGoClient:
     def _raise_for_decision(
         self, decision: QuotaDecision, status: int, token: str
     ) -> None:
-        # Provider-controlled retry metadata may echo the capability token (for
-        # example a timestamp-shaped token reflected via a usage reset); it must
-        # not be copied into a loggable error detail or returned decision text.
-        if decision.retry_at is not None:
-            retry_at = decision.retry_at
-            for rendered in (
-                retry_at.isoformat(),
-                retry_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            ):
-                if token in rendered:
-                    raise ProtocolViolation("retry_at.capability_reflection")
         if decision.kind is DecisionKind.AUTH_BLOCKED:
             raise AuthBlocked(f"status:{status}")
-        if decision.kind is DecisionKind.QUOTA_EXHAUSTED:
-            raise QuotaExhausted(_decision_detail(decision))
-        if decision.kind is DecisionKind.RATE_LIMITED:
-            raise RateLimited(_decision_detail(decision))
+        if decision.kind in (DecisionKind.QUOTA_EXHAUSTED, DecisionKind.RATE_LIMITED):
+            retry_at = "none"
+            if decision.retry_at is not None:
+                retry_at, retry_at_z = _utc_timestamp_renderings(decision.retry_at)
+                if token in retry_at_z:
+                    raise ProtocolViolation("retry_at.capability_reflection")
+            detail = f"retry_at:{retry_at};manual:{int(decision.requires_manual_check)}"
+            error_type = (
+                QuotaExhausted if decision.kind is DecisionKind.QUOTA_EXHAUSTED else RateLimited
+            )
+            # A token can span the prefix, timestamp, or manual-review flag.
+            if token in f"{error_type.reason.value}:{detail}":
+                raise ProtocolViolation("retry_at.capability_reflection")
+            raise error_type(detail)
         if decision.kind is DecisionKind.TRANSIENT:
             raise TransientUpstream(f"attempts:{self._max_attempts}")
         if decision.kind is DecisionKind.UNKNOWN:

@@ -132,6 +132,15 @@ class UsageParsingTests(unittest.TestCase):
             UsageSnapshot.parse(payload)
         self.assertIn("reset_at", caught.exception.detail)
 
+    def test_reset_with_out_of_range_offset_minutes_is_rejected(self) -> None:
+        for offset in ("+00:60", "-00:60"):
+            with self.subTest(offset=offset):
+                window = support.window(reset_at=f"2026-12-07T13:00:00{offset}")
+                payload = support.json_bytes(support.usage_object([window]))
+                with self.assertRaises(ProtocolViolation) as caught:
+                    UsageSnapshot.parse(payload)
+                self.assertEqual(caught.exception.detail, "usage.reset_at")
+
     def test_from_object_requires_mapping(self) -> None:
         with self.assertRaises(ProtocolViolation):
             UsageSnapshot.from_object([])  # type: ignore[arg-type]
@@ -418,6 +427,12 @@ class ClassifyTests(unittest.TestCase):
             classify(200, {}, None, NOW, "policy")  # type: ignore[arg-type]
         with self.assertRaises(ConfigInvalid):
             classify(429, {"Retry-After": "1", "retry-after": "2"}, None, NOW, QuotaPolicy())
+
+    def test_classify_clock_with_out_of_range_utc_offset_is_stable(self) -> None:
+        moment = NOW.replace(tzinfo=support.OutOfRangeTimezone())
+        with self.assertRaises(ConfigInvalid) as caught:
+            classify(429, {}, None, moment, QuotaPolicy())
+        self.assertEqual(caught.exception.detail, "classify.now:range")
 
     def test_decision_is_frozen(self) -> None:
         decision = self.decide(200, usage=support.usage_snapshot())

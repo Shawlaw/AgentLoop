@@ -97,11 +97,11 @@ def _now_utc(clock: object) -> datetime:
         now = clock()  # type: ignore[operator]
     except Exception:
         raise ConfigInvalid("clock.invalid") from None
-    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
-        raise ConfigInvalid("clock.invalid")
     try:
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise ConfigInvalid("clock.invalid")
         return now.astimezone(timezone.utc)
-    except (OverflowError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         raise ConfigInvalid("clock.invalid") from None
 
 
@@ -181,12 +181,17 @@ def _normalize_request_headers(headers: object) -> dict[str, str]:
 
 
 def _normalize_headers(headers: object) -> dict[str, str]:
-    """Validate header shape, lowercase names, reject case-collisions and credentials."""
+    """Normalize bounded response headers and reject case-collisions and credentials."""
 
     if not isinstance(headers, Mapping):
         raise ConfigInvalid("headers:type")
+    if len(headers) > MAX_RESPONSE_HEADERS:
+        raise ConfigInvalid("headers:count")
     normalized: dict[str, str] = {}
-    for raw_name, raw_value in headers.items():
+    for index, item in enumerate(headers.items()):
+        if index >= MAX_RESPONSE_HEADERS:
+            raise ConfigInvalid("headers:count")
+        raw_name, raw_value = item
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise ConfigInvalid("headers:types")
         # Bound the raw name *before* lower()/regex allocate or scan it.
@@ -609,11 +614,11 @@ class BrokerTransport:
             return derived
         if not isinstance(deadline, datetime):
             raise ConfigInvalid("deadline:type")
-        if deadline.tzinfo is None or deadline.utcoffset() is None:
-            raise ConfigInvalid("deadline:naive")
         try:
+            if deadline.tzinfo is None or deadline.utcoffset() is None:
+                raise ConfigInvalid("deadline:naive")
             supplied = deadline.astimezone(timezone.utc)
-        except (OverflowError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             raise ConfigInvalid("deadline:range") from None
         return min(supplied, derived)
 

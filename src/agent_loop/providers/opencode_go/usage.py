@@ -49,7 +49,10 @@ REASON_USAGE_MISSING: Final = "usage.missing"
 _WINDOW_KEYS: Final = frozenset({"kind", "remaining", "limit", "reset_at"})
 _SNAPSHOT_KEYS: Final = frozenset({"windows"})
 _WINDOW_INDEX: Final = {kind: index for index, kind in enumerate(WINDOW_KINDS)}
-_RESET_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+_RESET_RE: Final = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+)
 #: Only the IMF-fixdate form is accepted for Retry-After; obsolete RFC 850 /
 #: asctime forms are rejected as untrusted (fail closed).  All components are
 #: captured so the datetime is built literally (no numeric-year expansion).
@@ -86,12 +89,11 @@ def _safe_add_seconds(now: datetime, seconds: float) -> datetime | None:
 def _require_utc_now(now: object, name: str) -> datetime:
     if not isinstance(now, datetime):
         raise ConfigInvalid(f"{name}:type")
-    offset = now.utcoffset()
-    if now.tzinfo is None or offset is None:
-        raise ConfigInvalid(f"{name}:naive")
     try:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ConfigInvalid(f"{name}:naive")
         return now.astimezone(timezone.utc)
-    except (OverflowError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         raise ConfigInvalid(f"{name}:range") from None
 
 
@@ -129,12 +131,8 @@ def _parse_reset(value: object) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         moment = datetime.fromisoformat(text)
-    except ValueError:
-        raise ProtocolViolation("usage.reset_at") from None
-    offset = moment.utcoffset()
-    if moment.tzinfo is None or offset is None:
-        raise ProtocolViolation("usage.reset_at")
-    try:
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise ProtocolViolation("usage.reset_at")
         return moment.astimezone(timezone.utc)
     except (OverflowError, ValueError):
         # A shape-valid timestamp near the datetime boundary can overflow when

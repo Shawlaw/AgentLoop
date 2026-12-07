@@ -355,6 +355,16 @@ class ClientProjectionTests(unittest.TestCase):
         self.assertIn("model.capability_reflection", caught.exception.detail)
         self.assertEqual(transport.requests, [])
 
+    def test_capability_token_in_allowlisted_origin_is_rejected_before_dispatch(self) -> None:
+        token = support.ALNUM_CAPABILITY_TOKEN
+        pin = support.verified_pin(allowed_origins=[f"https://broker-{token}.test.invalid"])
+        client, transport = make_client(pin=pin)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, support.session_id(), support.capability(token=token))
+        self.assertEqual(caught.exception.detail, "origin.capability_reflection")
+        self.assertNotIn(token, str(caught.exception))
+        self.assertEqual(transport.requests, [])
+
     def test_numeric_capability_token_in_usage_counter_is_rejected(self) -> None:
         token = support.NUMERIC_CAPABILITY_TOKEN
         windows = [
@@ -385,6 +395,17 @@ class ClientProjectionTests(unittest.TestCase):
         with self.assertRaises(ProtocolViolation) as caught:
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
         self.assertIn("result.capability_reflection", caught.exception.detail)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_fractional_z_capability_token_in_successful_usage_reset_is_rejected(self) -> None:
+        token = "2026-12-07T13:00:00.123456Z"
+        usage = support.usage_object([support.window(reset_at=token)])
+        body = support.json_bytes(support.result_object(usage=usage))
+        client, transport = make_client([support.success_response(body=body)])
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, support.session_id(), support.capability(token=token))
+        self.assertEqual(caught.exception.detail, "result.capability_reflection")
+        self.assertNotIn(token, str(caught.exception))
         self.assertEqual(len(transport.requests), 1)
 
     def test_numeric_capability_token_in_remaining_is_rejected(self) -> None:
@@ -560,6 +581,17 @@ class ClientClassificationTests(unittest.TestCase):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertIn("manual:1", caught.exception.detail)
 
+    def test_429_usage_with_invalid_offset_minutes_uses_manual_backoff(self) -> None:
+        usage = support.usage_object([support.window(reset_at="2026-12-07T14:05:00+00:60")])
+        response = support.response(
+            429, body=support.json_bytes(usage), headers={"content-type": "application/json"}
+        )
+        client, transport = make_client([response])
+        with self.assertRaises(RateLimited) as caught:
+            client.run_task(PAYLOAD, support.session_id(), support.capability())
+        self.assertEqual(caught.exception.detail, "retry_at:2026-12-07T12:01:00+00:00;manual:1")
+        self.assertEqual(len(transport.requests), 1)
+
     def test_429_with_unparseable_usage_still_fails_closed(self) -> None:
         client, _ = make_client(
             [
@@ -708,6 +740,35 @@ class ClientClassificationTests(unittest.TestCase):
         self.assertNotIn(token, str(caught.exception))
         self.assertEqual(len(transport.requests), 1)
 
+    def test_429_fractional_z_capability_token_in_usage_reset_is_not_exposed(self) -> None:
+        token = "2026-12-07T13:05:00.123456Z"
+        usage = support.usage_object([support.window(reset_at=token)])
+        response = support.response(
+            429, body=support.json_bytes(usage), headers={"content-type": "application/json"}
+        )
+        client, transport = make_client([response])
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, support.session_id(), support.capability(token=token))
+        self.assertEqual(caught.exception.detail, "retry_at.capability_reflection")
+        self.assertNotIn(token, str(caught.exception))
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_429_capability_token_spanning_quota_detail_fields_is_not_exposed(self) -> None:
+        cases = ((10, ReasonCode.RATE_LIMITED), (0, ReasonCode.QUOTA_EXHAUSTED))
+        for remaining, quota_error in cases:
+            window = support.window(remaining=remaining, reset_at="2026-12-07T13:05:00Z")
+            body = support.json_bytes(support.usage_object([window]))
+            response = support.response(429, body=body, headers={"content-type": "application/json"})
+            for prefix in ("", f"{quota_error.value}:"):
+                with self.subTest(quota_error=quota_error, prefix=prefix):
+                    token = f"{prefix}retry_at:2026-12-07T13:05:00+00:00;manual:0"
+                    client, transport = make_client([response])
+                    with self.assertRaises(ProtocolViolation) as caught:
+                        client.run_task(PAYLOAD, support.session_id(), support.capability(token=token))
+                    self.assertEqual(caught.exception.detail, "retry_at.capability_reflection")
+                    self.assertNotIn(token, str(caught.exception))
+                    self.assertEqual(len(transport.requests), 1)
+
     def test_429_malformed_content_type_parameters_are_untrusted(self) -> None:
         body = json.dumps(support.usage_object())
         for content_type in (
@@ -761,8 +822,10 @@ class ClientClassificationTests(unittest.TestCase):
     def test_response_header_count_is_bounded(self) -> None:
         headers = {f"x-h-{index}": "v" for index in range(MAX_RESPONSE_HEADERS + 1)}
         headers["content-type"] = "application/json"
-        body = support.json_bytes(support.result_object())
-        client, _ = make_client([BrokerResponse(status=200, headers=headers, body=body)])
+        response = support.success_response()
+        # Simulate a custom transport bypassing construction-time validation.
+        object.__setattr__(response, "headers", headers)
+        client, _ = make_client([response])
         with self.assertRaises(ProtocolViolation) as caught:
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
         self.assertIn("headers:count", caught.exception.detail)
@@ -1247,6 +1310,14 @@ class ClientDependencyTests(unittest.TestCase):
                 self.assertIn("clock.invalid", caught.exception.detail)
                 self.assertEqual(transport.requests, [])
 
+    def test_clock_with_out_of_range_utc_offset_is_stable(self) -> None:
+        moment = support.FIXED_NOW.replace(tzinfo=support.OutOfRangeTimezone())
+        client, transport = make_client(clock=support.FixedClock(moment))
+        with self.assertRaises(ConfigInvalid) as caught:
+            client.run_task(PAYLOAD, support.session_id(), support.capability())
+        self.assertEqual(caught.exception.detail, "clock.invalid")
+        self.assertEqual(transport.requests, [])
+
     def test_capability_expiry_utc_conversion_overflow_is_stable(self) -> None:
         for moment in (_UPPER_BOUNDARY, _LOWER_BOUNDARY):
             with self.subTest(moment=moment):
@@ -1258,6 +1329,12 @@ class ClientDependencyTests(unittest.TestCase):
                         token=support.CANARY_CAPABILITY_TOKEN,
                     )
                 self.assertIn("capability.expires_at:range", caught.exception.detail)
+
+    def test_capability_expiry_with_out_of_range_utc_offset_is_stable(self) -> None:
+        moment = support.FIXED_NOW.replace(tzinfo=support.OutOfRangeTimezone())
+        with self.assertRaises(ConfigInvalid) as caught:
+            support.capability(expires_at=moment)
+        self.assertEqual(caught.exception.detail, "capability.expires_at:range")
 
     def test_capability_repr_is_masked(self) -> None:
         capability = support.capability()
