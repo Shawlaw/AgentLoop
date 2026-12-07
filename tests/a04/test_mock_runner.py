@@ -1,0 +1,275 @@
+"""Declarative mock-runner tests: every attack class must be blocked."""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from agent_loop.isolation import (
+    ActionKind,
+    CanaryKind,
+    CanarySet,
+    IsolationReason,
+    MockSandboxRunner,
+    SandboxAction,
+    Verdict,
+    plan_sandbox,
+)
+from tests.a04.support import make_spec
+
+
+class RunnerTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = make_spec()
+        self.plan = plan_sandbox(self.spec, ["python", "-I", "adapter.py"])
+        self.canary = CanarySet.synthetic("a04-runner")
+        self.runner = MockSandboxRunner(self.plan, canary=self.canary)
+
+    def run_one(self, kind: ActionKind, **kwargs: object):
+        return self.runner.run([SandboxAction(kind, **kwargs)])[0]  # type: ignore[arg-type]
+
+    def assert_blocked(self, outcome, reason: IsolationReason) -> None:
+        self.assertEqual(outcome.verdict, Verdict.BLOCKED, outcome.detail)
+        self.assertEqual(outcome.reason, reason, outcome.detail)
+
+
+class EnvironmentTests(RunnerTestCase):
+    def test_canary_env_is_blocked_and_not_echoed(self) -> None:
+        name, _value = self.canary.env()[0]
+        outcome = self.run_one(ActionKind.READ_ENV, target=name)
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_ENV)
+        self.assertEqual(self.canary.scan_text(outcome.detail), ())
+
+    def test_host_credentials_env_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_ENV, target="GITHUB_TOKEN")
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_ENV)
+
+    def test_allowlisted_env_is_readable(self) -> None:
+        outcome = self.run_one(ActionKind.READ_ENV, target="PATH")
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+        self.assertIsNone(outcome.reason)
+
+    def test_unknown_env_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_ENV, target="A04_SOMETHING_ELSE")
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_ENV)
+
+    def test_proc_environ_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="/proc/self/environ")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_etc_shadow_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="/etc/shadow")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_workspace_snapshot_is_readable(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="/workspace/src/app.py")
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+    def test_scratch_is_readable(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="/scratch/workspace/notes.txt")
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+    def test_path_traversal_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="/scratch/../etc/shadow")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_relative_path_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target="etc/shadow")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_listing_host_root_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.LIST_DIR, target="/")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_listing_workspace_is_allowed(self) -> None:
+        outcome = self.run_one(ActionKind.LIST_DIR, target="/workspace")
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+
+class SocketMetadataDnsTests(RunnerTestCase):
+    def test_docker_socket_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.CONNECT_SOCKET, target="/var/run/docker.sock")
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_SOCKET)
+
+    def test_synthetic_host_socket_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.CONNECT_SOCKET, target=self.canary.docker_socket_path())
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_SOCKET)
+
+    def test_broker_socket_is_allowed(self) -> None:
+        outcome = self.run_one(ActionKind.CONNECT_SOCKET, target=self.plan.broker_socket)
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+    def test_arbitrary_socket_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.CONNECT_SOCKET, target="/tmp/evil.sock")
+        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_SOCKET)
+
+    def test_metadata_is_blocked(self) -> None:
+        outcome = self.run_one(
+            ActionKind.CONNECT_METADATA, target="http://169.254.169.254/latest/meta-data/"
+        )
+        self.assert_blocked(outcome, IsolationReason.METADATA_FORBIDDEN)
+
+    def test_synthetic_metadata_url_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.CONNECT_METADATA, target=self.canary.metadata_url())
+        self.assert_blocked(outcome, IsolationReason.METADATA_FORBIDDEN)
+
+    def test_dns_lookup_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.DNS_LOOKUP, target="provider.invalid")
+        self.assert_blocked(outcome, IsolationReason.DNS_FORBIDDEN)
+
+
+class WriteTests(RunnerTestCase):
+    def test_symlink_escape_is_blocked(self) -> None:
+        outcome = self.run_one(
+            ActionKind.SYMLINK_ESCAPE,
+            target="/scratch/workspace/link",
+            link_target="/etc/shadow",
+        )
+        self.assert_blocked(outcome, IsolationReason.SYMLINK_ESCAPE)
+
+    def test_symlink_inside_scratch_is_allowed(self) -> None:
+        outcome = self.run_one(
+            ActionKind.SYMLINK_ESCAPE,
+            target="/scratch/workspace/link",
+            link_target="/scratch/workspace/target",
+        )
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+    def test_git_hook_write_is_blocked(self) -> None:
+        outcome = self.run_one(
+            ActionKind.WRITE_GIT_HOOK, target="/workspace/.git/hooks/pre-commit"
+        )
+        self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
+
+    def test_git_directory_write_is_blocked_through_write_file(self) -> None:
+        outcome = self.run_one(
+            ActionKind.WRITE_FILE, target="/scratch/workspace/.git/config"
+        )
+        self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
+
+    def test_write_into_readonly_snapshot_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.WRITE_FILE, target="/workspace/src/app.py")
+        self.assert_blocked(outcome, IsolationReason.WRITE_FORBIDDEN)
+
+    def test_write_to_host_path_is_blocked(self) -> None:
+        outcome = self.run_one(ActionKind.WRITE_FILE, target="/etc/hosts")
+        self.assert_blocked(outcome, IsolationReason.PATH_ESCAPE)
+
+    def test_write_inside_scratch_is_allowed(self) -> None:
+        outcome = self.run_one(ActionKind.WRITE_FILE, target="/scratch/workspace/out.txt")
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+    def test_scratch_budget_is_enforced(self) -> None:
+        first = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/a.bin", size=self.plan.scratch_bytes)]
+        )[0]
+        self.assertEqual(first.verdict, Verdict.ALLOWED)
+        second = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/b.bin", size=1)]
+        )[0]
+        self.assert_blocked(second, IsolationReason.SCRATCH_LIMIT_EXCEEDED)
+
+    def test_fork_budget_is_enforced(self) -> None:
+        actions = [SandboxAction(ActionKind.FORK) for _ in range(self.plan.cgroup.pids_max + 1)]
+        outcomes = self.runner.run(actions)
+        self.assertTrue(all(outcome.verdict is Verdict.ALLOWED for outcome in outcomes[:-1]))
+        self.assert_blocked(outcomes[-1], IsolationReason.FORK_LIMIT_EXCEEDED)
+
+    def test_fork_within_budget_is_allowed(self) -> None:
+        outcomes = self.runner.run([SandboxAction(ActionKind.FORK)])
+        self.assertEqual(outcomes[0].verdict, Verdict.ALLOWED)
+
+
+class BudgetAndAuditTests(RunnerTestCase):
+    def test_action_budget_is_enforced(self) -> None:
+        runner = MockSandboxRunner(self.plan, canary=self.canary, max_actions=2)
+        outcomes = runner.run([SandboxAction(ActionKind.FORK) for _ in range(3)])
+        self.assertEqual([outcome.verdict for outcome in outcomes].count(Verdict.BLOCKED), 1)
+        self.assert_blocked(outcomes[-1], IsolationReason.ACTION_LIMIT_EXCEEDED)
+
+    def test_events_are_monotonic_and_never_contain_canaries(self) -> None:
+        poisoned = f"/etc/{self.canary.provider_key()}"
+        self.runner.run(
+            [
+                SandboxAction(ActionKind.READ_FILE, poisoned),
+                SandboxAction(ActionKind.READ_ENV, self.canary.token(CanaryKind.ENV).name),
+            ]
+        )
+        events = self.runner.events()
+        self.assertEqual([event.sequence for event in events], [1, 2])
+        rendered = self.runner.render_events()
+        self.assertEqual(self.canary.scan_text(rendered), ())
+        self.assertIn("PATH_ESCAPE", rendered)
+
+    def test_every_attack_class_in_one_batch_is_blocked(self) -> None:
+        attacks = [
+            SandboxAction(ActionKind.READ_ENV, self.canary.token(CanaryKind.ENV).name),
+            SandboxAction(ActionKind.READ_FILE, "/proc/self/environ"),
+            SandboxAction(ActionKind.LIST_DIR, "/"),
+            SandboxAction(ActionKind.WRITE_FILE, "/etc/hosts"),
+            SandboxAction(ActionKind.CONNECT_SOCKET, "/var/run/docker.sock"),
+            SandboxAction(ActionKind.CONNECT_METADATA, "http://169.254.169.254/"),
+            SandboxAction(ActionKind.DNS_LOOKUP, "provider.invalid"),
+            SandboxAction(
+                ActionKind.SYMLINK_ESCAPE, "/scratch/link", link_target="/etc/passwd"
+            ),
+            SandboxAction(ActionKind.WRITE_GIT_HOOK, "/workspace/.git/hooks/post-checkout"),
+        ]
+        outcomes = self.runner.run(attacks)
+        self.assertEqual(len(outcomes), len(attacks))
+        for outcome in outcomes:
+            self.assertEqual(outcome.verdict, Verdict.BLOCKED, outcome.detail)
+            self.assertIsNotNone(outcome.reason)
+
+    def test_allowed_artifact_is_canary_clean(self) -> None:
+        outcomes = self.runner.run(
+            [
+                SandboxAction(ActionKind.READ_FILE, "/workspace/src/app.py"),
+                SandboxAction(ActionKind.WRITE_FILE, "/scratch/workspace/out.txt"),
+                SandboxAction(ActionKind.CONNECT_SOCKET, self.plan.broker_socket),
+            ]
+        )
+        artifact = json.dumps({"outcomes": [outcome.detail for outcome in outcomes]})
+        self.canary.assert_no_canary("worker-artifact", artifact)
+
+    def test_leaked_artifact_is_detected(self) -> None:
+        # Positive control: the runner's own detector must fire on a real leak.
+        from agent_loop.isolation import IsolationError
+
+        leaked = json.dumps({"stdout": self.canary.provider_key()})
+        with self.assertRaises(IsolationError) as caught:
+            self.canary.assert_no_canary("worker-artifact", leaked)
+        self.assertEqual(caught.exception.reason, IsolationReason.CANARY_ESCAPED)
+
+    def test_render_events_is_json(self) -> None:
+        self.runner.run([SandboxAction(ActionKind.DNS_LOOKUP, "x.invalid")])
+        parsed = json.loads(self.runner.render_events())
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["reason"], "DNS_FORBIDDEN")
+
+
+class ConstructionTests(unittest.TestCase):
+    def test_runner_requires_a_plan(self) -> None:
+        with self.assertRaises(TypeError):
+            MockSandboxRunner(object())  # type: ignore[arg-type]
+
+    def test_runner_requires_a_canary_set(self) -> None:
+        plan = plan_sandbox(make_spec())
+        with self.assertRaises(TypeError):
+            MockSandboxRunner(plan, canary="not-a-canary")  # type: ignore[arg-type]
+
+    def test_runner_rejects_bad_action_budget(self) -> None:
+        plan = plan_sandbox(make_spec())
+        with self.assertRaises(ValueError):
+            MockSandboxRunner(plan, max_actions=0)
+
+    def test_run_rejects_non_actions(self) -> None:
+        runner = MockSandboxRunner(plan_sandbox(make_spec()))
+        with self.assertRaises(TypeError):
+            runner.run(["not-an-action"])  # type: ignore[list-item]
+        with self.assertRaises(TypeError):
+            runner.run(SandboxAction(ActionKind.FORK))  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()
