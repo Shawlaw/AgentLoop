@@ -75,6 +75,7 @@ class UsageParsingTests(unittest.TestCase):
             b"\xef\xbb\xbf" + json.dumps(support.usage_object()).encode("utf-8"),
             b"\xff\xfe\x00",
             '{"windows": NaN}',
+            '{"windows": [{"kind": "five_hour", "remaining": 1e309, "limit": 2, "reset_at": "2026-12-07T13:00:00Z"}]}',
             '{"windows": [{"kind": "five_hour", "remaining": 1, "limit": 2, "reset_at": "x"}]}',
         ):
             with self.subTest(payload=payload):
@@ -158,10 +159,15 @@ class QuotaPolicyTests(unittest.TestCase):
             {"bounded_backoff_s": 7200.0, "max_retry_after_s": 3600.0},
             {"bounded_backoff_s": True},
             {"success_requires_usage": "yes"},
+            {"bounded_backoff_s": 10**400},
+            {"max_retry_after_s": 10**400},
+            {"bounded_backoff_s": float("inf")},
+            {"max_retry_after_s": float("nan")},
         ):
             with self.subTest(overrides=overrides):
-                with self.assertRaises(Exception):
+                with self.assertRaises(ConfigInvalid) as caught:
                     QuotaPolicy(**overrides)  # type: ignore[arg-type]
+                self.assertIs(caught.exception.reason, ReasonCode.CONFIG_INVALID)
 
 
 class ClassifyTests(unittest.TestCase):
@@ -335,6 +341,14 @@ class ClassifyTests(unittest.TestCase):
         self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
         self.assertEqual(decision.retry_at, NOW + timedelta(hours=1))
         self.assertFalse(decision.requires_manual_check)
+
+    def test_http_date_literal_year_is_not_expanded(self) -> None:
+        # Literal year 0026 is expired; email-style parsing would expand it to
+        # 2026 and wrongly trust it as a future reset.
+        decision = self.decide(429, {"retry-after": "Mon, 07 Dec 0026 13:00:00 GMT"})
+        self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+        self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+        self.assertTrue(decision.requires_manual_check)
 
     def test_boundary_clock_backoff_overflow_is_unscheduled_manual(self) -> None:
         max_now = datetime.max.replace(tzinfo=timezone.utc)

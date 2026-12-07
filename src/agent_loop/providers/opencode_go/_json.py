@@ -13,6 +13,7 @@ The module is intentionally private (leading underscore): public callers use
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Final
 
 MAX_PIN_BYTES: Final = 64 * 1024
@@ -77,6 +78,15 @@ def _reject_constant(name: str) -> Any:
     raise JsonRejected("json.non_finite")
 
 
+def _parse_finite_float(text: str) -> float:
+    """Parse a JSON float, rejecting exponent overflow (e.g. ``1e309`` -> inf)."""
+
+    value = float(text)
+    if not math.isfinite(value):
+        raise JsonRejected("json.non_finite")
+    return value
+
+
 def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> dict[str, Any]:
     """Decode ``payload`` as a UTF-8 JSON object or raise :class:`JsonRejected`.
 
@@ -115,6 +125,7 @@ def strict_load_object(payload: str | bytes | bytearray, *, max_bytes: int) -> d
             text,
             object_pairs_hook=_object_pairs,
             parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
         )
     except JsonRejected:
         raise

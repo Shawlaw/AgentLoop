@@ -59,18 +59,20 @@ before returning any response.
    snapshot of the exact fields to be sent: every header **value** (not just
    its name) is revalidated against a bounded allowlist (oversized replacement
    mappings are rejected by `len()`/the first disallowed entry before being
-   copied), the session's underlying string is revalidated, and the session
-   header is derived from that validated `SessionId`. The client detaches the
-   validated session value once and uses only that detached value for token
-   screening, transport and response correlation, so a caller cannot mutate
-   the session object after validation. Callers cannot inject the session
-   header, `authorization`, `cookie` or transport-control headers. The
+   copied, and overlong raw header names are rejected before lowercasing or
+   regex evaluation), the session's underlying string is revalidated, and the
+   session header is derived from that validated `SessionId`. The client
+   detaches the validated session value once and uses only that detached value
+   for token screening, transport and response correlation, so a caller cannot
+   mutate the session object after validation. Callers cannot inject the
+   session header, `authorization`, `cookie` or transport-control headers. The
    capability token is checked for expiry before every attempt, masked to
    `role=... task=<first 8>`, and rejected in outbound task keys/values, in the
    serialized body (covering decimal-only tokens supplied as JSON integers),
    in the caller-selected session/user-agent, and in the allowlisted model
-   value, as well as in provider results (summary, files, model, session_id and
-   usage counters).
+   value, as well as in provider results (summary, files, model, session_id,
+   usage counters and the *rendered* `reset_at` timestamp) and in the rendered
+   retry metadata (`retry_at`) before any quota error detail is constructed.
 3. **Control-plane projection before serialization.** `project_task()` copies
    caller data into a detached JSON-only tree: credential-shaped field names
    (e.g. `api_key`, `client_secret`, `privateKey`) and the capability token are
@@ -91,9 +93,10 @@ before returning any response.
    bound, or with any `3xx` redirect are refused (`REDIRECT_REFUSED`),
    unrelated to whether `Location` is present.
 5. **Strict untrusted-data parsing.** Duplicate JSON keys, unknown/missing
-   fields, non-finite numbers, BOM/non-UTF-8, explicit JSON depth overruns,
-   naive or UTC-overflowing timestamps, oversize payloads and ambiguous paths
-   are rejected with stable `ReasonCode`s.
+   fields, literal `NaN`/`Infinity` *and* exponent-overflow floats (e.g.
+   `1e309`, rejected via a finite-checking `parse_float`), BOM/non-UTF-8,
+   explicit JSON depth overruns, naive or UTC-overflowing timestamps, oversize
+   payloads and ambiguous paths are rejected with stable `ReasonCode`s.
 6. **Retry only `TRANSIENT_UPSTREAM`**, within `max_transient_attempts`
    (1..3), never past the run deadline, and with capability expiry rechecked
    before every attempt. The run deadline is the pin-derived
@@ -101,25 +104,29 @@ before returning any response.
    caller deadline and its pin-derived deadline. Each attempt reads the clock
    **once** and uses that single timestamp for both the inclusive deadline
    check and the capability check, then checks the inclusive deadline again
-   after the transport returns (a late `200` is refused). Deadline/backoff
-   arithmetic near `datetime.max` fails closed (`DEADLINE_EXCEEDED` or an
-   unscheduled manual-review quota decision) instead of raising
-   `OverflowError`. `429`, timeouts and unknown outcomes are never retried;
-   timeouts map to `POSSIBLY_BILLED_TIMEOUT`.
+   after the transport returns (a late `200` is refused). Clock and capability
+   expiry UTC conversions are guarded, and deadline/backoff arithmetic near
+   `datetime.max` fails closed (`DEADLINE_EXCEEDED` or an unscheduled
+   manual-review quota decision) instead of raising `OverflowError`. `429`,
+   timeouts and unknown outcomes are never retried; timeouts map to
+   `POSSIBLY_BILLED_TIMEOUT`.
 7. **429 bounded/trusted reset.** Only future `Retry-After` (numeric seconds
    or IMF-fixdate HTTP-date) and future usage resets are trusted, producing
    `RATE_LIMITED.retry_at` = latest applicable reset; with no valid candidate
    the adapter asks for a bounded backoff **and**
    `requires_manual_check=True` (with `retry_at=None` when that backoff is not
-   representable). HTTP-date values are form-validated: the weekday must be a
-   real abbreviation and agree with the calendar date, UTC conversion and
-   arithmetic are guarded, and non-future dates are untrusted (numeric `0`
+   representable). HTTP-date values are form-validated and built from their
+   **literal** captured four-digit year (no 2000-range year expansion): the
+   weekday must be a real abbreviation and agree with the calendar date,
+   arithmetic is guarded, and non-future dates are untrusted (numeric `0`
    keeps its explicit "retry now" meaning). Expired resets are never trusted.
    Exhausted usage yields `QUOTA_EXHAUSTED`; missing usage on a `200` is
    surfaced as `UNKNOWN_USAGE` for manual review (under every policy) only
    after the remaining fields pass the same strict result validation and the
    model allowlist; `TaskResult` keeps its strict `usage` requirement. No
-   pay-as-you-go fallback.
+   pay-as-you-go fallback. `QuotaPolicy` bounds are checked before float
+   conversion, so oversized integers are `CONFIG_INVALID` rather than raw
+   `OverflowError`.
 8. **Metadata-only `repr`.** `BrokerRequest`, `BrokerResponse`, `TaskResult`
    (including the provider-supplied `model` value) and `Capability` render only
    counts/ids/status: no bodies, header values, summary text, model text,

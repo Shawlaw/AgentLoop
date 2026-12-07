@@ -159,8 +159,11 @@ def _normalize_request_headers(headers: object) -> dict[str, str]:
     for raw_name, raw_value in headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise ConfigInvalid("headers:types")
+        # Bound the raw name *before* lower()/regex allocate or scan it.
+        if len(raw_name) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("headers:name_length")
         name = raw_name.lower()
-        if not _HEADER_NAME_RE.fullmatch(name) or len(name) > MAX_HEADER_NAME_CHARS:
+        if not _HEADER_NAME_RE.fullmatch(name):
             raise ConfigInvalid("headers:name_shape")
         if name == SESSION_HEADER:
             # Derived from the validated session at handoff, never caller-supplied.
@@ -186,8 +189,11 @@ def _normalize_headers(headers: object) -> dict[str, str]:
     for raw_name, raw_value in headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise ConfigInvalid("headers:types")
+        # Bound the raw name *before* lower()/regex allocate or scan it.
+        if len(raw_name) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("headers:name_length")
         name = raw_name.lower()
-        if not _HEADER_NAME_RE.fullmatch(name) or len(name) > MAX_HEADER_NAME_CHARS:
+        if not _HEADER_NAME_RE.fullmatch(name):
             raise ConfigInvalid("headers:name_shape")
         if len(raw_value) > MAX_HEADER_VALUE_CHARS:
             raise ConfigInvalid("headers:length")

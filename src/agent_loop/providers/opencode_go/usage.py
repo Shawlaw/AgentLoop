@@ -21,11 +21,11 @@ trusted reset it returns a bounded backoff **and** demands a manual check.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Final
 
@@ -51,12 +51,27 @@ _SNAPSHOT_KEYS: Final = frozenset({"windows"})
 _WINDOW_INDEX: Final = {kind: index for index, kind in enumerate(WINDOW_KINDS)}
 _RESET_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
 #: Only the IMF-fixdate form is accepted for Retry-After; obsolete RFC 850 /
-#: asctime forms are rejected as untrusted (fail closed).  The weekday is
-#: captured so its spelling/calendar agreement can be validated.
+#: asctime forms are rejected as untrusted (fail closed).  All components are
+#: captured so the datetime is built literally (no numeric-year expansion).
 _HTTP_DATE_RE: Final = re.compile(
-    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) "
+    r"(\d{2}):(\d{2}):(\d{2}) GMT$"
 )
 _WEEKDAY_NAMES: Final = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTH_NUMBERS: Final = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
 
 
 def _safe_add_seconds(now: datetime, seconds: float) -> datetime | None:
@@ -90,6 +105,22 @@ def _require_bool(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigInvalid(f"{name}:type")
     return value
+
+
+def _require_policy_seconds(value: object, name: str, low: float, high: float) -> float:
+    """Range-check a policy duration *before* float conversion can overflow."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigInvalid(f"policy.{name}:type")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ConfigInvalid(f"policy.{name}:range") from None
+    if not math.isfinite(number):
+        raise ConfigInvalid(f"policy.{name}:non_finite")
+    if not low <= number <= high:
+        raise ConfigInvalid(f"policy.{name}:range")
+    return number
 
 
 def _parse_reset(value: object) -> datetime:
@@ -252,18 +283,12 @@ class QuotaPolicy:
     success_requires_usage: bool = True
 
     def __post_init__(self) -> None:
-        backoff = self.bounded_backoff_s
-        if isinstance(backoff, bool) or not isinstance(backoff, (int, float)):
-            raise ConfigInvalid("policy.bounded_backoff_s:type")
-        backoff = float(backoff)
-        if not 1.0 <= backoff <= 3600.0:
-            raise ConfigInvalid("policy.bounded_backoff_s:range")
-        ceiling = self.max_retry_after_s
-        if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)):
-            raise ConfigInvalid("policy.max_retry_after_s:type")
-        ceiling = float(ceiling)
-        if not 60.0 <= ceiling <= 604800.0:
-            raise ConfigInvalid("policy.max_retry_after_s:range")
+        backoff = _require_policy_seconds(
+            self.bounded_backoff_s, "bounded_backoff_s", 1.0, 3600.0
+        )
+        ceiling = _require_policy_seconds(
+            self.max_retry_after_s, "max_retry_after_s", 60.0, 604800.0
+        )
         if backoff > ceiling:
             raise ConfigInvalid("policy:order")
         object.__setattr__(self, "bounded_backoff_s", backoff)
@@ -315,21 +340,30 @@ def _parse_retry_after(
         match = _HTTP_DATE_RE.fullmatch(raw)
         if match is None:
             return None, False
-        try:
-            moment = parsedate_to_datetime(raw)
-        except (TypeError, ValueError, OverflowError):
-            return None, False
-        offset = moment.utcoffset()
-        if moment.tzinfo is None or offset is None:
+        weekday, day, month_name, year, hour, minute, second = match.groups()
+        month = _MONTH_NUMBERS.get(month_name.lower())
+        if month is None:
             return None, False
         try:
-            moment_utc = moment.astimezone(timezone.utc)
+            # Build from the literal four-digit year: ``parsedate_to_datetime``
+            # expands years < 100 into 2000-range years, which would turn an
+            # expired literal date into a future trusted reset.
+            moment_utc = datetime(
+                int(year),
+                month,
+                int(day),
+                int(hour),
+                int(minute),
+                int(second),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            return None, False
+        if _WEEKDAY_NAMES[moment_utc.weekday()] != weekday:
+            return None, False
+        try:
             delay = (moment_utc - now).total_seconds()
         except (OverflowError, ValueError):
-            return None, False
-        # The weekday must be a real abbreviation and agree with the calendar
-        # date; parser libraries otherwise discard a mismatched weekday.
-        if _WEEKDAY_NAMES[moment_utc.weekday()] != match.group(1):
             return None, False
         if delay <= 0:
             return None, False

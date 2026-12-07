@@ -9,11 +9,13 @@ from agent_loop.providers.opencode_go import (
     MAX_FILES_CHANGED,
     MAX_SUMMARY_CHARS,
     ConfigInvalid,
+    JsonRejected,
     ProtocolViolation,
     ReasonCode,
     SessionId,
     TaskResult,
     TaskStatus,
+    strict_load_object,
 )
 
 from . import support
@@ -281,6 +283,27 @@ class ValidateFieldsWithoutUsageTests(unittest.TestCase):
         with self.assertRaises(ProtocolViolation) as caught:
             TaskResult.validate_fields_without_usage(obj, expected_session=SESSION)
         self.assertIn("fields", caught.exception.detail)
+
+
+class StrictJsonLoaderTests(unittest.TestCase):
+    def test_rejects_exponent_overflow_floats(self) -> None:
+        for text in ('{"x": 1e309}', '{"x": -1e309}', '{"x": 1E400}', '{"x": 1e999}'):
+            with self.subTest(text=text):
+                with self.assertRaises(JsonRejected) as caught:
+                    strict_load_object(text, max_bytes=1024)
+                self.assertEqual(caught.exception.detail, "json.non_finite")
+
+    def test_rejects_literal_nan_and_infinity(self) -> None:
+        for text in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+            with self.subTest(text=text):
+                with self.assertRaises(JsonRejected) as caught:
+                    strict_load_object(text, max_bytes=1024)
+                self.assertEqual(caught.exception.detail, "json.non_finite")
+
+    def test_accepts_finite_floats(self) -> None:
+        data = strict_load_object('{"x": 1e308, "y": 1e-300}', max_bytes=1024)
+        self.assertEqual(data["x"], 1e308)
+        self.assertEqual(data["y"], 1e-300)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,13 @@ class _UnexpandableMapping(Mapping):
         raise AssertionError("oversized mapping must be rejected by len()")
 
 
+class _ExplosiveHeaderName(str):
+    """String whose normalization must never run for an overlong header name."""
+
+    def lower(self) -> str:
+        raise AssertionError("header name normalized before length check")
+
+
 class BrokerRequestTests(unittest.TestCase):
     def test_valid_request_is_normalized_and_immutable(self) -> None:
         request = support.broker_request(method="post")
@@ -153,6 +160,26 @@ class BrokerRequestTests(unittest.TestCase):
             method="GET", headers={"user-agent": REQUEST_UA}, body=b""
         )
         self.assertEqual(get_request.method, "GET")
+
+    def test_overlong_header_names_are_rejected_before_normalization(self) -> None:
+        name = _ExplosiveHeaderName("X" * 5000)
+        with self.assertRaises(ConfigInvalid) as caught:
+            support.broker_request(headers={name: "value"})
+        self.assertIn("name_length", caught.exception.detail)
+        with self.assertRaises(ConfigInvalid) as caught:
+            BrokerResponse(status=200, headers={name: "value"}, body=b"")
+        self.assertIn("name_length", caught.exception.detail)
+
+        egress = support.RecordingEgress()
+        transport = BrokerTransport(
+            support.verified_pin(), egress, clock=support.FixedClock()
+        )
+        request = support.broker_request()
+        object.__setattr__(request, "headers", {name: "value"})
+        with self.assertRaises(ConfigInvalid) as caught:
+            transport.send(request)
+        self.assertIn("name_length", caught.exception.detail)
+        self.assertEqual(egress.calls, [])
 
     def test_rejects_absolute_or_url_paths(self) -> None:
         for path in (

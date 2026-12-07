@@ -50,6 +50,14 @@ GOLDEN_BODY = (
     b'"task":{"prompt":"do work","task_id":"task-1"}}'
 )
 
+#: Aware datetimes whose UTC conversion overflows in either direction.
+_UPPER_BOUNDARY = datetime(
+    9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-23, minutes=-59))
+)
+_LOWER_BOUNDARY = datetime(
+    1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=23, minutes=59))
+)
+
 
 def make_client(
     outcomes: Iterable[BrokerResponse | BaseException] | None = None,
@@ -362,6 +370,57 @@ class ClientProjectionTests(unittest.TestCase):
         self.assertIn("result.capability_reflection", caught.exception.detail)
         self.assertEqual(len(transport.requests), 1)
 
+    def test_timestamp_capability_token_in_usage_reset_is_rejected(self) -> None:
+        token = "2026-12-07T13:00:00+00:00"
+        windows = [
+            support.window("five_hour", 10, 100, token),
+            support.window("weekly", 10, 100, "2026-12-10T00:00:00Z"),
+            support.window("monthly", 10, 100, "2027-01-01T00:00:00Z"),
+        ]
+        body = support.json_bytes(
+            support.result_object(usage=support.usage_object(windows))
+        )
+        client, transport = make_client([support.success_response(body=body)])
+        capability = support.capability(token=token)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("result.capability_reflection", caught.exception.detail)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_numeric_capability_token_in_remaining_is_rejected(self) -> None:
+        token = support.NUMERIC_CAPABILITY_TOKEN
+        windows = [
+            support.window("five_hour", int(token), int(token) + 1, "2026-12-07T13:00:00Z"),
+            support.window("weekly", 1, 2, "2026-12-10T00:00:00Z"),
+            support.window("monthly", 1, 2, "2027-01-01T00:00:00Z"),
+        ]
+        body = support.json_bytes(
+            support.result_object(usage=support.usage_object(windows))
+        )
+        client, transport = make_client([support.success_response(body=body)])
+        capability = support.capability(token=token)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("result.capability_reflection", caught.exception.detail)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_numeric_capability_token_in_limit_is_rejected(self) -> None:
+        token = support.NUMERIC_CAPABILITY_TOKEN
+        windows = [
+            support.window("five_hour", 0, int(token), "2026-12-07T13:00:00Z"),
+            support.window("weekly", 1, 2, "2026-12-10T00:00:00Z"),
+            support.window("monthly", 1, 2, "2027-01-01T00:00:00Z"),
+        ]
+        body = support.json_bytes(
+            support.result_object(usage=support.usage_object(windows))
+        )
+        client, transport = make_client([support.success_response(body=body)])
+        capability = support.capability(token=token)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("result.capability_reflection", caught.exception.detail)
+        self.assertEqual(len(transport.requests), 1)
+
     def test_oversized_envelope_is_rejected_before_task_serialization(self) -> None:
         import agent_loop.providers.opencode_go.client as client_module
 
@@ -628,6 +687,25 @@ class ClientClassificationTests(unittest.TestCase):
         client, transport = make_client([support.success_response(body=body)])
         with self.assertRaises(ModelNotAllowed):
             client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), support.capability())
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_429_timestamp_token_in_usage_reset_is_not_exposed(self) -> None:
+        token = "2026-12-07T13:05:00+00:00"
+        body = json.dumps(
+            support.usage_object([support.window("five_hour", 10, 100, token)])
+        )
+        client, transport = make_client(
+            [
+                support.response(
+                    429, body=body, headers={"content-type": "application/json"}
+                )
+            ]
+        )
+        capability = support.capability(token=token)
+        with self.assertRaises(ProtocolViolation) as caught:
+            client.run_task(PAYLOAD, SessionId(support.SESSION_VALUE), capability)
+        self.assertIn("retry_at.capability_reflection", caught.exception.detail)
+        self.assertNotIn(token, str(caught.exception))
         self.assertEqual(len(transport.requests), 1)
 
     def test_429_malformed_content_type_parameters_are_untrusted(self) -> None:
@@ -1157,6 +1235,29 @@ class ClientDependencyTests(unittest.TestCase):
                 expires_at=support.FIXED_NOW.replace(tzinfo=None),
                 token=support.CANARY_CAPABILITY_TOKEN,
             )
+
+    def test_clock_utc_conversion_overflow_is_stable(self) -> None:
+        for moment in (_UPPER_BOUNDARY, _LOWER_BOUNDARY):
+            with self.subTest(moment=moment):
+                client, transport = make_client(clock=lambda m=moment: m)
+                with self.assertRaises(ConfigInvalid) as caught:
+                    client.run_task(
+                        PAYLOAD, SessionId(support.SESSION_VALUE), support.capability()
+                    )
+                self.assertIn("clock.invalid", caught.exception.detail)
+                self.assertEqual(transport.requests, [])
+
+    def test_capability_expiry_utc_conversion_overflow_is_stable(self) -> None:
+        for moment in (_UPPER_BOUNDARY, _LOWER_BOUNDARY):
+            with self.subTest(moment=moment):
+                with self.assertRaises(ConfigInvalid) as caught:
+                    Capability(
+                        task_id="task-1",
+                        role="worker",
+                        expires_at=moment,
+                        token=support.CANARY_CAPABILITY_TOKEN,
+                    )
+                self.assertIn("capability.expires_at:range", caught.exception.detail)
 
     def test_capability_repr_is_masked(self) -> None:
         capability = support.capability()

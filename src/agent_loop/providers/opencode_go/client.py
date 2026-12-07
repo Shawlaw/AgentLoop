@@ -125,7 +125,11 @@ class Capability:
             raise ConfigInvalid("capability.expires_at:type")
         if expires_at.tzinfo is None or expires_at.utcoffset() is None:
             raise ConfigInvalid("capability.expires_at:naive")
-        object.__setattr__(self, "expires_at", expires_at.astimezone(timezone.utc))
+        try:
+            normalized_expiry = expires_at.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            raise ConfigInvalid("capability.expires_at:range") from None
+        object.__setattr__(self, "expires_at", normalized_expiry)
 
     def __repr__(self) -> str:
         # Metadata only: no token, no expiry, no full task id.
@@ -287,7 +291,7 @@ class OpenCodeGoClient:
             if decision.kind is DecisionKind.TRANSIENT and attempt < self._max_attempts:
                 attempt += 1
                 continue
-            self._raise_for_decision(decision, response.status)
+            self._raise_for_decision(decision, response.status, capability.token)
 
     # -- internals ---------------------------------------------------------
 
@@ -298,7 +302,12 @@ class OpenCodeGoClient:
             raise ConfigInvalid("clock.invalid") from None
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             raise ConfigInvalid("clock.invalid")
-        return now.astimezone(timezone.utc)
+        try:
+            return now.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            # An aware datetime near a representable boundary can overflow when
+            # converted to UTC; fail closed with a stable config detail.
+            raise ConfigInvalid("clock.invalid") from None
 
     def _check_capability(self, capability: object, now: datetime) -> None:
         if not isinstance(capability, Capability):
@@ -454,9 +463,16 @@ class OpenCodeGoClient:
     def _reject_capability_reflection(result: TaskResult, token: str) -> None:
         haystacks = [result.summary, result.model, result.session_id, *result.files_changed]
         for window in result.usage.windows:
-            # A decimal-only token can be reflected inside a usage counter.
-            haystacks.append(str(window.remaining))
-            haystacks.append(str(window.limit))
+            # A decimal-only token can be reflected inside a usage counter, and
+            # a timestamp-shaped token can be reflected through reset_at.
+            haystacks.extend(
+                (
+                    str(window.remaining),
+                    str(window.limit),
+                    window.reset_at.isoformat(),
+                    window.reset_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+            )
         for value in haystacks:
             if token in value:
                 raise ProtocolViolation("result.capability_reflection")
@@ -473,7 +489,20 @@ class OpenCodeGoClient:
         except ProviderError:
             return None
 
-    def _raise_for_decision(self, decision: QuotaDecision, status: int) -> None:
+    def _raise_for_decision(
+        self, decision: QuotaDecision, status: int, token: str
+    ) -> None:
+        # Provider-controlled retry metadata may echo the capability token (for
+        # example a timestamp-shaped token reflected via a usage reset); it must
+        # not be copied into a loggable error detail or returned decision text.
+        if decision.retry_at is not None:
+            retry_at = decision.retry_at
+            for rendered in (
+                retry_at.isoformat(),
+                retry_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ):
+                if token in rendered:
+                    raise ProtocolViolation("retry_at.capability_reflection")
         if decision.kind is DecisionKind.AUTH_BLOCKED:
             raise AuthBlocked(f"status:{status}")
         if decision.kind is DecisionKind.QUOTA_EXHAUSTED:
