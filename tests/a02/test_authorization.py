@@ -7,6 +7,7 @@ import dataclasses
 import inspect
 import pickle
 import unittest
+from types import SimpleNamespace
 
 import agent_loop.intake.authorization as authorization_module
 from agent_loop.intake.authorization import (
@@ -25,7 +26,12 @@ from agent_loop.intake.authorization import (
     verify_task_from_body,
 )
 from agent_loop.intake.errors import IntakeError, IntakeReason, LedgerConflict
-from agent_loop.intake.identity import AuthorKind, ScannerProvenance, ScannerTaskRecord
+from agent_loop.intake.identity import (
+    ActorIdentity,
+    AuthorKind,
+    ScannerProvenance,
+    ScannerTaskRecord,
+)
 
 from .helpers import (
     ISSUE_NUMBER,
@@ -362,6 +368,28 @@ class IssueMetadataGateTest(unittest.TestCase):
                 trusted=self.config,
                 now=0.0,
             )
+
+    def test_malformed_metadata_ids_rejected(self) -> None:
+        for field in ("repo_id", "issue_id", "issue_number", "actor_id"):
+            with self.subTest(field=field):
+                meta = make_issue_metadata()
+                target = meta.author if field == "actor_id" else meta
+                object.__setattr__(target, field, float(getattr(target, field)))
+                with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+                    _gate(self.ledger, self.verified, self.fingerprint, meta=meta)
+
+    def test_incomplete_metadata_actor_rejected(self) -> None:
+        meta = make_issue_metadata()
+        object.__setattr__(meta, "author", object.__new__(ActorIdentity))
+        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+            _gate(self.ledger, self.verified, self.fingerprint, meta=meta)
+
+    def test_wrong_type_metadata_actor_rejected(self) -> None:
+        meta = make_issue_metadata()
+        actor = SimpleNamespace(actor_id=meta.author.actor_id, login=meta.author.login)
+        object.__setattr__(meta, "author", actor)
+        with expect_reason(IntakeReason.ISSUE_METADATA_INVALID):
+            _gate(self.ledger, self.verified, self.fingerprint, meta=meta)
 
 
 class ScannerGateTest(unittest.TestCase):
@@ -1260,6 +1288,25 @@ class LedgerTranslationTest(unittest.TestCase):
         with self.assertRaises(IntakeError) as ctx:
             self._authorize(FakeLedger())
         self.assertEqual(ctx.exception.detail, "ledger_record_invalid")
+
+    def test_constructor_rejects_mapping_edit_ids_from_backend(self) -> None:
+        record = make_authorization_record(
+            fingerprint=self.fingerprint, task_id=self.verified.task_id
+        )
+        mapping = dict.fromkeys(record.edit_ids, True)
+
+        class DecodingLedger:
+            def latest(self, key):  # noqa: ANN001
+                return dataclasses.replace(record, edit_ids=mapping)
+
+        with self.subTest(boundary="construction"):
+            with expect_reason(IntakeReason.AUTHORIZATION_INVALID):
+                dataclasses.replace(record, edit_ids=mapping)
+        with self.subTest(boundary="authorization"):
+            with self.assertRaises(IntakeError) as ctx:
+                self._authorize(DecodingLedger())
+            self.assertIs(ctx.exception.reason, IntakeReason.AUTHORIZATION_INVALID)
+            self.assertEqual(ctx.exception.detail, "ledger_lookup_failed")
 
     def test_oversized_timestamp_record_rejected(self) -> None:
         record = make_authorization_record(

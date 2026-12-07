@@ -71,15 +71,12 @@ semantics remain BLOCKED (see below).
   `RoundVerification` bound to the tracker, round token/generation, fingerprint,
   authorization revision and protected configuration fingerprint. There is no
   public completion API accepting a fingerprint, read count, decision or token.
-  Completion is a single atomic transition (`_commit`): the pending-token /
-  generation check, token consumption and window publication are adjacent
-  statements with no injected callback in between, and every injected clock /
-  reader / window construction runs *before* it. A restart or newer round can
-  therefore happen only before (transition fails, round cancelled) or after
-  (observes committed state), never between check and publication. Only explicitly transient read
-  failures may keep an old window unrenewed; permission loss, malformed history,
-  observed drift, closed Issue, missing/inconsistent metadata and authorization
-  changes invalidate immediately.
+  Round reservation, completion, restart and authority decisions synchronize on
+  the same tracker lock. Injected clock and backend calls run outside the lock.
+  A transient history failure can retain an unrenewed window only while its
+  policy fingerprint matches the current protected configuration. Permission
+  loss, malformed history, observed drift, closed Issue, missing or inconsistent
+  metadata and authorization changes invalidate the window.
 * Late results are accepted only with the exact `Capability` this tracker
   issued (registry-checked ID, full shape with exact field types validated first
   so bool/float never substitute for ints), from the **current** window's round,

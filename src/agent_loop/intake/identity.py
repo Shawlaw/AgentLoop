@@ -78,7 +78,7 @@ def _require_positive_int(value: object, *, field_name: str, reason: IntakeReaso
 
 
 def _is_positive_int(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int) and value >= 1
+    return type(value) is int and value >= 1
 
 
 @dataclass(frozen=True)
@@ -292,6 +292,37 @@ class IssueMetadata:
             if type(label) is not str or not label:
                 raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "labels")
         object.__setattr__(self, "labels", tuple(self.labels))
+
+
+def _snapshot_issue_metadata(meta: object) -> IssueMetadata:
+    """Validate the raw reader or caller response and return a checked copy."""
+
+    reason = IntakeReason.ISSUE_METADATA_INVALID
+    if type(meta) is not IssueMetadata:
+        raise IntakeError(reason, "meta_type")
+    try:
+        repo_full_name = meta.repo_full_name
+        node_id = meta.node_id
+        if type(repo_full_name) is not str or type(node_id) is not str:
+            raise IntakeError(reason, "meta_identity")
+        author = meta.author
+        if type(author) is not ActorIdentity:
+            raise IntakeError(reason, "author_type")
+        actor_id, login = author.actor_id, author.login
+        if not _is_positive_int(actor_id) or type(login) is not str or not _LOGIN_RE.fullmatch(login):
+            raise IntakeError(reason, "author_fields")
+        return IssueMetadata(
+            repo_full_name=repo_full_name,
+            repo_id=meta.repo_id,
+            issue_id=meta.issue_id,
+            issue_number=meta.issue_number,
+            author=ActorIdentity(actor_id, login),
+            node_id=node_id,
+            state=meta.state,
+            labels=meta.labels,
+        )
+    except (AttributeError, TypeError):
+        raise IntakeError(reason, "meta_fields") from None
 
 
 @runtime_checkable
@@ -699,9 +730,20 @@ def validate_scanner_provenance(
             object.__getattribute__(ledger_entry, name)
         for name in _RECORD_FIELDS:
             object.__getattribute__(record, name)
+        actor = run_evidence.actor
+        if type(actor) is not ActorIdentity:
+            raise _provenance_mismatch("actor")
+        actor_id, actor_login = actor.actor_id, actor.login
     except AttributeError:
         raise _provenance_mismatch("incomplete_input") from None
+    if type(actor_login) is not str or not _LOGIN_RE.fullmatch(actor_login):
+        raise _provenance_mismatch("actor")
     for value, detail in (
+        (scanner.repo_id, "scanner_repo_id"),
+        (scanner.workflow_id, "scanner_workflow_id"),
+        (scanner.app_id, "scanner_app_id"),
+        (scanner.runner_actor_id, "scanner_actor_id"),
+        (cfg.repo_id, "config_repo_id"),
         (run_evidence.source_repo_id, "run_source_repo_id"),
         (ledger_entry.source_repo_id, "ledger_source_repo_id"),
         (run_evidence.workflow_id, "run_workflow_id"),
@@ -710,6 +752,9 @@ def validate_scanner_provenance(
         (ledger_entry.app_id, "ledger_app_id"),
         (ledger_entry.actor_id, "ledger_actor_id"),
         (ledger_entry.target_repo_id, "ledger_target_repo_id"),
+        (ledger_entry.run_id, "ledger_run_id"),
+        (ledger_entry.run_attempt, "ledger_run_attempt"),
+        (actor_id, "actor_id"),
     ):
         if not _is_positive_int(value):
             raise _provenance_mismatch(detail)
@@ -741,9 +786,7 @@ def validate_scanner_provenance(
         raise _provenance_mismatch("head_sha")
     if run_evidence.head_sha != ledger_entry.source_sha:
         raise _provenance_mismatch("ledger_source_sha")
-    if run_evidence.actor is None or type(run_evidence.actor) is not ActorIdentity:
-        raise _provenance_mismatch("actor")
-    if run_evidence.actor.actor_id != scanner.runner_actor_id:
+    if actor_id != scanner.runner_actor_id:
         raise _provenance_mismatch("actor_id")
     if ledger_entry.actor_id != scanner.runner_actor_id:
         raise _provenance_mismatch("ledger_actor_id")

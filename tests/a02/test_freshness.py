@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import inspect
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Event, current_thread
+from types import SimpleNamespace
 
 from agent_loop.intake.authorization import MemoryLedger
 from agent_loop.intake.errors import IntakeError, IntakeReason
@@ -273,6 +277,25 @@ class RoundLifecycleTest(unittest.TestCase):
         self.assertFalse(outcome.invalidated)
         self.assertIs(self.h.tracker.current_window(), window)
 
+    def test_transient_retries_invalidate_window_after_policy_change(self) -> None:
+        self.assertTrue(self.h.round().extended)
+        capability = self.h.tracker.issue_capability("worker", 1, 30.0)
+        self.h.config = replace(self.h.config, maintainer_actor_ids=frozenset({12345}))
+        reader = ScriptedReader([TimeoutError("slow")])
+
+        outcome = self.h.round(reader=reader)
+
+        self.assertEqual(reader.calls, 2)
+        self.assertFalse(outcome.extended)
+        self.assertTrue(outcome.invalidated)
+        self.assertIs(outcome.reason, IntakeReason.AUTHORIZATION_STALE)
+        self.assertIsNone(self.h.tracker.current_window())
+        self.assertFalse(self.h.tracker.should_accept_late_result(capability))
+        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+            self.h.tracker.accept("worker", 1)
+        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+            self.h.tracker.issue_capability("worker", 1, 10.0)
+
     def test_permission_loss_invalidates(self) -> None:
         window = self.h.round().window
         self.assertIsNotNone(window)
@@ -515,6 +538,91 @@ class RestartDuringCompletionTest(unittest.TestCase):
         self.assertTrue(h.tracker.accept("worker", 1) > 0)
 
 
+class ConcurrentCompletionTest(unittest.TestCase):
+    def _race_at_token_consumption(self, *, renew: bool) -> None:
+        h = Harness()
+        at_transition = Event()
+        contention_observed = Event()
+        allow_completion = Event()
+        allow_newer_read = Event()
+        completing_thread = None
+
+        class PausedTracker(FreshnessTracker):
+            @property
+            def _pending(self):  # noqa: ANN201
+                return self.pending_token
+
+            @_pending.setter
+            def _pending(self, token):  # noqa: ANN001
+                if token is None and current_thread() is completing_thread:
+                    at_transition.set()
+                    if not allow_completion.wait(5):
+                        raise AssertionError("completion was not released")
+                self.pending_token = token
+
+        class PendingRoundReader(StaticReader):
+            def read(self, repo_full_name: str, issue_number: int):  # noqa: ANN201
+                contention_observed.set()
+                if not allow_newer_read.wait(5):
+                    raise AssertionError("newer reader was not released")
+                return super().read(repo_full_name, issue_number)
+
+        tracker = h.tracker = PausedTracker(h.clock)
+        lock = getattr(tracker, "_state_lock", None)
+        if lock is not None:
+            class ObservedLock:
+                def __enter__(self):  # noqa: ANN204
+                    if not lock.acquire(blocking=False):
+                        contention_observed.set()
+                        lock.acquire()
+
+                def __exit__(self, *exc):  # noqa: ANN002, ANN204
+                    lock.release()
+
+            tracker._state_lock = ObservedLock()
+
+        def complete():  # noqa: ANN202
+            nonlocal completing_thread
+            completing_thread = current_thread()
+            return h.round()
+
+        def restart_or_renew() -> RoundOutcome | None:
+            try:
+                tracker.restart()
+                if renew:
+                    return h.round(reader=PendingRoundReader(h.read))
+                return None
+            finally:
+                # For a restart without a lock, signal after it changes state.
+                contention_observed.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            old = executor.submit(complete)
+            try:
+                try:
+                    self.assertTrue(at_transition.wait(5), "round never reached token consumption")
+                    newer = executor.submit(restart_or_renew)
+                    self.assertTrue(contention_observed.wait(5), "contender never reached transition")
+                finally:
+                    allow_completion.set()
+                old.result(timeout=5)
+            finally:
+                allow_newer_read.set()
+            outcome = newer.result(timeout=5)
+
+        if renew:
+            self.assertTrue(outcome.extended, outcome.detail)
+            self.assertIs(tracker.current_window(), outcome.window)
+        else:
+            self.assertIsNone(tracker.current_window())
+
+    def test_restart_at_token_consumption_cannot_restore_window(self) -> None:
+        self._race_at_token_consumption(renew=False)
+
+    def test_newer_round_reservation_at_token_consumption_is_preserved(self) -> None:
+        self._race_at_token_consumption(renew=True)
+
+
 class BackendBoundaryTest(unittest.TestCase):
     """A02-R5-02: backend method lookup happens inside translation boundaries."""
 
@@ -574,6 +682,14 @@ class BackendBoundaryTest(unittest.TestCase):
     def test_malformed_metadata_actor_invalidates(self) -> None:
         meta = make_issue_metadata()
         object.__setattr__(meta.author, "actor_id", float(meta.author.actor_id))
+        outcome = self.h.round(issue_reader=StaticIssueReader(meta))
+        self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
+        self.assertTrue(self.h.round().extended)
+
+    def test_wrong_type_metadata_actor_invalidates(self) -> None:
+        meta = make_issue_metadata()
+        actor = SimpleNamespace(actor_id=meta.author.actor_id, login=meta.author.login)
+        object.__setattr__(meta, "author", actor)
         outcome = self.h.round(issue_reader=StaticIssueReader(meta))
         self._assert_invalidated(outcome, IntakeReason.ISSUE_METADATA_INVALID)
         self.assertTrue(self.h.round().extended)
@@ -712,6 +828,12 @@ class AuthorityOperationsTest(unittest.TestCase):
         with expect_reason(IntakeReason.FRESHNESS_EXPIRED):
             self.h.tracker.issue_capability("worker", 1, 10.0)
 
+    def test_capability_rejects_role_with_trailing_newline(self) -> None:
+        with expect_reason(IntakeReason.CAPABILITY_INVALID):
+            self.h.tracker.issue_capability("worker\n", 1, 10.0)
+        with expect_reason(IntakeReason.CAPABILITY_INVALID):
+            self.h.tracker.accept("worker\n", 1)
+
     def test_exact_expiry_is_dead(self) -> None:
         self.h.clock.set(59.999)
         self.h.tracker.accept("worker", 1)
@@ -820,6 +942,55 @@ class AuthorityOperationsTest(unittest.TestCase):
         self.assertTrue(result_is_timely(self.window, 1, 0.0))
         self.assertFalse(result_is_timely(self.window, 2, 0.0))
         self.assertFalse(result_is_timely(None, 1, 0.0))
+
+
+class ClockDuringAuthorityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = TriggerClock()
+        self.h = Harness(clock=self.clock)
+        self.window = self.h.round().window
+        self.assertIsNotNone(self.window)
+        self.tracker = self.h.tracker
+        self.clock.advance(5.0)
+
+    def _arm(self, callback) -> None:  # noqa: ANN001
+        self.clock.arm(callback, fire_at=self.clock.calls + 1)
+
+    def _renew(self) -> None:
+        self.assertTrue(self.h.round().extended)
+        self.assertIsNot(self.tracker.current_window(), self.window)
+
+    def test_issue_capability_drops_authority_after_clock_restart(self) -> None:
+        self._arm(self.tracker.restart)
+        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+            self.tracker.issue_capability("worker", 1, 10.0)
+
+    def test_issue_capability_uses_replacement_during_clock_read(self) -> None:
+        self._arm(self._renew)
+        capability = self.tracker.issue_capability("worker", 1, 10.0)
+        self.assertEqual(capability.round_id, self.tracker.current_window().round_id)
+        self.assertTrue(self.tracker.should_accept_late_result(capability))
+
+    def test_accept_drops_authority_after_clock_restart(self) -> None:
+        self._arm(self.tracker.restart)
+        with expect_reason(IntakeReason.FRESHNESS_UNVERIFIED):
+            self.tracker.accept("worker", 1)
+
+    def test_accept_uses_replacement_during_clock_read(self) -> None:
+        self._arm(self._renew)
+        self.assertEqual(self.tracker.accept("worker", 1), MAX_VALIDITY_S)
+
+    def test_late_result_rejected_after_clock_restart(self) -> None:
+        capability = self.tracker.issue_capability("worker", 1, 10.0)
+        self._arm(self.tracker.restart)
+        self.assertFalse(self.tracker.should_accept_late_result(capability))
+        self.assertEqual(self.clock.fired, 1)
+
+    def test_late_result_rejected_after_replacement_during_clock_read(self) -> None:
+        capability = self.tracker.issue_capability("worker", 1, 10.0)
+        self._arm(self._renew)
+        self.assertFalse(self.tracker.should_accept_late_result(capability))
+        self.assertEqual(self.clock.fired, 1)
 
 
 class InternalEvidenceTest(unittest.TestCase):

@@ -58,6 +58,7 @@ from .identity import (
     IssueMetadata,
     ScannerProvenance,
     TrustedConfig,
+    _snapshot_issue_metadata,
     require_scanner_provenance_fields,
     trusted_config_fingerprint,
     validate_issue_author,
@@ -327,7 +328,12 @@ class AuthorizationRecord:
             raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "record_task_id")
         if not isinstance(self.body_sha256, str) or not _DIGEST_RE.match(self.body_sha256):
             raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "record_body_digest")
-        edit_ids = tuple(self.edit_ids)
+        raw_edit_ids = self.edit_ids
+        if not isinstance(raw_edit_ids, (list, tuple)) or any(
+            type(edit_id) is not str for edit_id in raw_edit_ids
+        ):
+            raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "record_edit_id")
+        edit_ids = tuple(raw_edit_ids)
         if len(set(edit_ids)) != len(edit_ids):
             raise IntakeError(IntakeReason.AUTHORIZATION_INVALID, "record_edit_id_duplicate")
         for edit_id in edit_ids:
@@ -895,8 +901,7 @@ def authorize(
         raise IntakeError(IntakeReason.EDIT_HISTORY_INCONSISTENT, "fingerprint_type")
     if not isinstance(trusted, TrustedConfig):
         raise IntakeError(IntakeReason.CONFIG_INVALID, "config_type")
-    if not isinstance(issue_meta, IssueMetadata):
-        raise IntakeError(IntakeReason.ISSUE_METADATA_INVALID, "meta_type")
+    issue_meta = _snapshot_issue_metadata(issue_meta)
     check_time = _require_finite(now, "now")
     candidate_paths = _normalize_path_collection(paths)
 

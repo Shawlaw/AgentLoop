@@ -495,6 +495,53 @@ class ScannerProvenanceCapabilityTest(unittest.TestCase):
         with self.assertRaises(IntakeError):
             require_scanner_provenance_fields(None)
 
+    def test_corrupt_provenance_signature_rejected(self) -> None:
+        signature = object.__getattribute__(self.provenance, "_signature")
+        object.__setattr__(self.provenance, "_signature", signature + "\n")
+        with self.assertRaises(IntakeError) as ctx:
+            require_scanner_provenance_fields(self.provenance)
+        self.assertIs(ctx.exception.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(ctx.exception.detail, "provenance_corrupt")
+
+    def test_provenance_missing_field_mapping_rejected(self) -> None:
+        fields = dict(require_scanner_provenance_fields(self.provenance))
+        del fields["run_id"]
+        object.__setattr__(self.provenance, "_fields", fields)
+        with self.assertRaises(IntakeError) as ctx:
+            try:
+                require_scanner_provenance_fields(self.provenance)
+            except KeyError:
+                self.fail("scanner attestation validation leaked KeyError")
+        self.assertIs(ctx.exception.reason, IntakeReason.SCANNER_PROVENANCE_MISMATCH)
+        self.assertEqual(ctx.exception.detail, "provenance_corrupt")
+
+    def test_provenance_rejects_float_ledger_run_fields(self) -> None:
+        for field in ("run_id", "run_attempt"):
+            with self.subTest(field=field):
+                ledger = make_ledger_entry()
+                run = make_run_evidence()
+                record = make_scanner_record(ledger=ledger)
+                config = make_trusted_config()
+                validate_scanner_provenance(record, run, ledger, config)
+                object.__setattr__(ledger, field, float(getattr(ledger, field)))
+                with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+                    validate_scanner_provenance(record, run, ledger, config)
+
+    def test_provenance_rejects_malformed_run_actor_id(self) -> None:
+        for actor_id in (float(SCANNER_RUNNER_ACTOR_ID), None):
+            with self.subTest(actor_id=actor_id):
+                ledger = make_ledger_entry()
+                run = make_run_evidence()
+                record = make_scanner_record(ledger=ledger)
+                config = make_trusted_config()
+                validate_scanner_provenance(record, run, ledger, config)
+                if actor_id is None:
+                    object.__delattr__(run.actor, "actor_id")
+                else:
+                    object.__setattr__(run.actor, "actor_id", actor_id)
+                with expect_reason(IntakeReason.SCANNER_PROVENANCE_MISMATCH):
+                    validate_scanner_provenance(record, run, ledger, config)
+
     def test_provenance_rejects_float_numeric_ids(self) -> None:
         config = make_trusted_config()
         verified, fingerprint = make_bundle()
