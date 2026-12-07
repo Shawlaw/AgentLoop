@@ -45,9 +45,11 @@ from .client import (
 )
 from .contract import (
     MAX_TASK_DEPTH,
+    MAX_TASK_INT_BITS,
     MAX_TASK_KEY_CHARS,
     MAX_TASK_NODES,
     MAX_TASK_STRING_CHARS,
+    ascii_json_string_size,
     is_credential_field,
     normalize_field_name,
     project_task,
@@ -173,10 +175,12 @@ __all__ = [
     "project_task",
     "is_credential_field",
     "normalize_field_name",
+    "ascii_json_string_size",
     "MAX_TASK_DEPTH",
     "MAX_TASK_NODES",
     "MAX_TASK_STRING_CHARS",
     "MAX_TASK_KEY_CHARS",
+    "MAX_TASK_INT_BITS",
     # config / pin
     "ProviderPin",
     "PinStatus",

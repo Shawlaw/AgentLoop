@@ -95,6 +95,14 @@ class TaskResultPositiveTests(unittest.TestCase):
         self.assertIn(support.CANARY_API_KEY, result.summary)
         self.assertNotIn(support.CANARY_API_KEY, repr(result))
 
+    def test_repr_does_not_expose_model_value(self) -> None:
+        canary = "canary-model-material-0001"
+        result = TaskResult.parse(result_bytes(model=canary), SESSION)
+        self.assertEqual(result.model, canary)
+        rendered = repr(result)
+        self.assertIn("model_chars=", rendered)
+        self.assertNotIn(canary, rendered)
+
 
 class TaskResultNegativeTests(unittest.TestCase):
     def assert_violation(self, payload: object, fragment: str | None = None) -> None:

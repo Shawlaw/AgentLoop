@@ -55,46 +55,62 @@ before returning any response.
    (`OpenCodeGoClient.run_task`, `BrokerTransport.send`) call
    `require_verified()` before anything else and the packaged pin carries
    `cli_version: null` / `cli_sha256: null` - no invented facts.
-2. **No credentials in the adapter.** Request headers are an immutable
-   `MappingProxyType` over a fixed allowlist (`content-type`, `user-agent`);
-   the session travels as a separately validated `SessionId` and its header is
-   constructed at handoff, so callers cannot inject it, `authorization`,
-   `cookie` or transport-control headers. The broker handoff repeats every
-   structural check, so `object.__setattr__` tampering after construction is
-   still refused with zero egress. The capability token is checked for expiry,
-   masked to `role=... task=<first 8>`, and rejected if a provider result
-   echoes it.
+2. **No credentials in the adapter.** The broker handoff builds an immutable
+   snapshot of the exact fields to be sent: every header **value** (not just
+   its name) is revalidated against the allowlist, the session's underlying
+   string is revalidated, and the session header is derived from that validated
+   `SessionId`. Replacement mappings or mutated `SessionId` instances therefore
+   cannot reach egress (zero-egress tests). Callers cannot inject the session
+   header, `authorization`, `cookie` or transport-control headers. The
+   capability token is checked for expiry before every attempt, masked to
+   `role=... task=<first 8>`, rejected in outbound task keys/values, in the
+   caller-selected session and user-agent, and in provider results (including
+   `session_id` echoes).
 3. **Control-plane projection before serialization.** `project_task()` copies
    caller data into a detached JSON-only tree: credential-shaped field names
    (e.g. `api_key`, `client_secret`, `privateKey`) and the capability token are
-   rejected at any depth, mapping keys must be strings (no duplicate-key
-   coercion), and depth/node/string/byte budgets are enforced before the body
-   is built. Callers must still apply data minimisation; the projection cannot
-   detect an arbitrary secret under a benign field name.
+   rejected at any depth (keys included), mapping keys must be strings with
+   no lone surrogates, and integers are bit-bounded before `str()`. Depth/node/
+   string budgets and an **exact compact-ASCII-JSON byte budget** (mirroring
+   `ensure_ascii=True` escaping, envelope reserved by the client) are enforced
+   before the encoder builds a body. Callers must still apply data
+   minimisation; the projection cannot detect an arbitrary secret under a
+   benign field name.
 4. **Exact egress allowlist.** Requests are accepted only for an exact
    `https://host[:port]` pin origin, a relative path (never a URL, no dot
-   segments, no percent-escapes that could decode to a separator/dot) and
-   `GET`/`POST`; responses over the aggregate header+body budget, over the
-   header count bound, or with any `3xx` redirect are refused
-   (`REDIRECT_REFUSED`), unrelated to whether `Location` is present.
+   segments, no percent-escapes that could decode to a separator/delimiter -
+   including DEL, `?` and `#`) and `GET`/`POST`; responses over the aggregate
+   header+body budget, over the header count bound, or with any `3xx` redirect
+   are refused (`REDIRECT_REFUSED`), unrelated to whether `Location` is
+   present.
 5. **Strict untrusted-data parsing.** Duplicate JSON keys, unknown/missing
    fields, non-finite numbers, BOM/non-UTF-8, explicit JSON depth overruns,
    naive or UTC-overflowing timestamps, oversize payloads and ambiguous paths
    are rejected with stable `ReasonCode`s.
 6. **Retry only `TRANSIENT_UPSTREAM`**, within `max_transient_attempts`
-   (1..3) and never past the pin-derived deadline. `429`, timeouts and unknown
-   outcomes are never retried; timeouts map to `POSSIBLY_BILLED_TIMEOUT` and
-   expired deadlines to `DEADLINE_EXCEEDED`.
-7. **429 bounded/trusted reset.** Only future `Retry-After` (seconds or
-   HTTP-date) and future usage resets are trusted, producing
+   (1..3), never past the run deadline, and with capability expiry rechecked
+   before every attempt. The run deadline is the pin-derived
+   `now + max_total_s`; the broker transport forwards the **earlier** of the
+   caller deadline and its pin-derived deadline. The client checks the
+   inclusive expiry boundary immediately before each send and again after the
+   transport returns (a late `200` is refused). `429`, timeouts and unknown
+   outcomes are never retried; timeouts map to
+   `POSSIBLY_BILLED_TIMEOUT` and expired deadlines to `DEADLINE_EXCEEDED`.
+7. **429 bounded/trusted reset.** Only future `Retry-After` (numeric seconds
+   or IMF-fixdate HTTP-date) and future usage resets are trusted, producing
    `RATE_LIMITED.retry_at` = latest applicable reset; with no valid candidate
    the adapter asks for a bounded backoff **and**
-   `requires_manual_check=True`. Expired resets are never trusted. Exhausted
-   usage yields `QUOTA_EXHAUSTED`. Missing usage on a `200` is always
-   `UNKNOWN` with manual review. There is no pay-as-you-go fallback.
+   `requires_manual_check=True`. HTTP-date parsing is form-validated and its
+   UTC/arithmetic guarded; non-future dates are untrusted (numeric `0` keeps
+   its explicit "retry now" meaning). Expired resets are never trusted.
+   Exhausted usage yields `QUOTA_EXHAUSTED`; missing usage on a `200` is
+   surfaced as `UNKNOWN_USAGE` for manual review (under every policy) while
+   `TaskResult` keeps its strict `usage` requirement. No pay-as-you-go
+   fallback.
 8. **Metadata-only `repr`.** `BrokerRequest`, `BrokerResponse`, `TaskResult`
-   and `Capability` render only counts/ids/status: no bodies, header values,
-   summary text, session ids, tokens or expiry.
+   (including the provider-supplied `model` value) and `Capability` render only
+   counts/ids/status: no bodies, header values, summary text, model text,
+   session ids, tokens or expiry.
 9. **No global state / no sleeping.** Clock, session factory, transport,
    policy and retry budget are injected; tests are deterministic and offline.
    `BrokerTransport`'s injected clock must be in the same time domain as any

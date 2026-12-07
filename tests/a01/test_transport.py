@@ -151,14 +151,22 @@ class BrokerRequestTests(unittest.TestCase):
             "/%252e%252e/x",
             "/inference%00",
             "/caf%C3%A9",
+            "/a%7Fb",
+            "/a%7fb",
+            "/a%3Fb",
+            "/a%3fb",
+            "/a%23b",
+            "/a%09b",
         ):
             with self.subTest(path=path):
                 with self.assertRaises(ConfigInvalid):
                     support.broker_request(path=path)
 
     def test_accepts_unambiguous_percent_encoded_path(self) -> None:
-        request = support.broker_request(path="/inference%20v1")
-        self.assertEqual(request.path, "/inference%20v1")
+        for path in ("/inference%20v1", "/inference%2Dv1"):
+            with self.subTest(path=path):
+                request = support.broker_request(path=path)
+                self.assertEqual(request.path, path)
 
     def test_rejects_disallowed_methods_and_bad_origins(self) -> None:
         for method in ("PUT", "DELETE", "TRACE", "", 42):
@@ -261,6 +269,7 @@ class JsonContentTypeTests(unittest.TestCase):
             "application/json; charset=utf-8",
             "application/json;charset=UTF-8",
             'application/json; charset="utf-8"',
+            "application/json; charset = utf-8",
         ):
             with self.subTest(value=value):
                 self.assertTrue(is_json_content_type(value))
@@ -276,6 +285,12 @@ class JsonContentTypeTests(unittest.TestCase):
             "application/json;",
             "application/json; charset",
             "application/json; =utf-8",
+            # duplicate declarations and unbalanced quoting (R3/A01-R2-13)
+            "application/json; charset=utf-8; charset=utf-8",
+            'application/json; charset="utf-8',
+            'application/json; charset=""utf-8""',
+            'application/json; charset="utf-8"x',
+            "application/json; charset=utf-8;",
             "",
             None,
             42,
@@ -328,7 +343,14 @@ class BrokerTransportTests(unittest.TestCase):
         self.assertEqual(egress.calls, [])
 
     def test_handoff_rejects_tampered_path(self) -> None:
-        for path in ("/a/../b", "/inference%2Fv1", "https://evil.test.invalid/x"):
+        for path in (
+            "/a/../b",
+            "/inference%2Fv1",
+            "https://evil.test.invalid/x",
+            "/a%7Fb",
+            "/a%3Fb",
+            "/a%23b",
+        ):
             with self.subTest(path=path):
                 transport, egress = self.transport()
                 request = support.broker_request()
@@ -336,6 +358,31 @@ class BrokerTransportTests(unittest.TestCase):
                 with self.assertRaises(ConfigInvalid):
                     transport.send(request)
                 self.assertEqual(egress.calls, [])
+
+    def test_handoff_revalidates_header_values(self) -> None:
+        for headers in (
+            {"content-type": "application/json", "user-agent": "bad\nvalue"},
+            {"content-type": "application/json", "user-agent": "x" * 4097},
+            {"content-type": "application/json", "user-agent": "café"},
+        ):
+            with self.subTest(headers=headers):
+                transport, egress = self.transport()
+                request = support.broker_request()
+                object.__setattr__(request, "headers", headers)
+                with self.assertRaises(ConfigInvalid):
+                    transport.send(request)
+                self.assertEqual(egress.calls, [])
+
+    def test_handoff_revalidates_mutated_session_string(self) -> None:
+        transport, egress = self.transport()
+        request = support.broker_request()
+        session = request.session
+        assert isinstance(session, SessionId)
+        object.__setattr__(session, "value", "bad session with spaces")
+        with self.assertRaises(HeaderForbidden) as caught:
+            transport.send(request)
+        self.assertIn("session.invalid", caught.exception.detail)
+        self.assertEqual(egress.calls, [])
 
     def test_handoff_rejects_tampered_method_and_body(self) -> None:
         transport, egress = self.transport()
@@ -402,6 +449,17 @@ class BrokerTransportTests(unittest.TestCase):
         deadline = support.FIXED_NOW + timedelta(seconds=5)
         transport.send(support.broker_request(), deadline=deadline)
         self.assertEqual(egress.calls[0]["deadline"], deadline)
+
+    def test_explicit_deadline_later_than_pin_is_capped(self) -> None:
+        pin = support.verified_pin(connect_timeout_s=5.0, max_total_s=30.0)
+        transport, egress = self.transport(pin=pin)
+        transport.send(
+            support.broker_request(), deadline=support.FIXED_NOW + timedelta(seconds=120)
+        )
+        # The earlier of caller-supplied and pin-derived deadline wins.
+        self.assertEqual(
+            egress.calls[0]["deadline"], support.FIXED_NOW + timedelta(seconds=30)
+        )
 
     def test_expired_deadline_blocks_egress(self) -> None:
         transport, egress = self.transport()

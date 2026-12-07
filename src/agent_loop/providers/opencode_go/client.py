@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
+from ._json import JsonRejected, strict_load_object
 from .config import ProviderPin
 from .contract import project_task
 from .errors import (
@@ -93,6 +94,10 @@ _TASK_ID_RE: Final = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _ROLE_RE: Final = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TOKEN_MIN_CHARS: Final = 16
 TOKEN_MAX_CHARS: Final = 512
+
+_RESULT_KEYS_WITHOUT_USAGE: Final = frozenset(
+    {"status", "summary", "files_changed", "model", "session_id"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +234,9 @@ class OpenCodeGoClient:
             session_id = self._mint_session()
         else:
             session_id = SessionId.coerce(session)
+        # Caller-selected session/user-agent values must not carry the known
+        # capability token either; rejection happens before any transport call.
+        self._reject_outbound_token(capability.token, session_id, self._user_agent)
 
         body = self._build_body(model, task, capability)
         headers = build_headers(session_id, self._user_agent)
@@ -247,9 +255,13 @@ class OpenCodeGoClient:
         deadline = self._now() + timedelta(seconds=self._pin.max_total_s)
         attempt = 1
         while True:
-            if self._now() > deadline:
+            # Inclusive expiry boundary, immediately before each attempt.
+            if self._now() >= deadline:
                 raise DeadlineExceeded("client.deadline")
+            self._check_capability(capability)
             response = self._send(request, deadline)
+            if self._now() >= deadline:
+                raise DeadlineExceeded("response.deadline")
             if len(response.headers) > MAX_RESPONSE_HEADERS:
                 raise ProtocolViolation("response.headers:count")
             if response_size(response) > self._pin.max_response_bytes:
@@ -306,22 +318,50 @@ class OpenCodeGoClient:
             raise ProtocolViolation("payload.model")
         return model, payload["task"]
 
+    @staticmethod
+    def _reject_outbound_token(token: str, session_id: SessionId, user_agent: str) -> None:
+        """Reject the known capability token in caller-controlled wire fields.
+
+        This closes the paths that do not go through the task projection: the
+        caller-selected session id and the configured user agent are sent to
+        the provider verbatim, so an echoed token there would leak the
+        supervisor credential.
+        """
+
+        if token in session_id.value:
+            raise ProtocolViolation("session.capability_reflection")
+        if token in user_agent:
+            raise ProtocolViolation("user_agent.capability_reflection")
+
     def _build_body(self, model: str, task: object, capability: Capability) -> bytes:
+        # Size the envelope exactly (compact, ASCII-only) before the task
+        # fragment is projected, so the task budget excludes it and an
+        # oversized body is never serialized first.
+        try:
+            model_json = json.dumps(
+                model, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError):
+            raise ProtocolViolation("payload.serialize") from None
+        envelope_bytes = len('{"model":') + len(model_json) + len(',"task":') + len("}")
+        task_budget = self._pin.max_request_bytes - envelope_bytes
+        if task_budget <= 0:
+            raise RequestTooLarge("payload.size")
+
         projected = project_task(
-            task, capability_token=capability.token, max_bytes=self._pin.max_request_bytes
+            task, capability_token=capability.token, max_bytes=task_budget
         )
         try:
-            text = json.dumps(
-                {"model": model, "task": projected},
-                ensure_ascii=True,
-                separators=(",", ":"),
-                allow_nan=False,
+            task_json = json.dumps(
+                projected, ensure_ascii=True, separators=(",", ":"), allow_nan=False
             )
         except RecursionError:
             raise ProtocolViolation("payload.depth") from None
         except (TypeError, ValueError):
             raise ProtocolViolation("payload.serialize") from None
-        body = text.encode("ascii")
+        body = (
+            '{"model":' + model_json + ',"task":' + task_json + "}"
+        ).encode("ascii")
         if len(body) > self._pin.max_request_bytes:
             raise RequestTooLarge("payload.size")
         return body
@@ -347,9 +387,20 @@ class OpenCodeGoClient:
         content_type = response.header("content-type")
         if not is_json_content_type(content_type):
             raise ProtocolViolation("response.content_type")
-        result = TaskResult.parse(
-            response.body, session_id, max_bytes=self._pin.max_response_bytes
-        )
+        try:
+            result = TaskResult.parse(
+                response.body, session_id, max_bytes=self._pin.max_response_bytes
+            )
+        except ProtocolViolation:
+            # Strict TaskResult validation stays in force, but an otherwise
+            # valid success response that simply lacks usage is an unknown
+            # quota outcome, not a protocol violation: surface UNKNOWN_USAGE so
+            # the caller performs a manual check.
+            if self._is_missing_usage_response(
+                response.body, session_id, self._pin.max_response_bytes
+            ):
+                raise UnknownUsage("usage.missing") from None
+            raise
         decision = classify(
             200,
             response.headers,
@@ -364,8 +415,20 @@ class OpenCodeGoClient:
         return result
 
     @staticmethod
+    def _is_missing_usage_response(
+        payload: bytes, session_id: SessionId, max_bytes: int
+    ) -> bool:
+        try:
+            data = strict_load_object(payload, max_bytes=max_bytes)
+        except JsonRejected:
+            return False
+        if set(data.keys()) != _RESULT_KEYS_WITHOUT_USAGE:
+            return False
+        return data.get("session_id") == session_id.value
+
+    @staticmethod
     def _reject_capability_reflection(result: TaskResult, token: str) -> None:
-        haystacks = [result.summary, result.model, *result.files_changed]
+        haystacks = [result.summary, result.model, result.session_id, *result.files_changed]
         for value in haystacks:
             if token in value:
                 raise ProtocolViolation("result.capability_reflection")

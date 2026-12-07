@@ -8,24 +8,25 @@ The adapter has no network stack and no API key.  It can only hand a
 handoff and enforces, in order:
 
 1. the pin is verified (fail-closed for any ``UNVERIFIED`` pin);
-2. the request is re-validated: its header mapping must still be an immutable
-   allowlisted mapping and its session a validated :class:`SessionId`;
-3. the request origin is exactly allowlisted **and** uses ``https``;
-4. the request body/header/session size stays inside the pin limit;
-5. the pin's connect limit and a total deadline are bound through the egress
-   call, and an expired deadline refuses egress (and later responses);
-6. the broker result has a strict shape (status, lowercase header mapping,
-   bytes body) with a bounded header count;
-7. the response header **and** body bytes together stay inside the pin limit;
-8. any ``3xx`` redirect is refused instead of followed;
-9. unknown broker exceptions are converted to stable reasons; timeouts stay
+2. the request is re-validated into an immutable *snapshot*: origin, method,
+   path, body, every header **value** and the session's underlying string are
+   checked again, so a replacement mapping or a mutated ``SessionId`` cannot
+   reach the broker;
+3. the snapshot origin is exactly allowlisted **and** uses ``https``;
+4. the snapshot size (headers + derived session header + body) stays inside
+   the pin limit;
+5. the pin's connect limit and the **earlier** of the caller deadline and the
+   pin-derived deadline are bound through the egress call;
+6. the broker result has a strict shape, a bounded header count and an
+   aggregate header+body budget;
+7. an expired deadline refuses the response, and any ``3xx`` redirect is
+   refused instead of followed;
+8. unknown broker exceptions become stable reasons; timeouts stay
    ``POSSIBLY_BILLED_TIMEOUT`` and are never retried here.
 
-Request headers are immutable (``MappingProxyType``) and constructed from an
-allowlist; the session header is **derived at handoff** from the separately
-validated :class:`SessionId`, so a caller-supplied header cannot override it.
-Callers cannot inject a URL: :class:`BrokerRequest` accepts an origin from the
-pin, a relative path (never a URL) and a fixed method allowlist.
+The session header is derived from the validated ``SessionId`` and injected
+into the snapshot handed to egress; the request record itself never contains
+it.  ``repr`` output is metadata-only.
 """
 
 from __future__ import annotations
@@ -73,10 +74,16 @@ _CREDENTIAL_HEADERS: Final = frozenset(
 _PATH_RE: Final = re.compile(r"^/[A-Za-z0-9\-._~!$&'()*+,;=:@/%]*$")
 _PERCENT_ESCAPE_RE: Final = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _AMBIGUOUS_ESCAPE_RE: Final = re.compile(r"%[0-9A-Fa-f]{2}")
+#: Percent-decoded bytes that may not appear: separators/delimiters that could
+#: change segment or query/fragment structure after one decode, double-encoding
+#: markers, and all non-printable values (including DEL).
+_FORBIDDEN_DECODED: Final = frozenset({"/", "\\", ".", "%", "?", "#", "\x00"})
+
+_CHARSET_PARAM_RE: Final = re.compile(r'^charset\s*=\s*(?:"([^"\\]*)"|([^\s";]+))$', re.IGNORECASE)
 
 
 def _is_printable(text: str) -> bool:
-    """True only for printable ASCII (origin/path/header octets are ASCII)."""
+    """True only for printable ASCII (origin/header octets are ASCII)."""
 
     for char in text:
         if not 0x20 <= ord(char) <= 0x7E:
@@ -91,7 +98,10 @@ def _now_utc(clock: object) -> datetime:
         raise ConfigInvalid("clock.invalid") from None
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ConfigInvalid("clock.invalid")
-    return now.astimezone(timezone.utc)
+    try:
+        return now.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        raise ConfigInvalid("clock.invalid") from None
 
 
 def _system_clock() -> datetime:
@@ -99,11 +109,11 @@ def _system_clock() -> datetime:
 
 
 def is_json_content_type(value: object) -> bool:
-    """Return True only for ``application/json`` with permitted parameters.
+    """Return True only for an exact ``application/json`` media type.
 
-    The media type essence must match exactly (``application/json``); look-alike
-    types such as ``application/json-patch+json`` or ``application/jsonx`` are
-    rejected.  The only parameter accepted is ``charset=utf-8``.
+    Permitted parameters: none, or exactly one well-formed ``charset=utf-8``
+    (quoted or unquoted).  Look-alike essences, duplicate parameters,
+    unbalanced quoting and any other parameter are rejected.
     """
 
     if not isinstance(value, str):
@@ -112,16 +122,43 @@ def is_json_content_type(value: object) -> bool:
     essence = parts[0].strip().lower()
     if essence != "application/json":
         return False
-    for raw_parameter in parts[1:]:
-        parameter = raw_parameter.strip()
-        if not parameter or "=" not in parameter:
-            return False
-        name, _, raw_value = parameter.partition("=")
-        name = name.strip().lower()
-        parameter_value = raw_value.strip().strip('"').strip("'").lower()
-        if name != "charset" or parameter_value != "utf-8":
-            return False
-    return True
+    parameters = [parameter for parameter in parts[1:]]
+    if not parameters:
+        return True
+    if len(parameters) != 1:
+        return False
+    parameter = parameters[0].strip()
+    if not parameter:
+        return False
+    match = _CHARSET_PARAM_RE.fullmatch(parameter)
+    if match is None:
+        return False
+    charset = match.group(1) if match.group(1) is not None else match.group(2)
+    return charset.lower() == "utf-8"
+
+
+def _normalize_headers(headers: object) -> dict[str, str]:
+    """Validate header shape, lowercase names, reject case-collisions and credentials."""
+
+    if not isinstance(headers, Mapping):
+        raise ConfigInvalid("headers:type")
+    normalized: dict[str, str] = {}
+    for raw_name, raw_value in headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            raise ConfigInvalid("headers:types")
+        name = raw_name.lower()
+        if not _HEADER_NAME_RE.fullmatch(name) or len(name) > MAX_HEADER_NAME_CHARS:
+            raise ConfigInvalid("headers:name_shape")
+        if len(raw_value) > MAX_HEADER_VALUE_CHARS:
+            raise ConfigInvalid("headers:length")
+        if not _is_printable(raw_value):
+            raise ConfigInvalid("headers:value_charset")
+        if name in normalized:
+            raise ConfigInvalid("headers:duplicate")
+        if name in _CREDENTIAL_HEADERS:
+            raise HeaderForbidden("header.credential")
+        normalized[name] = raw_value
+    return normalized
 
 
 def _validate_origin(origin: object) -> str:
@@ -161,11 +198,11 @@ def _validate_path(path: object) -> str:
             raise ConfigInvalid("request.path:dot_segment")
     for match in _AMBIGUOUS_ESCAPE_RE.finditer(path):
         decoded = unquote(match.group(0))
-        if (
-            decoded in {"/", "\\", ".", "%", "\x00"}
-            or not decoded.isascii()
-            or decoded < " "
-        ):
+        if decoded in _FORBIDDEN_DECODED:
+            raise ConfigInvalid("request.path:encoded_separator")
+        if not decoded or not 0x20 <= ord(decoded) <= 0x7E:
+            raise ConfigInvalid("request.path:encoded_separator")
+        if not decoded.isascii():
             raise ConfigInvalid("request.path:encoded_separator")
     return path
 
@@ -178,69 +215,76 @@ def _validate_body(body: object) -> bytes:
     return body
 
 
-def _revalidate_request(request: BrokerRequest) -> None:
-    """Defence-in-depth re-validation of the whole request at broker handoff.
+def _validate_session(session: object) -> SessionId:
+    """Revalidate the session object *and* its underlying string value."""
 
-    A frozen dataclass plus ``MappingProxyType`` prevents ordinary mutation;
-    ``object.__setattr__`` can still replace fields, so the transport repeats
-    every structural check before egress.
-    """
-
-    _validate_origin(request.origin)
-    _validate_method(request.method)
-    _validate_path(request.path)
-    _validate_body(request.body)
-    if not isinstance(request.session, SessionId):
+    if not isinstance(session, SessionId):
         raise HeaderForbidden("session.invalid")
+    value = getattr(session, "value", None)
+    if not isinstance(value, str):
+        raise HeaderForbidden("session.invalid")
+    try:
+        return SessionId(value)
+    except ConfigInvalid:
+        raise HeaderForbidden("session.invalid") from None
 
 
-def _normalize_headers(headers: object) -> dict[str, str]:
-    """Validate header shape, lowercase names, reject case-collisions and credentials."""
+def _validate_handoff_headers(headers: object, method: str) -> dict[str, str]:
+    """Revalidate every header value and enforce the handoff allowlist."""
 
-    if not isinstance(headers, Mapping):
-        raise ConfigInvalid("headers:type")
-    normalized: dict[str, str] = {}
-    for raw_name, raw_value in headers.items():
-        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
-            raise ConfigInvalid("headers:types")
-        name = raw_name.lower()
-        if not _HEADER_NAME_RE.fullmatch(name) or len(name) > MAX_HEADER_NAME_CHARS:
-            raise ConfigInvalid("headers:name_shape")
-        if len(raw_value) > MAX_HEADER_VALUE_CHARS:
-            raise ConfigInvalid("headers:length")
-        if not _is_printable(raw_value):
-            raise ConfigInvalid("headers:value_charset")
-        if name in normalized:
-            raise ConfigInvalid("headers:duplicate")
-        if name in _CREDENTIAL_HEADERS:
-            raise HeaderForbidden("header.credential")
-        normalized[name] = raw_value
-    return normalized
-
-
-def _validate_request_headers(request: BrokerRequest) -> None:
-    """Handoff allowlist check; called again by the transport before egress."""
-
-    headers = request.headers
-    if not isinstance(headers, Mapping):
-        raise HeaderForbidden("header.mapping")
-    for name in headers:
-        if not isinstance(name, str):
-            raise HeaderForbidden("header.name_type")
+    normalized = _normalize_headers(headers)
+    for name in normalized:
         if name == SESSION_HEADER:
-            # The session header is derived from ``request.session`` at handoff;
-            # a header supplied by the caller is never honoured.
+            # Derived from the validated session at handoff, never caller-supplied.
             raise HeaderForbidden("header.session")
         if name not in REQUEST_HEADER_ALLOWLIST:
             raise HeaderForbidden("header.not_allowed")
-    if not isinstance(request.session, SessionId):
-        raise HeaderForbidden("session.invalid")
-    content_type = headers.get("content-type")
+    content_type = normalized.get("content-type")
     if content_type is None:
-        if request.method == "POST":
+        if method == "POST":
             raise ConfigInvalid("request.content_type")
     elif not is_json_content_type(content_type):
         raise ConfigInvalid("request.content_type")
+    return normalized
+
+
+def _request_size(
+    origin: str,
+    method: str,
+    path: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    session: SessionId | None,
+) -> int:
+    header_bytes = sum(
+        len(name.encode("utf-8")) + len(value.encode("utf-8")) + 4
+        for name, value in headers.items()
+    )
+    session_bytes = 0
+    if isinstance(session, SessionId) and isinstance(session.value, str):
+        session_bytes = len(SESSION_HEADER) + len(session.value) + 4
+    return (
+        len(body)
+        + header_bytes
+        + session_bytes
+        + len(method.encode("utf-8"))
+        + len(path.encode("utf-8"))
+        + len(origin.encode("utf-8"))
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestSnapshot:
+    """Immutable, fully revalidated fields that are actually forwarded."""
+
+    origin: str
+    method: str
+    path: str
+    headers: Mapping[str, str]
+    body: bytes
+    session: SessionId
+    connect_timeout_s: float
+    deadline: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,10 +292,11 @@ class BrokerRequest:
     """A pre-validated request to be forwarded by the broker.
 
     ``path`` is relative (``/...``) and must not be a URL, contain a
-    backslash, query/fragment, whitespace, control characters, dot segments or
-    percent-escapes that could decode to a separator/dot.  ``headers`` is an
-    immutable allowlisted mapping; the session travels separately as a
-    validated :class:`SessionId` and its header is constructed at handoff.
+    backslash, query/fragment, whitespace, control characters (including
+    encoded DEL), dot segments or percent-escapes that could decode to a
+    separator/delimiter/dot.  ``headers`` is an immutable allowlisted mapping;
+    the session travels separately as a validated :class:`SessionId` and its
+    header is constructed at handoff.
     """
 
     origin: str
@@ -262,12 +307,10 @@ class BrokerRequest:
     session: SessionId | None = None
 
     def __post_init__(self) -> None:
-        origin = _validate_origin(self.origin)
+        object.__setattr__(self, "origin", _validate_origin(self.origin))
         method = _validate_method(self.method)
-        path = _validate_path(self.path)
-        object.__setattr__(self, "origin", origin)
         object.__setattr__(self, "method", method)
-        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "path", _validate_path(self.path))
 
         headers = _normalize_headers(self.headers)
         for name in headers:
@@ -348,7 +391,8 @@ class Transport(Protocol):
     """Narrow transport surface consumed by the client.
 
     ``deadline`` is an optional absolute UTC deadline; the broker transport
-    enforces it and binds the pin's connect timeout to the egress call.
+    enforces the earlier of it and its pin-derived deadline and binds the
+    pin's connect timeout to the egress call.
     """
 
     def send(
@@ -381,20 +425,9 @@ class EgressClient(Protocol):
 def request_size(request: BrokerRequest) -> int:
     """Conservative wire-size estimate including the derived session header."""
 
-    header_bytes = sum(
-        len(name.encode("utf-8")) + len(value.encode("utf-8")) + 4
-        for name, value in request.headers.items()
-    )
-    session_bytes = 0
-    if isinstance(request.session, SessionId):
-        session_bytes = len(SESSION_HEADER) + len(request.session.value) + 4
-    return (
-        len(request.body)
-        + header_bytes
-        + session_bytes
-        + len(request.method.encode("utf-8"))
-        + len(request.path.encode("utf-8"))
-        + len(request.origin.encode("utf-8"))
+    session = request.session if isinstance(request.session, SessionId) else None
+    return _request_size(
+        request.origin, request.method, request.path, dict(request.headers), request.body, session
     )
 
 
@@ -453,36 +486,21 @@ class BrokerTransport:
         self._pin.require_verified()
         if not isinstance(request, BrokerRequest):
             raise ConfigInvalid("transport.request_type")
-        _revalidate_request(request)
-        _validate_request_headers(request)
-
-        try:
-            parts = urlsplit(request.origin)
-        except ValueError:
-            raise ProtocolViolation("request.origin") from None
-        if parts.scheme != "https":
-            raise TlsRequired("origin.scheme")
-        if request.origin not in self._pin.allowed_origins:
-            raise OriginNotAllowed("origin.not_allowed")
-
-        if request_size(request) > self._pin.max_request_bytes:
-            raise RequestTooLarge("request.size")
-
-        effective_deadline = self._deadline(deadline)
-        if _now_utc(self._clock) >= effective_deadline:
+        snapshot = self._snapshot(request, deadline)
+        if _now_utc(self._clock) >= snapshot.deadline:
             raise DeadlineExceeded("request.deadline")
 
-        handoff_headers = dict(request.headers)
-        handoff_headers[SESSION_HEADER] = request.session.value
+        handoff_headers = dict(snapshot.headers)
+        handoff_headers[SESSION_HEADER] = snapshot.session.value
         try:
             raw = self._egress.send(
-                request.origin,
-                request.method,
-                request.path,
-                handoff_headers,
-                request.body,
-                connect_timeout_s=self._pin.connect_timeout_s,
-                deadline=effective_deadline,
+                snapshot.origin,
+                snapshot.method,
+                snapshot.path,
+                MappingProxyType(handoff_headers),
+                snapshot.body,
+                connect_timeout_s=snapshot.connect_timeout_s,
+                deadline=snapshot.deadline,
             )
         except TransportTimeout:
             raise
@@ -505,20 +523,59 @@ class BrokerTransport:
 
         if response_size(response) > self._pin.max_response_bytes:
             raise ResponseTooLarge("response.size")
-        if _now_utc(self._clock) > effective_deadline:
+        if _now_utc(self._clock) >= snapshot.deadline:
             raise DeadlineExceeded("response.deadline")
         if _REDIRECT_STATUS_MIN <= response.status <= _REDIRECT_STATUS_MAX:
             raise RedirectRefused("status:redirect")
         return response
 
+    # -- internals ---------------------------------------------------------
+
+    def _snapshot(self, request: BrokerRequest, deadline: datetime | None) -> _RequestSnapshot:
+        origin = _validate_origin(request.origin)
+        try:
+            parts = urlsplit(origin)
+        except ValueError:
+            raise ProtocolViolation("request.origin") from None
+        if parts.scheme != "https":
+            raise TlsRequired("origin.scheme")
+        if origin not in self._pin.allowed_origins:
+            raise OriginNotAllowed("origin.not_allowed")
+
+        method = _validate_method(request.method)
+        path = _validate_path(request.path)
+        body = _validate_body(request.body)
+        session = _validate_session(request.session)
+        headers = _validate_handoff_headers(request.headers, method)
+
+        size = _request_size(origin, method, path, headers, body, session)
+        if size > self._pin.max_request_bytes:
+            raise RequestTooLarge("request.size")
+
+        return _RequestSnapshot(
+            origin=origin,
+            method=method,
+            path=path,
+            headers=MappingProxyType(headers),
+            body=body,
+            session=session,
+            connect_timeout_s=self._pin.connect_timeout_s,
+            deadline=self._deadline(deadline),
+        )
+
     def _deadline(self, deadline: datetime | None) -> datetime:
+        derived = _now_utc(self._clock) + timedelta(seconds=self._pin.max_total_s)
         if deadline is None:
-            return _now_utc(self._clock) + timedelta(seconds=self._pin.max_total_s)
+            return derived
         if not isinstance(deadline, datetime):
             raise ConfigInvalid("deadline:type")
         if deadline.tzinfo is None or deadline.utcoffset() is None:
             raise ConfigInvalid("deadline:naive")
-        return deadline.astimezone(timezone.utc)
+        try:
+            supplied = deadline.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            raise ConfigInvalid("deadline:range") from None
+        return min(supplied, derived)
 
 
 class MockTransport:

@@ -270,6 +270,29 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
         self.assertTrue(decision.requires_manual_check)
 
+    def test_http_date_equal_to_now_is_not_trusted(self) -> None:
+        decision = self.decide(429, {"retry-after": "Mon, 07 Dec 2026 12:00:00 GMT"})
+        self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+        self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+        self.assertTrue(decision.requires_manual_check)
+
+    def test_http_date_boundary_offset_is_untrusted_without_overflow(self) -> None:
+        # Obsolete/offset form and a datetime-boundary date must not raise
+        # OverflowError out of a provider 429.
+        for value in (
+            "Mon, 07 Dec 9999 23:59:59 -2359",
+            "Fri, 31 Dec 9999 23:59:59 GMT",
+        ):
+            with self.subTest(value=value):
+                decision = self.decide(429, {"retry-after": value})
+                self.assertIs(decision.kind, DecisionKind.RATE_LIMITED)
+                if value.endswith("GMT"):
+                    self.assertEqual(decision.retry_at, NOW + timedelta(seconds=86400))
+                    self.assertTrue(decision.requires_manual_check)
+                else:
+                    self.assertEqual(decision.retry_at, NOW + timedelta(seconds=60))
+                    self.assertTrue(decision.requires_manual_check)
+
     def test_expired_usage_with_exhausted_quota_requires_manual(self) -> None:
         usage = support.usage_snapshot(
             [

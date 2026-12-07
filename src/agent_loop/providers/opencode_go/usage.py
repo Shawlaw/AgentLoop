@@ -50,6 +50,11 @@ _WINDOW_KEYS: Final = frozenset({"kind", "remaining", "limit", "reset_at"})
 _SNAPSHOT_KEYS: Final = frozenset({"windows"})
 _WINDOW_INDEX: Final = {kind: index for index, kind in enumerate(WINDOW_KINDS)}
 _RESET_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+#: Only the IMF-fixdate form is accepted for Retry-After; obsolete RFC 850 /
+#: asctime forms are rejected as untrusted (fail closed).
+_HTTP_DATE_RE: Final = re.compile(
+    r"^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+)
 
 
 def _require_utc_now(now: object, name: str) -> datetime:
@@ -278,11 +283,13 @@ class QuotaDecision:
 def _parse_retry_after(
     raw: object, now: datetime, policy: QuotaPolicy
 ) -> tuple[datetime | None, bool]:
-    """Return ``(retry_at, clamped)``; untrusted or expired values yield ``None``.
+    """Return ``(retry_at, clamped)``; untrusted or non-future values yield ``None``.
 
-    A numeric delay of ``0`` is an explicit, trusted "retry now".  An
-    HTTP-date that is already in the past is treated as expired and therefore
-    not trustworthy for scheduling.
+    A numeric delay of ``0`` is an explicit, trusted "retry now".  HTTP-date
+    values must match the IMF-fixdate form and be strictly in the future;
+    invalid/obsolete/expired dates are untrusted.  UTC conversion and the
+    retry-time arithmetic are guarded so a boundary date cannot raise
+    ``OverflowError`` out of a provider 429.
     """
 
     if not isinstance(raw, str) or not raw or raw != raw.strip():
@@ -294,6 +301,8 @@ def _parse_retry_after(
         except (ValueError, OverflowError):
             return None, False
     else:
+        if not _HTTP_DATE_RE.fullmatch(raw):
+            return None, False
         try:
             moment = parsedate_to_datetime(raw)
         except (TypeError, ValueError, OverflowError):
@@ -301,14 +310,20 @@ def _parse_retry_after(
         offset = moment.utcoffset()
         if moment.tzinfo is None or offset is None:
             return None, False
-        delay = (moment.astimezone(timezone.utc) - now).total_seconds()
-        if delay < 0:
+        try:
+            delay = (moment.astimezone(timezone.utc) - now).total_seconds()
+        except (OverflowError, ValueError):
+            return None, False
+        if delay <= 0:
             return None, False
     clamped = False
     if delay > policy.max_retry_after_s:
         delay = policy.max_retry_after_s
         clamped = True
-    return now + timedelta(seconds=delay), clamped
+    try:
+        return now + timedelta(seconds=delay), clamped
+    except (OverflowError, ValueError):
+        return None, False
 
 
 def _retry_candidates(

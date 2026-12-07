@@ -7,16 +7,19 @@ coercion), and enforce depth/node/string/byte budgets before serialization.
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from agent_loop.providers.opencode_go import (
     MAX_TASK_DEPTH,
+    MAX_TASK_INT_BITS,
     MAX_TASK_NODES,
     MAX_TASK_STRING_CHARS,
     ConfigInvalid,
     ProtocolViolation,
     ReasonCode,
     RequestTooLarge,
+    ascii_json_string_size,
     is_credential_field,
     normalize_field_name,
     project_task,
@@ -142,6 +145,30 @@ class ProjectTaskNegativeTests(unittest.TestCase):
                     self.project(task)
                 self.assertIn("key_type", caught.exception.detail)
 
+    def test_rejects_lone_surrogate_keys_without_raw_encoder_errors(self) -> None:
+        for key in ("lone\ud800key", "\udfff", "nul\x00key"):
+            with self.subTest(key=repr(key)):
+                with self.assertRaises(ProtocolViolation) as caught:
+                    self.project({key: "value"})
+                self.assertIn("key_charset", caught.exception.detail)
+
+    def test_rejects_oversized_integers_with_stable_reason(self) -> None:
+        for value in (10**5000, -(10**5000), 2**MAX_TASK_INT_BITS):
+            with self.subTest(bits=value.bit_length()):
+                with self.assertRaises(ProtocolViolation) as caught:
+                    self.project({"prompt": "x", "n": value})
+                self.assertIn("payload.integer", caught.exception.detail)
+
+    def test_rejects_capability_token_as_mapping_key(self) -> None:
+        token = support.ALNUM_CAPABILITY_TOKEN
+        # The token passes ordinary field-name/credential validation; only the
+        # explicit token check catches it.
+        self.assertFalse(is_credential_field(token))
+        task = {"prompt": "x", token: "value"}
+        with self.assertRaises(ProtocolViolation) as caught:
+            project_task(task, capability_token=token, max_bytes=4096)
+        self.assertIn("capability_reflection", caught.exception.detail)
+
     def test_rejects_unsupported_value_types(self) -> None:
         for value in (b"bytes", {1, 2}, object(), complex(1, 2)):
             with self.subTest(value=type(value).__name__):
@@ -199,6 +226,57 @@ class ProjectTaskNegativeTests(unittest.TestCase):
                 {"prompt": "x"},
                 capability_token="synthetic-capability-token-0001",
                 max_bytes=0,
+            )
+
+
+class BudgetAccountingTests(unittest.TestCase):
+    @staticmethod
+    def compact(value: object) -> str:
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+    def test_ascii_json_string_size_matches_encoder(self) -> None:
+        for text in (
+            "plain",
+            'quote" back\\ newline\n tab\t bell\x07',
+            "café 😀 ünïcode",
+            "\x7f del \x00 nul",
+            "astral 😀😀😀",
+            "",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    ascii_json_string_size(text),
+                    len(json.dumps(text, ensure_ascii=True)),
+                )
+
+    def test_budget_is_exact_compact_ascii_json(self) -> None:
+        task = {
+            "prompt": 'quote" slash\\ newline\n café 😀 \x01\x1f',
+            "n": 123456789012345678901234567890,
+            "flag": True,
+            "ratio": 0.125,
+            "empty": None,
+            "items": ["a", 1, False],
+        }
+        exact = len(self.compact(task))
+        projected = project_task(
+            task, capability_token=support.CANARY_CAPABILITY_TOKEN, max_bytes=exact
+        )
+        self.assertEqual(projected, task)
+        with self.assertRaises(RequestTooLarge) as caught:
+            project_task(
+                task, capability_token=support.CANARY_CAPABILITY_TOKEN, max_bytes=exact - 1
+            )
+        self.assertIn("payload.size", caught.exception.detail)
+
+    def test_escape_heavy_string_is_rejected_before_oversized_json(self) -> None:
+        # 40k control chars become ~240k bytes when ASCII-escaped.  The raw
+        # UTF-8 length (~40k) fits a 100k budget, so only an accounting that
+        # models ensure_ascii escaping rejects it before the encoder builds it.
+        task = {"prompt": "\x01" * 40_000}
+        with self.assertRaises(RequestTooLarge):
+            project_task(
+                task, capability_token=support.CANARY_CAPABILITY_TOKEN, max_bytes=100_000
             )
 
 

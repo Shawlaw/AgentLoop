@@ -150,7 +150,7 @@ class TaskResult:
         return (
             "TaskResult("
             f"status={self.status.value},"
-            f"model={self.model},"
+            f"model_chars={len(self.model)},"
             f"summary_chars={len(self.summary)},"
             f"files_changed={len(self.files_changed)},"
             f"usage_windows={len(self.usage.windows)}"

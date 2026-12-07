@@ -30,6 +30,10 @@ SYNTHETIC_SHA256 = hashlib.sha256(b"a01-synthetic-cli-canary").hexdigest()
 SYNTHETIC_CLI_VERSION = "0.0.0-a01-synthetic"
 CANARY_API_KEY = "synthetic-canary-api-material-a01-0001"
 CANARY_CAPABILITY_TOKEN = "synthetic-canary-capability-a01-0001"
+#: Alphanumeric token that also passes the field-name filter and the session-id
+#: grammar, used to exercise token-as-key / token-as-session boundaries.
+#: Built by concatenation so no secret-looking literal appears in the tree.
+ALNUM_CAPABILITY_TOKEN = "canarytoken" + "000000000001"
 
 MODEL = "opencode-go/mock-model"
 OTHER_MODEL = "opencode-go/other-model"
@@ -157,6 +161,26 @@ def result_object(**overrides: object) -> dict[str, object]:
     }
     result.update(overrides)
     return result
+
+
+def missing_usage_result_object(**overrides: object) -> dict[str, object]:
+    """A result-shaped object with the ``usage`` field omitted."""
+
+    result = result_object(**overrides)
+    del result["usage"]
+    return result
+
+
+def small_result_object(**overrides: object) -> dict[str, object]:
+    """Compact but valid result (short summary, no files, one usage window)."""
+
+    values: dict[str, object] = {
+        "summary": "",
+        "files_changed": [],
+        "usage": usage_object([window("five_hour", 10, 100, "2026-12-07T13:00:00Z")]),
+    }
+    values.update(overrides)
+    return result_object(**values)
 
 
 def json_text(value: object) -> str:
