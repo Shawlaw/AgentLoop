@@ -1,4 +1,4 @@
-"""Planner tests: argv, environment allowlist and shell-free payloads."""
+"""Planner tests: argv, mount layout, environment and launcher obligations."""
 
 from __future__ import annotations
 
@@ -8,31 +8,79 @@ import unittest
 
 from agent_loop.isolation import (
     ENV_ALLOWLIST,
+    ExpectedMount,
     FORBIDDEN_PATHS_REQUIRED,
     IsolationError,
     IsolationReason,
     MINIMAL_READONLY_BINDS,
+    ROOT_PATH,
     SAFE_ENV,
+    SCRATCH_TMP_PATH,
     SECCOMP_FD,
     SHELL_BINARIES,
     WORKSPACE_PATH,
     WRAPPER_BIN,
+    expected_mount_layout,
     plan_sandbox,
 )
 from tests.a04.support import BROKER_SOCKET, make_spec
 
 
 def _flag_value(argv: tuple[str, ...], flag: str) -> str:
-    index = argv.index(flag)
-    return argv[index + 1]
+    return argv[argv.index(flag) + 1]
 
 
-def _bind_pairs(argv: tuple[str, ...], flag: str) -> tuple[tuple[str, str], ...]:
-    pairs: list[tuple[str, str]] = []
-    for index, token in enumerate(argv):
-        if token == flag:
-            pairs.append((argv[index + 1], argv[index + 2]))
-    return tuple(pairs)
+def _pairs(argv: tuple[str, ...], flag: str) -> tuple[tuple[str, str], ...]:
+    return tuple((argv[index + 1], argv[index + 2]) for index, token in enumerate(argv) if token == flag)
+
+
+def _argv_mount_layout(argv: tuple[str, ...]) -> tuple[ExpectedMount, ...]:
+    """Independently reconstruct the mount layout from argv tokens."""
+
+    layout: list[ExpectedMount] = []
+    remount_root_ro = ("--remount-ro", ROOT_PATH) in tuple(zip(argv, argv[1:]))
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--tmpfs":
+            target = argv[index + 1]
+            layout.append(
+                ExpectedMount(
+                    source="tmpfs",
+                    target=target,
+                    readonly=target == ROOT_PATH and remount_root_ro,
+                    fstype="tmpfs",
+                )
+            )
+            index += 2
+            continue
+        if token == "--ro-bind":
+            layout.append(
+                ExpectedMount(source=argv[index + 1], target=argv[index + 2], readonly=True, fstype="none")
+            )
+            index += 3
+            continue
+        if token == "--bind":
+            layout.append(
+                ExpectedMount(
+                    source=argv[index + 1], target=argv[index + 2], readonly=False, fstype="none"
+                )
+            )
+            index += 3
+            continue
+        if token in {"--proc", "--dev"}:
+            layout.append(
+                ExpectedMount(
+                    source="proc" if token == "--proc" else "tmpfs",
+                    target=argv[index + 1],
+                    readonly=True,
+                    fstype="proc" if token == "--proc" else "tmpfs",
+                )
+            )
+            index += 2
+            continue
+        index += 1
+    return tuple(layout)
 
 
 class WrapperArgumentTests(unittest.TestCase):
@@ -55,6 +103,8 @@ class WrapperArgumentTests(unittest.TestCase):
             "--dev",
             "--chdir",
             "--seccomp",
+            "--tmpfs",
+            "--remount-ro",
         ):
             with self.subTest(flag=flag):
                 self.assertIn(flag, self.argv)
@@ -67,6 +117,29 @@ class WrapperArgumentTests(unittest.TestCase):
         for forbidden in ("--share-net", "--dev-bind", "--setuid", "--disable-userns"):
             with self.subTest(flag=forbidden):
                 self.assertNotIn(forbidden, self.argv)
+
+    def test_root_is_a_tmpfs_remounted_read_only(self) -> None:
+        tmpfs_targets = [self.argv[index + 1] for index, token in enumerate(self.argv) if token == "--tmpfs"]
+        self.assertEqual(tmpfs_targets[0], ROOT_PATH)
+        self.assertIn(("--remount-ro", ROOT_PATH), tuple(zip(self.argv, self.argv[1:])))
+        remount_at = self.argv.index("--remount-ro")
+        for mount_flag in ("--ro-bind", "--bind", "--proc", "--dev"):
+            if mount_flag in self.argv:
+                self.assertLess(self.argv.index(mount_flag), remount_at)
+
+    def test_no_unbounded_tmp_mount(self) -> None:
+        tmpfs_targets = [self.argv[index + 1] for index, token in enumerate(self.argv) if token == "--tmpfs"]
+        self.assertNotIn("/tmp", tmpfs_targets)
+        self.assertTrue(all(target.startswith("/scratch") for target in tmpfs_targets if target != ROOT_PATH))
+        self.assertEqual(self.plan.env_map["TMPDIR"], SCRATCH_TMP_PATH)
+        self.assertTrue(SCRATCH_TMP_PATH.startswith(self.plan.scratch_path))
+
+    def test_exactly_one_size_budget(self) -> None:
+        self.assertEqual(self.argv.count("--size"), 1)
+        size_index = self.argv.index("--size")
+        self.assertEqual(self.argv[size_index + 1], str(self.spec.scratch_bytes))
+        self.assertEqual(self.argv[size_index + 2], "--tmpfs")
+        self.assertEqual(self.argv[size_index + 3], self.plan.scratch_path)
 
     def test_uid_and_gid_match_spec(self) -> None:
         self.assertEqual(_flag_value(self.argv, "--uid"), str(self.spec.worker_uid))
@@ -81,26 +154,49 @@ class WrapperArgumentTests(unittest.TestCase):
         self.assertEqual(_flag_value(self.argv, "--chdir"), WORKSPACE_PATH)
         self.assertTrue(WORKSPACE_PATH.startswith("/scratch/"))
 
-    def test_scratch_size_comes_from_spec(self) -> None:
-        self.assertEqual(_flag_value(self.argv, "--size"), str(self.spec.scratch_bytes))
-        self.assertEqual(self.plan.scratch_bytes, self.spec.scratch_bytes)
-
     def test_readonly_binds_are_the_minimal_runtime(self) -> None:
-        pairs = _bind_pairs(self.argv, "--ro-bind")
+        pairs = _pairs(self.argv, "--ro-bind")
         self.assertEqual(tuple(source for source, _ in pairs), MINIMAL_READONLY_BINDS)
         for source, destination in pairs:
             self.assertEqual(source, destination)
 
     def test_only_one_writable_bind_and_it_is_the_broker_socket(self) -> None:
-        writable = _bind_pairs(self.argv, "--bind")
-        self.assertEqual(writable, ((BROKER_SOCKET, BROKER_SOCKET),))
+        self.assertEqual(_pairs(self.argv, "--bind"), ((BROKER_SOCKET, BROKER_SOCKET),))
         self.assertEqual(self.plan.writable_binds, ((BROKER_SOCKET, BROKER_SOCKET),))
         self.assertEqual(self.plan.broker_socket, BROKER_SOCKET)
 
     def test_no_forbidden_path_is_bound(self) -> None:
         for flag in ("--ro-bind", "--bind"):
-            for source, _ in _bind_pairs(self.argv, flag):
+            for source, _ in _pairs(self.argv, flag):
                 self.assertNotIn(source, FORBIDDEN_PATHS_REQUIRED)
+
+
+class MountLayoutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = make_spec()
+        self.plan = plan_sandbox(self.spec)
+
+    def test_plan_layout_matches_the_shared_contract(self) -> None:
+        self.assertEqual(self.plan.mount_layout, expected_mount_layout(self.spec))
+
+    def test_argv_encodes_the_same_layout(self) -> None:
+        self.assertEqual(_argv_mount_layout(self.plan.argv), self.plan.mount_layout)
+
+    def test_layout_covers_the_expected_targets(self) -> None:
+        targets = {mount.target for mount in self.plan.mount_layout}
+        self.assertEqual(
+            targets,
+            {ROOT_PATH, *MINIMAL_READONLY_BINDS, "/scratch", BROKER_SOCKET, "/proc", "/dev"},
+        )
+
+    def test_root_and_runtime_are_read_only(self) -> None:
+        for mount in self.plan.mount_layout:
+            if mount.target in {ROOT_PATH, *MINIMAL_READONLY_BINDS, "/proc", "/dev"}:
+                self.assertTrue(mount.readonly, mount.target)
+
+    def test_only_scratch_and_socket_are_writable(self) -> None:
+        writable = {mount.target for mount in self.plan.mount_layout if not mount.readonly}
+        self.assertEqual(writable, {"/scratch", BROKER_SOCKET})
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -123,9 +219,62 @@ class EnvironmentTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotIn(name, self.plan.env_map)
 
+    def test_home_and_tmpdir_live_in_bounded_scratch(self) -> None:
+        for name in ("HOME", "TMPDIR"):
+            with self.subTest(name=name):
+                self.assertTrue(self.plan.env_map[name].startswith("/scratch"))
+
     def test_clearenv_precedes_setenv(self) -> None:
         argv = list(self.plan.argv)
         self.assertLess(argv.index("--clearenv"), argv.index("--setenv"))
+
+
+class LauncherObligationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = make_spec()
+        self.plan = plan_sandbox(self.spec, ["python", "-I", "adapter.py"])
+
+    def test_obligations_cover_every_non_argv_limit(self) -> None:
+        self.assertEqual(
+            self.plan.obligation_names,
+            {"privilege", "cgroup", "timeout", "root", "scratch", "mounts", "broker_socket"},
+        )
+
+    def test_cgroup_obligation_matches_the_spec(self) -> None:
+        cgroup = {obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations}["cgroup"]
+        self.assertEqual(cgroup["cpu_seconds"], str(self.spec.cgroup.cpu_seconds))
+        self.assertEqual(cgroup["memory_bytes"], str(self.spec.cgroup.memory_bytes))
+        self.assertEqual(cgroup["pids_max"], str(self.spec.cgroup.pids_max))
+
+    def test_timeout_obligation_requires_a_kill_at_deadline(self) -> None:
+        timeout = {obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations}["timeout"]
+        self.assertEqual(timeout["timeout_s"], str(self.spec.cgroup.timeout_s))
+        self.assertEqual(timeout["kill_at_deadline"], "true")
+
+    def test_privilege_obligation_records_identity_and_seccomp(self) -> None:
+        privilege = {obligation.name: dict(obligation.requirements) for obligation in self.plan.obligations}["privilege"]
+        self.assertEqual(privilege["no_new_privs"], "enabled")
+        self.assertEqual(privilege["capabilities"], "ALL dropped")
+        self.assertEqual(privilege["seccomp_profile"], self.spec.seccomp_profile)
+        self.assertEqual(privilege["worker_uid"], str(self.spec.worker_uid))
+
+    def test_executable_argv_requires_acknowledged_obligations(self) -> None:
+        with self.assertRaises(IsolationError) as caught:
+            self.plan.executable_argv()
+        self.assertEqual(caught.exception.reason, IsolationReason.SPEC_INVALID)
+        with self.assertRaises(IsolationError) as caught:
+            self.plan.executable_argv(acknowledged_obligations=frozenset({"privilege"}))
+        self.assertIn("cgroup", str(caught.exception))
+
+    def test_executable_argv_after_acknowledgement(self) -> None:
+        argv = self.plan.executable_argv(acknowledged_obligations=self.plan.obligation_names)
+        self.assertEqual(argv, self.plan.argv)
+        self.assertEqual(argv[-1], "adapter.py")
+
+    def test_render_obligations_is_display_only(self) -> None:
+        lines = self.plan.render_obligations()
+        self.assertEqual(len(lines), len(self.plan.obligations))
+        self.assertTrue(any(line.startswith("timeout:") for line in lines))
 
 
 class PayloadTests(unittest.TestCase):
@@ -137,13 +286,12 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(plan.payload, ("python", "-I", "adapter.py"))
         index = plan.argv.index("--")
         self.assertEqual(plan.argv[index + 1 :], ("python", "-I", "adapter.py"))
-        self.assertEqual(plan.executable_argv()[-1], "adapter.py")
 
     def test_plan_without_payload_is_not_launchable(self) -> None:
         plan = plan_sandbox(self.spec)
         self.assertNotIn("--", plan.argv)
         with self.assertRaises(IsolationError) as caught:
-            plan.executable_argv()
+            plan.executable_argv(acknowledged_obligations=plan.obligation_names)
         self.assertEqual(caught.exception.reason, IsolationReason.SPEC_INVALID)
 
     def test_shell_payload_rejected(self) -> None:
@@ -231,6 +379,7 @@ class PlanIntegrityTests(unittest.TestCase):
         again = plan_sandbox(self.spec, ["python", "-I", "adapter.py"])
         self.assertEqual(again.argv, self.plan.argv)
         self.assertEqual(again.env, self.plan.env)
+        self.assertEqual(again.mount_layout, self.plan.mount_layout)
 
 
 if __name__ == "__main__":  # pragma: no cover

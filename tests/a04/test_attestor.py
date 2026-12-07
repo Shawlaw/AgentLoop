@@ -1,7 +1,8 @@
-"""Attestation tests: every observed deviation is reported with its reason."""
+"""Attestation tests: strict observations, full mount layout, limits, network."""
 
 from __future__ import annotations
 
+import dataclasses
 import unittest
 
 from agent_loop.isolation import (
@@ -13,28 +14,58 @@ from agent_loop.isolation import (
     MountInfo,
     NamespaceState,
     NetworkState,
+    ResourceState,
     SeccompState,
     UidState,
+    expected_mount_layout,
     verify_environment,
 )
 from tests.a04.support import BROKER_SOCKET, FakeAttestor, make_spec
 
 
+def _mount(spec, target: str) -> MountInfo:
+    for mount in expected_mount_layout(spec):
+        if mount.target == target:
+            return MountInfo(
+                source=mount.source, target=mount.target, fstype=mount.fstype, readonly=mount.readonly
+            )
+    raise AssertionError(f"target {target} not in layout")
+
+
+def _replace_mount(mounts: tuple[MountInfo, ...], target: str, **changes: object) -> tuple[MountInfo, ...]:
+    replaced = []
+    for mount in mounts:
+        if mount.target == target:
+            replaced.append(dataclasses.replace(mount, **changes))
+        else:
+            replaced.append(mount)
+    return tuple(replaced)
+
+
 class CompleteEnvironmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = make_spec()
+
     def test_complete_attestor_passes(self) -> None:
-        spec = make_spec()
-        report = verify_environment(FakeAttestor(spec), spec)
+        report = verify_environment(FakeAttestor(self.spec), self.spec)
         self.assertTrue(report.ok)
         self.assertEqual(report.findings, ())
         self.assertIsNone(report.blocked_reason)
         self.assertFalse(report.is_blocked)
 
     def test_report_reasons_helper(self) -> None:
-        spec = make_spec()
-        attestor = FakeAttestor(spec, uid=UidState(0, spec.worker_gid))
-        report = verify_environment(attestor, spec)
+        attestor = FakeAttestor(self.spec, uid=UidState(0, self.spec.worker_gid))
+        report = verify_environment(attestor, self.spec)
         self.assertEqual(report.reasons(), (IsolationReason.UID_NOT_ISOLATED,))
-        self.assertFalse(report.ok)
+
+    def test_stricter_resource_limits_are_accepted(self) -> None:
+        attestor = FakeAttestor(self.spec)
+        attestor.resources = dataclasses.replace(
+            attestor.resources,
+            scratch_bytes=self.spec.scratch_bytes // 2,
+            memory_bytes=self.spec.cgroup.memory_bytes // 2,
+        )
+        self.assertTrue(verify_environment(attestor, self.spec).ok)
 
 
 class IdentityAttestationTests(unittest.TestCase):
@@ -43,9 +74,7 @@ class IdentityAttestationTests(unittest.TestCase):
 
     def test_uid_zero_rejected(self) -> None:
         report = verify_environment(FakeAttestor(self.spec, uid=UidState(0, 0)), self.spec)
-        reasons = {finding.reason for finding in report.findings}
-        self.assertIn(IsolationReason.UID_NOT_ISOLATED, reasons)
-        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.UID_NOT_ISOLATED, report.reasons())
 
     def test_wrong_uid_rejected(self) -> None:
         report = verify_environment(
@@ -56,12 +85,11 @@ class IdentityAttestationTests(unittest.TestCase):
 
     def test_wrong_gid_rejected(self) -> None:
         report = verify_environment(
-            FakeAttestor(self.spec, uid=UidState(self.spec.worker_uid, 0)),
-            self.spec,
+            FakeAttestor(self.spec, uid=UidState(self.spec.worker_uid, 0)), self.spec
         )
         self.assertIn(IsolationReason.UID_NOT_ISOLATED, report.reasons())
 
-    def test_sandbox_running_as_broker_identity_rejected(self) -> None:
+    def test_broker_identity_rejected(self) -> None:
         report = verify_environment(
             FakeAttestor(
                 self.spec, uid=UidState(self.spec.broker_uid, self.spec.broker_gid)
@@ -70,8 +98,13 @@ class IdentityAttestationTests(unittest.TestCase):
         )
         self.assertIn(IsolationReason.UID_NOT_ISOLATED, report.reasons())
 
+    def test_wrong_uid_type_is_incomplete(self) -> None:
+        report = verify_environment(FakeAttestor(self.spec, uid="10001"), self.spec)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
 
-class NamespaceAndPrivilegeAttestationTests(unittest.TestCase):
+
+class NamespaceAndPrivilegeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = make_spec()
 
@@ -85,11 +118,21 @@ class NamespaceAndPrivilegeAttestationTests(unittest.TestCase):
         )
         self.assertIn(IsolationReason.NAMESPACE_MISSING, report.reasons())
 
-    def test_effective_capability_rejected(self) -> None:
+    def test_truthy_namespace_field_is_incomplete(self) -> None:
         report = verify_environment(
             FakeAttestor(
                 self.spec,
-                capabilities=CapabilityState(effective=frozenset({"CAP_SYS_ADMIN"})),
+                namespaces=NamespaceState(pid=1, mount=True, user=True, net=True, ipc=True),
+            ),
+            self.spec,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_effective_capability_rejected(self) -> None:
+        report = verify_environment(
+            FakeAttestor(
+                self.spec, capabilities=CapabilityState(effective=frozenset({"CAP_SYS_ADMIN"}), bounding=frozenset())
             ),
             self.spec,
         )
@@ -111,23 +154,35 @@ class NamespaceAndPrivilegeAttestationTests(unittest.TestCase):
         report = verify_environment(
             FakeAttestor(
                 self.spec,
-                capabilities=CapabilityState(
-                    effective=frozenset(), bounding=frozenset({"CAP_NET_RAW"})
-                ),
+                capabilities=CapabilityState(effective=frozenset(), bounding=frozenset({"CAP_NET_RAW"})),
             ),
             self.spec,
         )
         self.assertTrue(report.ok)
 
+    def test_capability_wrong_type_is_incomplete(self) -> None:
+        report = verify_environment(
+            FakeAttestor(
+                self.spec, capabilities=CapabilityState(effective=frozenset({1}), bounding=frozenset())
+            ),
+            self.spec,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
     def test_no_new_privs_missing_rejected(self) -> None:
         report = verify_environment(FakeAttestor(self.spec, no_new_privs=False), self.spec)
         self.assertEqual(report.reasons(), (IsolationReason.NO_NEW_PRIVS_MISSING,))
 
+    def test_non_bool_no_new_privs_is_incomplete(self) -> None:
+        report = verify_environment(FakeAttestor(self.spec, no_new_privs=1), self.spec)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
     def test_seccomp_disabled_rejected(self) -> None:
         report = verify_environment(
             FakeAttestor(
-                self.spec,
-                seccomp=SeccompState(mode="disabled", profile_id="", active=False),
+                self.spec, seccomp=SeccompState(mode="disabled", profile_id="", active=False)
             ),
             self.spec,
         )
@@ -143,108 +198,182 @@ class NamespaceAndPrivilegeAttestationTests(unittest.TestCase):
         )
         self.assertIn(IsolationReason.SECCOMP_MISSING, report.reasons())
 
+    def test_seccomp_wrong_type_is_incomplete(self) -> None:
+        report = verify_environment(
+            FakeAttestor(
+                self.spec, seccomp=SeccompState(mode="filter", profile_id="x", active=1)
+            ),
+            self.spec,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
 
-class MountAttestationTests(unittest.TestCase):
+
+class MountLayoutTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = make_spec()
+        self.complete = FakeAttestor(self.spec).mounts
+
+    def _report(self, mounts: tuple[MountInfo, ...]):
+        return verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
 
     def test_host_socket_mount_rejected(self) -> None:
-        mounts = FakeAttestor(self.spec).mounts + (
-            MountInfo(source="/var/run/docker.sock", target="/var/run/docker.sock"),
+        mounts = self.complete + (
+            MountInfo("/var/run/docker.sock", "/var/run/docker.sock", "none", False),
         )
-        report = verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
-        self.assertIn(IsolationReason.HOST_SOCKET_REACHABLE, report.reasons())
+        self.assertIn(
+            IsolationReason.HOST_SOCKET_REACHABLE, self._report(mounts).reasons()
+        )
 
-    def test_forbidden_mount_source_rejected(self) -> None:
-        mounts = FakeAttestor(self.spec).mounts + (
-            MountInfo(source="/home", target="/home", readonly=True),
-        )
-        report = verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
-        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, report.reasons())
+    def test_forbidden_descendant_mount_rejected(self) -> None:
+        mounts = self.complete + (MountInfo("/home/alice", "/home/alice", "none", True),)
+        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, self._report(mounts).reasons())
 
-    def test_host_root_mount_rejected(self) -> None:
-        mounts = FakeAttestor(self.spec).mounts + (
-            MountInfo(source="/", target="/hotel", readonly=True),
-        )
-        report = verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
-        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, report.reasons())
+    def test_forbidden_host_root_mount_rejected(self) -> None:
+        mounts = self.complete + (MountInfo("/", "/hostroot", "none", True),)
+        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, self._report(mounts).reasons())
+
+    def test_unexpected_writable_mount_rejected(self) -> None:
+        mounts = self.complete + (MountInfo("tmpfs", "/data", "tmpfs", False),)
+        self.assertIn(IsolationReason.WRITABLE_MOUNT, self._report(mounts).reasons())
+
+    def test_unexpected_readonly_mount_rejected(self) -> None:
+        mounts = self.complete + (MountInfo("/opt", "/opt", "none", True),)
+        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, self._report(mounts).reasons())
+
+    def test_duplicate_target_rejected(self) -> None:
+        mounts = self.complete + (_mount(self.spec, "/proc"),)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, self._report(mounts).reasons())
+
+    def test_missing_broker_socket_mount_rejected(self) -> None:
+        mounts = tuple(mount for mount in self.complete if mount.target != BROKER_SOCKET)
+        report = self._report(mounts)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_wrong_broker_socket_source_rejected(self) -> None:
+        mounts = _replace_mount(self.complete, BROKER_SOCKET, source="/run/agent-loop/other.sock")
+        self.assertIn(IsolationReason.FORBIDDEN_MOUNT, self._report(mounts).reasons())
+
+    def test_missing_root_mount_rejected(self) -> None:
+        mounts = tuple(mount for mount in self.complete if mount.target != "/")
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, self._report(mounts).reasons())
 
     def test_writable_root_rejected(self) -> None:
-        mounts = (
-            MountInfo(source="tmpfs", target="/", fstype="tmpfs", readonly=False),
-        ) + tuple(mount for mount in FakeAttestor(self.spec).mounts if mount.target != "/")
-        report = verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
-        self.assertIn(IsolationReason.ROOT_WRITABLE, report.reasons())
+        mounts = _replace_mount(self.complete, "/", readonly=False)
+        self.assertIn(IsolationReason.ROOT_WRITABLE, self._report(mounts).reasons())
 
-    def test_missing_root_mount_is_incomplete(self) -> None:
-        mounts = tuple(mount for mount in FakeAttestor(self.spec).mounts if mount.target != "/")
-        report = verify_environment(FakeAttestor(self.spec, mounts=mounts), self.spec)
-        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
-        self.assertFalse(report.ok)
+    def test_writable_scratch_is_expected(self) -> None:
+        mounts = _replace_mount(self.complete, "/scratch", readonly=False)
+        self.assertTrue(self._report(mounts).ok)
 
-    def test_broker_socket_mount_is_expected(self) -> None:
-        report = verify_environment(FakeAttestor(self.spec), self.spec)
-        mounted = {mount.source for mount in FakeAttestor(self.spec).mounts}
-        self.assertIn(BROKER_SOCKET, mounted)
-        self.assertTrue(report.ok)
+    def test_unexpected_readonly_scratch_rejected(self) -> None:
+        mounts = _replace_mount(self.complete, "/scratch", readonly=True)
+        self.assertIn(IsolationReason.WRITABLE_MOUNT, self._report(mounts).reasons())
+
+    def test_non_normalised_mount_path_is_incomplete(self) -> None:
+        mounts = self.complete + (MountInfo("/opt", "/opt/../etc", "none", True),)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, self._report(mounts).reasons())
+
+    def test_complete_layout_passes(self) -> None:
+        self.assertTrue(self._report(self.complete).ok)
 
 
 class NetworkAttestationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = make_spec()
 
-    def test_default_route_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(self.spec, network=NetworkState(has_netns=True, default_route=True)),
-            self.spec,
-        )
+    def _network(self, **overrides: object) -> NetworkState:
+        values: dict[str, object] = {
+            "has_netns": True,
+            "routes": (),
+            "dns_resolvers": (),
+            "metadata_reachable": False,
+            "host_loopback_reachable": False,
+        }
+        values.update(overrides)
+        return NetworkState(**values)  # type: ignore[arg-type]
+
+    def _report(self, network: NetworkState):
+        return verify_environment(FakeAttestor(self.spec, network=network), self.spec)
+
+    def test_non_default_route_rejected(self) -> None:
+        report = self._report(self._network(routes=("0.0.0.0/0 via 10.0.0.1",)))
         self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
 
     def test_dns_resolver_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(
-                self.spec,
-                network=NetworkState(has_netns=True, dns_resolvers=("10.0.0.2",)),
-            ),
-            self.spec,
-        )
+        report = self._report(self._network(dns_resolvers=("10.0.0.2",)))
         self.assertIn(IsolationReason.DNS_NOT_BLOCKED, report.reasons())
 
     def test_metadata_reachable_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(self.spec, network=NetworkState(has_netns=True, metadata_reachable=True)),
-            self.spec,
-        )
+        report = self._report(self._network(metadata_reachable=True))
         self.assertIn(IsolationReason.METADATA_REACHABLE, report.reasons())
 
-    def test_ipv6_route_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(self.spec, network=NetworkState(has_netns=True, ipv6_default_route=True)),
-            self.spec,
-        )
-        self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
-
     def test_host_loopback_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(
-                self.spec, network=NetworkState(has_netns=True, host_loopback_reachable=True)
-            ),
-            self.spec,
-        )
+        report = self._report(self._network(host_loopback_reachable=True))
         self.assertIn(IsolationReason.EGRESS_NOT_BLOCKED, report.reasons())
 
     def test_shared_network_namespace_rejected(self) -> None:
-        report = verify_environment(
-            FakeAttestor(self.spec, network=NetworkState(has_netns=False)), self.spec
-        )
+        report = self._report(self._network(has_netns=False))
         self.assertIn(IsolationReason.NAMESPACE_MISSING, report.reasons())
+
+    def test_malformed_routes_are_incomplete(self) -> None:
+        report = self._report(self._network(routes="0.0.0.0/0"))
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+
+class ResourceAttestationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = make_spec()
+
+    def _report(self, **overrides: object):
+        return verify_environment(FakeAttestor(self.spec, **overrides), self.spec)
+
+    def test_weaker_scratch_limit_rejected(self) -> None:
+        resources = dataclasses.replace(
+            FakeAttestor(self.spec).resources, scratch_bytes=self.spec.scratch_bytes + 1
+        )
+        report = verify_environment(FakeAttestor(self.spec, resources=resources), self.spec)
+        self.assertIn(IsolationReason.RESOURCE_LIMIT_MISSING, report.reasons())
+
+    def test_weaker_memory_limit_rejected(self) -> None:
+        resources = dataclasses.replace(
+            FakeAttestor(self.spec).resources, memory_bytes=self.spec.cgroup.memory_bytes + 1
+        )
+        report = verify_environment(FakeAttestor(self.spec, resources=resources), self.spec)
+        self.assertIn(IsolationReason.RESOURCE_LIMIT_MISSING, report.reasons())
+
+    def test_weaker_pid_and_timeout_limits_rejected(self) -> None:
+        resources = dataclasses.replace(
+            FakeAttestor(self.spec).resources,
+            pids_max=self.spec.cgroup.pids_max + 1,
+            timeout_s=self.spec.cgroup.timeout_s + 1,
+        )
+        report = verify_environment(FakeAttestor(self.spec, resources=resources), self.spec)
+        reasons = report.reasons()
+        self.assertEqual(reasons.count(IsolationReason.RESOURCE_LIMIT_MISSING), 2)
+
+    def test_malformed_resource_observation_is_incomplete(self) -> None:
+        resources = dataclasses.replace(FakeAttestor(self.spec).resources, pids_max=True)
+        report = verify_environment(FakeAttestor(self.spec, resources=resources), self.spec)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_missing_resource_read_is_incomplete(self) -> None:
+        class _NoResourceAttestor(FakeAttestor):
+            read_resource_limits = None  # type: ignore[assignment]
+
+        report = verify_environment(_NoResourceAttestor(self.spec), self.spec)
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
 
 
 class IncompleteEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = make_spec()
 
-    def test_attestor_exception_blocks_with_attestation_incomplete(self) -> None:
+    def test_attestor_exception_blocks_with_its_reason(self) -> None:
         attestor = FakeAttestor(self.spec)
         attestor.failures["read_seccomp"] = AttestationIncomplete(
             IsolationReason.ENVIRONMENT_UNVERIFIED, "no trusted supervisor"
@@ -272,23 +401,6 @@ class IncompleteEvidenceTests(unittest.TestCase):
         with self.assertRaises(IsolationError) as caught:
             verify_environment(FakeAttestor(make_spec()), make_spec(worker_uid=0))
         self.assertEqual(caught.exception.reason, IsolationReason.UID_NOT_ISOLATED)
-
-    def test_unexpected_evidence_type_is_incomplete(self) -> None:
-        attestor = FakeAttestor(self.spec, uid={"uid": self.spec.worker_uid})
-        report = verify_environment(attestor, self.spec)
-        self.assertFalse(report.ok)
-        self.assertEqual(report.blocked_reason, IsolationReason.ATTESTATION_INCOMPLETE)
-        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
-
-    def test_mounts_of_wrong_type_are_incomplete(self) -> None:
-        report = verify_environment(FakeAttestor(self.spec, mounts=("/usr",)), self.spec)
-        self.assertFalse(report.ok)
-        self.assertEqual(report.blocked_reason, IsolationReason.ATTESTATION_INCOMPLETE)
-
-    def test_non_bool_no_new_privs_is_incomplete(self) -> None:
-        report = verify_environment(FakeAttestor(self.spec, no_new_privs=1), self.spec)
-        self.assertFalse(report.ok)
-        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
 
     def test_verify_requires_isolation_spec(self) -> None:
         with self.assertRaises(TypeError):
@@ -320,6 +432,7 @@ class LiveAttestorTests(unittest.TestCase):
             "read_seccomp",
             "read_mounts",
             "read_network_state",
+            "read_resource_limits",
         ):
             with self.subTest(method=method):
                 with self.assertRaises(AttestationIncomplete) as caught:
@@ -328,10 +441,8 @@ class LiveAttestorTests(unittest.TestCase):
 
     def test_live_attestor_findings_are_all_attestation_incomplete(self) -> None:
         report = verify_environment(LiveAttestor(), self.spec)
-        self.assertEqual(
-            set(report.reasons()), {IsolationReason.ATTESTATION_INCOMPLETE}
-        )
-        self.assertEqual(len(report.findings), 7)
+        self.assertEqual(set(report.reasons()), {IsolationReason.ATTESTATION_INCOMPLETE})
+        self.assertEqual(len(report.findings), 8)
 
 
 if __name__ == "__main__":  # pragma: no cover

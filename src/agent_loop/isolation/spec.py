@@ -299,22 +299,50 @@ def _check_seccomp(spec: IsolationSpec, faults: list[SpecFault]) -> None:
         )
 
 
+def _string_entries(value: object) -> tuple[str, ...] | None:
+    """Return sorted string entries for a frozenset field, or None if malformed."""
+
+    if not isinstance(value, frozenset) or any(not isinstance(item, str) for item in value):
+        return None
+    return tuple(sorted(value))
+
+
+def _is_ancestor(ancestor: str, path: str) -> bool:
+    """True when ``path`` is ``ancestor`` or lives beneath it.
+
+    The literal entry ``/`` means "the host root bind" and therefore is not
+    treated as a prefix prohibition: every sandbox-internal path is not "beneath
+    host /" in the mount sense.
+    """
+
+    if ancestor == "/":
+        return path == "/"
+    if ancestor == path:
+        return True
+    return path.startswith(ancestor.rstrip("/") + "/")
+
+
 def _check_filesystem(spec: IsolationSpec, faults: list[SpecFault]) -> None:
     if not isinstance(spec.root_readonly, bool):
         faults.append(SpecFault(IsolationReason.SPEC_INVALID, "root_readonly must be a bool"))
     elif not spec.root_readonly:
         faults.append(SpecFault(IsolationReason.ROOT_WRITABLE, "sandbox root must be read-only"))
 
-    forbidden = spec.forbidden_paths
-    if not isinstance(forbidden, frozenset):
-        faults.append(SpecFault(IsolationReason.SPEC_INVALID, "forbidden_paths must be a frozenset"))
+    entries = _string_entries(spec.forbidden_paths)
+    if entries is None:
+        faults.append(
+            SpecFault(
+                IsolationReason.SPEC_INVALID,
+                "forbidden_paths must be a frozenset of strings",
+            )
+        )
         return
-    for entry in sorted(str(item) for item in forbidden):
+    for entry in entries:
         if not _valid_forbidden_entry(entry):
             faults.append(
                 SpecFault(IsolationReason.SPEC_INVALID, f"invalid forbidden path entry {entry!r}")
             )
-    for entry in sorted(FORBIDDEN_PATHS_REQUIRED - {item for item in forbidden if isinstance(item, str)}):
+    for entry in sorted(FORBIDDEN_PATHS_REQUIRED - set(entries)):
         faults.append(SpecFault(IsolationReason.FORBIDDEN_MOUNT, f"{entry} must be forbidden"))
 
 
@@ -374,6 +402,11 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
         )
         return
 
+    # Only compare the socket against forbidden paths when that field itself is
+    # well formed; the filesystem check already reported a malformed field, and
+    # a raw membership test on a non-container would raise instead of refusing.
+    entries = _string_entries(spec.forbidden_paths) or ()
+
     socket = egress.broker_socket
     if not isinstance(socket, str):
         faults.append(SpecFault(IsolationReason.SPEC_INVALID, "broker_socket must be a str"))
@@ -386,7 +419,7 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
                 f"broker_socket must live below {BROKER_SOCKET_PREFIX}",
             )
         )
-    elif socket in spec.forbidden_paths:
+    elif any(_is_ancestor(entry, socket) for entry in entries):
         faults.append(
             SpecFault(IsolationReason.FORBIDDEN_MOUNT, "broker_socket collides with a forbidden path")
         )
@@ -411,6 +444,40 @@ def _check_egress(spec: IsolationSpec, faults: list[SpecFault]) -> None:
             faults.append(SpecFault(reason, detail))
 
 
+def _check_path_conflicts(spec: IsolationSpec, faults: list[SpecFault]) -> None:
+    """Reject specs whose forbidden paths overlap the two live sandbox paths.
+
+    A forbidden ancestor of the broker socket would make the only allowed egress
+    impossible to mount; a forbidden ancestor of the scratch root would forbid
+    the only writable area.  Both are policy contradictions, not runtime detail.
+    """
+
+    entries = _string_entries(spec.forbidden_paths)
+    egress = spec.allowed_egress
+    if entries is None or not isinstance(egress, AllowedEgress):
+        return
+    socket = egress.broker_socket
+    if isinstance(socket, str) and socket.startswith("/"):
+        for entry in entries:
+            if entry == socket:
+                continue  # already reported by the egress check
+            if _is_ancestor(entry, socket):
+                faults.append(
+                    SpecFault(
+                        IsolationReason.FORBIDDEN_MOUNT,
+                        f"forbidden path {entry} is an ancestor of the broker socket",
+                    )
+                )
+    for entry in entries:
+        if _is_ancestor(entry, SCRATCH_PATH):
+            faults.append(
+                SpecFault(
+                    IsolationReason.FORBIDDEN_MOUNT,
+                    f"forbidden path {entry} overlaps the writable scratch root",
+                )
+            )
+
+
 #: Ordered checks.  The order is part of the contract: it decides which single
 #: reason :func:`validate` reports when several invariants are broken at once.
 _CHECKS = (
@@ -421,6 +488,7 @@ _CHECKS = (
     _check_filesystem,
     _check_limits,
     _check_egress,
+    _check_path_conflicts,
 )
 
 

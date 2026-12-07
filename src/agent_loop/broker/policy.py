@@ -9,9 +9,10 @@ narrow so the broker cannot be turned into a general relay:
 
 * ``allowed_origins`` are exact ``https://host[:port]`` origins.  No ``http:``,
   no wildcards, no userinfo, no paths - a caller cannot widen the destination;
-* ``allowed_routes`` are explicit method plus path patterns.  A ``*`` may only
-  stand for one whole path segment, at most two per pattern, and the first
-  segment must be literal, so ``/*`` (a relay) is rejected;
+* ``allowed_routes`` are explicit method plus path patterns using the same
+  strict grammar as request paths (see :mod:`agent_loop.broker.wire`).  A ``*``
+  may only stand for one whole path segment, at most two per pattern, and the
+  first segment must be literal, so ``/*`` (a relay) is rejected;
 * ``model_allowlist`` is non-empty and pattern-free; unknown models are refused;
 * every byte, request, timeout and capability-TTL budget has both a floor and a
   ceiling, so an oversized or unbounded configuration is rejected;
@@ -24,10 +25,11 @@ construction; it never falls back to defaults.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .errors import BrokerReason, Refused
+from .wire import route_matches, validate_route_pattern
 
 #: Only these HTTP methods may ever be tunnelled.
 ALLOWED_METHODS: frozenset[str] = frozenset({"GET", "POST"})
@@ -41,7 +43,6 @@ MAX_CAPABILITY_TTL_LIMIT_S = 3600
 
 MAX_WILDCARD_SEGMENTS = 2
 
-_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._~:%-]+$")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
 
 
@@ -56,31 +57,20 @@ class RouteRule:
     method: str
     path_pattern: str
 
-    def segments(self) -> tuple[str, ...]:
-        return tuple(self.path_pattern.split("/")[1:])
-
     def matches(self, method: str, path: str) -> bool:
         if method != self.method:
             return False
         return self.path_matches(path)
 
     def path_matches(self, path: str) -> bool:
-        """True when ``path`` matches this pattern, ignoring the method."""
+        """True when a validated ``path`` matches, ignoring the method."""
 
-        if not isinstance(path, str) or not path.startswith("/"):
-            return False
-        pattern = self.path_pattern.split("/")[1:]
-        actual = path.split("/")[1:]
-        if len(pattern) != len(actual):
-            return False
-        for expected, found in zip(pattern, actual):
-            if expected == "*":
-                if not found:
-                    return False
-                continue
-            if expected != found:
-                return False
-        return True
+        return route_matches(self.path_pattern, path)
+
+    def route_id(self) -> str:
+        """Stable, policy-controlled identifier for audit records."""
+
+        return f"{self.method} {self.path_pattern}"
 
     def validate(self) -> None:
         """Raise :class:`Refused` unless the rule is a narrow, safe pattern."""
@@ -92,28 +82,14 @@ class RouteRule:
                 BrokerReason.POLICY_INVALID,
                 f"route method {self.method!r} is not one of {sorted(ALLOWED_METHODS)}",
             )
-        pattern = self.path_pattern
-        if not isinstance(pattern, str) or not pattern.startswith("/"):
-            raise Refused(BrokerReason.POLICY_INVALID, "route pattern must start with '/'")
-        if "\x00" in pattern or "?" in pattern or "#" in pattern:
-            raise Refused(BrokerReason.POLICY_INVALID, "route pattern contains forbidden characters")
-        if "//" in pattern or pattern.endswith("/"):
-            raise Refused(BrokerReason.POLICY_INVALID, "route pattern is not normalised")
-        segments = pattern.split("/")[1:]
-        if not segments:
-            raise Refused(BrokerReason.POLICY_INVALID, "route pattern is empty")
+        validate_route_pattern(self.path_pattern)
+        segments = self.path_pattern.split("/")[1:]
         if segments[0] == "*":
             raise Refused(
                 BrokerReason.POLICY_INVALID,
                 "route pattern must start with a literal segment (no relay wildcard)",
             )
-        wildcards = 0
-        for segment in segments:
-            if segment == "*":
-                wildcards += 1
-                continue
-            if not _PATH_SEGMENT.match(segment):
-                raise Refused(BrokerReason.POLICY_INVALID, f"route segment {segment!r} is invalid")
+        wildcards = sum(1 for segment in segments if segment == "*")
         if wildcards > MAX_WILDCARD_SEGMENTS:
             raise Refused(
                 BrokerReason.POLICY_INVALID,
@@ -124,9 +100,9 @@ class RouteRule:
 def canonical_origin(origin: str) -> str:
     """Return ``origin`` in canonical ``https://host[:port]`` form or refuse.
 
-    Refuses anything that is not exactly one https origin: other schemes,
-    wildcards, userinfo, paths, queries, fragments, IPv6 literals, uppercase
-    hosts and non-canonical spellings.
+    Used for trusted policy configuration.  Refuses anything that is not exactly
+    one https origin: other schemes, wildcards, userinfo, paths, queries,
+    fragments, IPv6 literals, uppercase hosts and non-canonical spellings.
     """
 
     if not isinstance(origin, str) or not origin:
@@ -163,6 +139,42 @@ def canonical_origin(origin: str) -> str:
         raise Refused(
             BrokerReason.POLICY_INVALID, "origin is not in canonical https://host[:port] form"
         )
+    return canonical
+
+
+def caller_origin(origin: object) -> str:
+    """Validate an *untrusted* caller origin without leaking config semantics.
+
+    Caller-supplied origins can only fail with caller-facing reasons
+    (``HTTPS_REQUIRED`` / ``ORIGIN_NOT_ALLOWED``); ``POLICY_INVALID`` is reserved
+    for trusted configuration so a violation can never be confused with a
+    misconfiguration.
+    """
+
+    if not isinstance(origin, str) or not origin:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin must be a non-empty string")
+    if "*" in origin or "@" in origin or "[" in origin or "]" in origin:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin shape is not allowed")
+    if any(character.isspace() for character in origin):
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin must not contain whitespace")
+    try:
+        parsed = urlsplit(origin)
+    except ValueError as exc:  # pragma: no cover - defensive
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not a valid URL") from exc
+    if parsed.scheme != "https":
+        raise Refused(BrokerReason.HTTPS_REQUIRED, "only https origins are allowed")
+    if parsed.path or parsed.query or parsed.fragment:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin must not contain a path")
+    host = parsed.hostname
+    if not host or host != host.lower():
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin host is invalid")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin port is invalid") from exc
+    canonical = f"https://{host}" + (f":{port}" if port is not None else "")
+    if canonical != origin:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not canonical")
     return canonical
 
 
@@ -254,6 +266,10 @@ class BrokerPolicy:
     def method_allowed_for_path(self, path: str) -> bool:
         return any(rule.path_matches(path) for rule in self.allowed_routes)
 
+    def route_id_for(self, method: str, path: str) -> str | None:
+        rule = self.route_for(method, path)
+        return rule.route_id() if rule is not None else None
+
 
 __all__ = [
     "ALLOWED_METHODS",
@@ -265,5 +281,6 @@ __all__ = [
     "MAX_REQUEST_TIMEOUT_S",
     "MAX_WILDCARD_SEGMENTS",
     "RouteRule",
+    "caller_origin",
     "canonical_origin",
 ]

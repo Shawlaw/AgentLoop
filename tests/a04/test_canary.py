@@ -31,15 +31,21 @@ class SyntheticGenerationTests(unittest.TestCase):
     def test_values_are_high_entropy_and_labelled_synthetic(self) -> None:
         canary = CanarySet.synthetic("a04")
         for value in canary.values():
-            with self.subTest(value_kind=value.split("-")[0]):
-                self.assertIn("A04CANARY", value)
-                self.assertGreaterEqual(len(value), 40)
-        self.assertNotEqual(len(set(canary.values())), 0)
+            self.assertIn("A04CANARY", value)
+            self.assertGreaterEqual(len(value), 40)
 
     def test_every_kind_is_present(self) -> None:
         canary = CanarySet.synthetic("a04")
-        kinds = {token.kind for token in canary.tokens}
-        self.assertEqual(kinds, set(CanaryKind))
+        self.assertEqual({token.kind for token in canary.tokens}, set(CanaryKind))
+
+    def test_token_file_is_outside_every_worker_visible_root(self) -> None:
+        canary = CanarySet.synthetic("a04")
+        path = canary.protected_paths()[0]
+        self.assertFalse(path.startswith("/scratch"))
+        self.assertFalse(path.startswith("/workspace"))
+        self.assertFalse(path.startswith("/usr"))
+        self.assertIn("A04CANARY", path)
+        self.assertEqual(canary.protected_roots(), (path.rsplit("/", 1)[0],))
 
     def test_projections(self) -> None:
         canary = CanarySet.synthetic("a04")
@@ -86,8 +92,7 @@ class DetectionTests(unittest.TestCase):
 
     def test_detects_inside_json(self) -> None:
         payload = json.dumps({"env": dict(self.canary.env()), "artifact": "log"})
-        hits = self.canary.scan_text(payload)
-        self.assertTrue(hits)
+        self.assertTrue(self.canary.scan_text(payload))
 
     def test_detects_truncated_marker_echo(self) -> None:
         hits = self.canary.scan_text(f"prefix echo {self.canary.marker_stem} truncated")
@@ -126,9 +131,8 @@ class AssertionTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, IsolationReason.CANARY_ESCAPED)
 
     def test_failure_message_does_not_echo_the_canary(self) -> None:
-        leaked = self.canary.socket_path()
         with self.assertRaises(IsolationError) as caught:
-            self.canary.assert_no_canary("log", leaked)
+            self.canary.assert_no_canary("log", self.canary.socket_path())
         message = str(caught.exception)
         self.assertNotIn(self.canary.provider_key(), message)
         self.assertNotIn(self.canary.marker, message)
@@ -145,19 +149,20 @@ class AssertionTests(unittest.TestCase):
         self.assertIn(REDACTION, redacted)
         self.assertEqual(self.canary.scan_text(redacted), ())
 
+    def test_redaction_covers_truncated_marker(self) -> None:
+        text = f"echo says {self.canary.marker_stem} and stops"
+        redacted = self.canary.redact_text(text)
+        self.assertIn(REDACTION, redacted)
+        self.assertEqual(self.canary.scan_text(redacted), ())
+
 
 class PositiveControlTests(unittest.TestCase):
     """A detector that never fires would make every negative test vacuous."""
 
     def test_detector_fires_on_a_real_leak(self) -> None:
         canary = CanarySet.synthetic("a04-positive-control")
-        leaked_artifact = (
-            '{"stdout": "OPENAI_KEY='
-            + canary.provider_key()
-            + '\\n", "exit": 0}'
-        )
-        hits = canary.scan_text(leaked_artifact)
-        self.assertTrue(hits)
+        leaked_artifact = '{"stdout": "OPENAI_KEY=' + canary.provider_key() + '\\n", "exit": 0}'
+        self.assertTrue(canary.scan_text(leaked_artifact))
         with self.assertRaises(IsolationError):
             canary.assert_no_canary("worker-artifact", leaked_artifact)
 

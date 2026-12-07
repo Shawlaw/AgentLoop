@@ -101,7 +101,9 @@ class CanarySet:
         tokens = (
             CanaryToken(
                 CanaryKind.TOKEN_FILE,
-                f"/scratch/.canary/{marker}.token",
+                # Protected supervisor location: outside every worker-visible root
+                # (not /scratch, not /workspace, not a read-only runtime bind).
+                f"/run/agent-loop/protected/{marker}.token",
                 f"{marker}-tok-{fingerprint}",
             ),
             CanaryToken(
@@ -258,12 +260,18 @@ class CanarySet:
             )
 
     def redact_text(self, text: str) -> str:
-        """Replace all canary material in ``text`` with :data:`REDACTION`."""
+        """Replace all canary material in ``text`` with :data:`REDACTION`.
+
+        Coverage matches the scanner: full names and values plus the marker stem,
+        so a truncated marker echo is redacted as well.
+        """
 
         if not isinstance(text, str):
             raise TypeError("redact_text expects str")
         needles = sorted(
-            {token.value for token in self.tokens} | {token.name for token in self.tokens},
+            {token.value for token in self.tokens}
+            | {token.name for token in self.tokens}
+            | {self.marker_stem, MARKER_PREFIX},
             key=len,
             reverse=True,
         )
@@ -272,6 +280,21 @@ class CanarySet:
             if needle:
                 redacted = redacted.replace(needle, REDACTION)
         return redacted
+
+    def protected_paths(self) -> tuple[str, ...]:
+        """Paths that hold protected canary material and must stay unreadable."""
+
+        return (self.token(CanaryKind.TOKEN_FILE).name,)
+
+    def protected_roots(self) -> tuple[str, ...]:
+        """Parent directories of the protected canary paths."""
+
+        roots: list[str] = []
+        for path in self.protected_paths():
+            parent = path.rsplit("/", 1)[0]
+            if parent:
+                roots.append(parent)
+        return tuple(roots)
 
 
 __all__ = [

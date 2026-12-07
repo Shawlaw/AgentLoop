@@ -1,4 +1,4 @@
-"""Capability tests: expiry, revocation, binding, TTL ceiling and budgets."""
+"""Capability tests: expiry, revocation, claim validation, binding and budgets."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from agent_loop.broker import (
     Refused,
 )
 from tests.a04.support import (
+    CountingCorrelationFactory,
     CountingIdFactory,
     EPOCH,
     FakeClock,
@@ -27,7 +28,10 @@ class _IssuerTestCase(unittest.TestCase):
         self.policy = make_policy()
         self.clock = FakeClock()
         self.issuer = CapabilityIssuer(
-            self.policy, self.clock, id_factory=CountingIdFactory()
+            self.policy,
+            self.clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
         )
 
     def issue(self, **kwargs: object) -> Capability:
@@ -51,9 +55,17 @@ class IssueTests(_IssuerTestCase):
         self.assertEqual(capability.revision, "rev-1")
         self.assertEqual(capability.issued_at, EPOCH)
         self.assertEqual(capability.expires_at, EPOCH + 60)
-        self.assertEqual(
-            capability.request_budget, self.policy.max_requests_per_capability
-        )
+        self.assertEqual(capability.request_budget, self.policy.max_requests_per_capability)
+
+    def test_issuer_exposes_its_policy(self) -> None:
+        self.assertIs(self.issuer.policy, self.policy)
+
+    def test_correlation_id_is_not_the_bearer_id(self) -> None:
+        capability = self.issue()
+        correlation = self.issuer.correlation_for(capability)
+        self.assertNotEqual(correlation, capability.capability_id)
+        self.assertTrue(correlation.startswith("corr_"))
+        self.assertEqual(self.issuer.correlation_for(capability), correlation)
 
     def test_invalid_role_rejected(self) -> None:
         for role in ("admin", "supervisor", "", "Worker"):
@@ -67,9 +79,7 @@ class IssueTests(_IssuerTestCase):
             with self.subTest(field=field):
                 with self.assertRaises(Refused) as caught:
                     self.issue(**{field: "bad value!"})
-                self.assertEqual(
-                    caught.exception.reason, BrokerReason.CAPABILITY_INVALID
-                )
+                self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
 
     def test_ttl_zero_rejected(self) -> None:
         with self.assertRaises(Refused) as caught:
@@ -91,25 +101,45 @@ class IssueTests(_IssuerTestCase):
             self.policy,
             self.clock,
             id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
             max_capabilities=2,
         )
         for _ in range(2):
             issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
         with self.assertRaises(Refused) as caught:
             issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
-        self.assertEqual(
-            caught.exception.reason, BrokerReason.CAPABILITY_LIMIT_EXCEEDED
-        )
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_LIMIT_EXCEEDED)
 
     def test_id_collision_rejected(self) -> None:
-        issuer = CapabilityIssuer(self.policy, self.clock, id_factory=lambda: "cap_" + "a" * 32)
+        issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=lambda: "cap_" + "a" * 32,
+            correlation_factory=CountingCorrelationFactory(),
+        )
         issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
         with self.assertRaises(Refused) as caught:
             issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
         self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
 
     def test_malformed_id_factory_rejected(self) -> None:
-        issuer = CapabilityIssuer(self.policy, self.clock, id_factory=lambda: "not-a-capability")
+        issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=lambda: "not-a-capability",
+            correlation_factory=CountingCorrelationFactory(),
+        )
+        with self.assertRaises(Refused) as caught:
+            issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
+
+    def test_malformed_correlation_factory_rejected(self) -> None:
+        issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=lambda: "not-a-correlation",
+        )
         with self.assertRaises(Refused) as caught:
             issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
         self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
@@ -178,9 +208,32 @@ class CheckTests(_IssuerTestCase):
                 tampered = dataclasses.replace(capability, **{field: value})
                 with self.assertRaises(Refused) as caught:
                     self.issuer.check(tampered, EPOCH)
-                self.assertEqual(
-                    caught.exception.reason, BrokerReason.CAPABILITY_MISMATCH
-                )
+                self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_MISMATCH)
+
+    def test_malformed_claim_refused_before_lookup(self) -> None:
+        claim = Capability(
+            capability_id="cap_" + "d" * 32,
+            role="worker",
+            task_id="task-0042",
+            session_id="session-7",
+            revision="rev-1",
+            issued_at=EPOCH,
+            expires_at=EPOCH + 60,
+            request_budget=4,
+        )
+        malformed_claims = [
+            dataclasses.replace(claim, capability_id=["not", "hashable"]),
+            dataclasses.replace(claim, capability_id="not-a-capability"),
+            dataclasses.replace(claim, role="admin"),
+            dataclasses.replace(claim, issued_at=True),
+            dataclasses.replace(claim, expires_at=float(EPOCH + 60)),
+            dataclasses.replace(claim, request_budget=0),
+        ]
+        for tampered in malformed_claims:
+            with self.subTest(claim=tampered):
+                with self.assertRaises(Refused) as caught:
+                    self.issuer.check(tampered, EPOCH)  # type: ignore[arg-type]
+                self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_INVALID)
 
     def test_non_capability_claim_rejected(self) -> None:
         with self.assertRaises(Refused) as caught:
@@ -209,9 +262,15 @@ class BudgetTests(_IssuerTestCase):
             self.assertEqual(self.issuer.consume(capability, EPOCH), expected_remaining)
         with self.assertRaises(Refused) as caught:
             self.issuer.consume(capability, EPOCH)
-        self.assertEqual(
-            caught.exception.reason, BrokerReason.CAPABILITY_BUDGET_EXHAUSTED
-        )
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_BUDGET_EXHAUSTED)
+
+    def test_consume_rechecks_expiry_with_the_supplied_time(self) -> None:
+        capability = self.issue(ttl_s=10)
+        before = self.issuer.remaining_requests(capability.capability_id)
+        with self.assertRaises(Refused) as caught:
+            self.issuer.consume(capability, EPOCH + 10)
+        self.assertEqual(caught.exception.reason, BrokerReason.CAPABILITY_EXPIRED)
+        self.assertEqual(self.issuer.remaining_requests(capability.capability_id), before)
 
     def test_consume_of_revoked_capability_rejected(self) -> None:
         capability = self.issue()

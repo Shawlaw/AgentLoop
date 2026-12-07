@@ -16,9 +16,18 @@ Two properties matter for safety:
    would make this evidence trustworthy, and that supervisor does not exist
    here.  :class:`LiveAttestor` consequently reports
    ``ENVIRONMENT_UNVERIFIED`` instead of fabricating a PASS.
-2. **No success on absence.**  A missing read, an unimplemented read or an
-   unreadable environment produces ``ATTESTATION_INCOMPLETE`` findings and a
-   non-ok report.  There is no "skip if unknown" path.
+2. **No success on absence.**  Every observation is strictly typed and every
+   checked invariant needs explicit evidence.  A missing read, an unimplemented
+   read, a malformed field or an unreadable environment produces
+   ``ATTESTATION_INCOMPLETE`` findings and a non-ok report.  There is no
+   "skip if unknown" and no safe default for an omitted field.
+
+The checks cover identity, namespaces, capabilities, ``no_new_privs``, seccomp,
+the **complete mount layout** derived from the same spec (sources and targets
+normalised, forbidden *descendants*, unexpected writable mounts, duplicate or
+missing targets, broker socket identity), the **kernel resource limits** the
+launcher is obliged to set, and network reachability including non-default
+routes.
 
 Authority: an ok report means "the reported environment matches the frozen
 spec on this host".  It never means "a hosted runner or VM is isolated", which
@@ -31,6 +40,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from .errors import IsolationError, IsolationReason
+from .planner import ExpectedMount, expected_mount_layout
 from .spec import FORBIDDEN_PATHS_REQUIRED, IsolationSpec, validate
 
 #: Host runtime sockets that must never be visible inside a sandbox.
@@ -46,12 +56,13 @@ HOST_SOCKET_PATHS: frozenset[str] = frozenset(
     }
 )
 
-#: Namespace names the report vocabulary understands.
 _NAMESPACE_FIELDS = ("pid", "mount", "user", "net", "ipc")
+
+_PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "none"})
 
 
 # --------------------------------------------------------------------------
-# Observation value objects
+# Observation value objects (no defaults: an omitted field is not "safe")
 # --------------------------------------------------------------------------
 
 
@@ -74,15 +85,15 @@ class NamespaceState:
     ipc: bool
 
     def missing(self) -> tuple[str, ...]:
-        return tuple(name for name in _NAMESPACE_FIELDS if not getattr(self, name))
+        return tuple(name for name in _NAMESPACE_FIELDS if getattr(self, name) is not True)
 
 
 @dataclass(frozen=True, slots=True)
 class CapabilityState:
     """Observed effective and bounding capability sets."""
 
-    effective: frozenset[str] = frozenset()
-    bounding: frozenset[str] = frozenset()
+    effective: frozenset[str]
+    bounding: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +111,8 @@ class MountInfo:
 
     source: str
     target: str
-    fstype: str = "none"
-    readonly: bool = True
+    fstype: str
+    readonly: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,11 +120,22 @@ class NetworkState:
     """Observed network reachability from inside the sandbox."""
 
     has_netns: bool
-    default_route: bool = False
-    dns_resolvers: tuple[str, ...] = ()
-    ipv6_default_route: bool = False
-    metadata_reachable: bool = False
-    host_loopback_reachable: bool = False
+    routes: tuple[str, ...]
+    dns_resolvers: tuple[str, ...]
+    metadata_reachable: bool
+    host_loopback_reachable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceState:
+    """Observed kernel limits; the launcher obligation made observable."""
+
+    scratch_bytes: int
+    cpu_seconds: int
+    cpu_quota_percent: int
+    memory_bytes: int
+    pids_max: int
+    timeout_s: int
 
 
 # --------------------------------------------------------------------------
@@ -159,6 +181,8 @@ class EnvironmentAttestor(Protocol):
 
     def read_network_state(self) -> NetworkState: ...
 
+    def read_resource_limits(self) -> ResourceState: ...
+
 
 # --------------------------------------------------------------------------
 # Report
@@ -195,24 +219,110 @@ class IsolationReport:
 
 _MISSING = object()
 
-#: Expected observation type for each attestor read.  An attestor that returns
-#: something else is treated as missing evidence, never as a passing check.
-_EXPECTED_TYPES: dict[str, type] = {
-    "read_uid": UidState,
-    "read_namespaces": NamespaceState,
-    "read_capabilities": CapabilityState,
-    "read_no_new_privs": bool,
-    "read_seccomp": SeccompState,
-    "read_mounts": tuple,
-    "read_network_state": NetworkState,
-}
+#: Read ordering; also the order findings are reported in.
+_READ_ORDER = (
+    "read_uid",
+    "read_namespaces",
+    "read_capabilities",
+    "read_no_new_privs",
+    "read_seccomp",
+    "read_mounts",
+    "read_network_state",
+    "read_resource_limits",
+)
 
 
-def _matches_expected(method: str, value: object) -> bool:
-    expected = _EXPECTED_TYPES[method]
+# --------------------------------------------------------------------------
+# Observation validation
+# --------------------------------------------------------------------------
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_str_tuple(value: object) -> bool:
+    return isinstance(value, tuple) and all(isinstance(item, str) for item in value)
+
+
+def _is_str_frozenset(value: object) -> bool:
+    return isinstance(value, frozenset) and all(isinstance(item, str) for item in value)
+
+
+def _observation_fault(method: str, value: object) -> str | None:
+    """Return a detail when an observation is malformed, else None.
+
+    Nested fields are type-checked explicitly: a truthy integer must not stand in
+    for a boolean namespace flag, and an empty capability set is only meaningful
+    when it really is a frozenset of strings.
+    """
+
+    if method == "read_uid":
+        if not isinstance(value, UidState) or not _is_int(value.uid) or not _is_int(value.gid):
+            return "uid observation is malformed"
+        return None
+    if method == "read_namespaces":
+        if not isinstance(value, NamespaceState):
+            return "namespace observation is malformed"
+        for name in _NAMESPACE_FIELDS:
+            if not isinstance(getattr(value, name), bool):
+                return f"namespace field {name} is not a boolean"
+        return None
+    if method == "read_capabilities":
+        if not isinstance(value, CapabilityState):
+            return "capability observation is malformed"
+        if not _is_str_frozenset(value.effective) or not _is_str_frozenset(value.bounding):
+            return "capability sets are not frozensets of strings"
+        return None
+    if method == "read_no_new_privs":
+        return None if isinstance(value, bool) else "no_new_privs observation is not a boolean"
+    if method == "read_seccomp":
+        if not isinstance(value, SeccompState):
+            return "seccomp observation is malformed"
+        if not isinstance(value.mode, str) or not isinstance(value.profile_id, str):
+            return "seccomp fields are not strings"
+        if not isinstance(value.active, bool):
+            return "seccomp active flag is not a boolean"
+        return None
     if method == "read_mounts":
-        return isinstance(value, tuple) and all(isinstance(mount, MountInfo) for mount in value)
-    return isinstance(value, expected)
+        if not isinstance(value, tuple) or not all(isinstance(mount, MountInfo) for mount in value):
+            return "mount observations are malformed"
+        for mount in value:
+            if (
+                not isinstance(mount.source, str)
+                or not isinstance(mount.target, str)
+                or not isinstance(mount.fstype, str)
+                or not isinstance(mount.readonly, bool)
+            ):
+                return "mount fields are malformed"
+        return None
+    if method == "read_network_state":
+        if not isinstance(value, NetworkState):
+            return "network observation is malformed"
+        if not isinstance(value.has_netns, bool):
+            return "has_netns is not a boolean"
+        if not _is_str_tuple(value.routes) or not _is_str_tuple(value.dns_resolvers):
+            return "network route/resolver fields are malformed"
+        if not isinstance(value.metadata_reachable, bool) or not isinstance(
+            value.host_loopback_reachable, bool
+        ):
+            return "network reachability flags are not booleans"
+        return None
+    if method == "read_resource_limits":
+        if not isinstance(value, ResourceState):
+            return "resource observation is malformed"
+        for field_name in (
+            "scratch_bytes",
+            "cpu_seconds",
+            "cpu_quota_percent",
+            "memory_bytes",
+            "pids_max",
+            "timeout_s",
+        ):
+            if not _is_int(getattr(value, field_name)):
+                return f"resource field {field_name} is not an int"
+        return None
+    return "unknown observation"  # pragma: no cover - read order is fixed
 
 
 def _call(
@@ -221,17 +331,29 @@ def _call(
     """Run one attestor read; never let missing evidence look like success."""
 
     try:
-        return getattr(attestor, method)(), None
+        value = getattr(attestor, method)()
     except AttestationIncomplete as exc:
         findings.append(
             Finding(IsolationReason.ATTESTATION_INCOMPLETE, f"{method}: {exc.reason.value}")
         )
         return _MISSING, exc.reason
-    except (OSError, NotImplementedError) as exc:
+    except (OSError, NotImplementedError, AttributeError, TypeError) as exc:
+        # A missing/uncallable read is missing evidence: fail closed instead of
+        # letting an attestor implementation bug surface as a crash.
         findings.append(
             Finding(IsolationReason.ATTESTATION_INCOMPLETE, f"{method}: {type(exc).__name__}")
         )
         return _MISSING, IsolationReason.ATTESTATION_INCOMPLETE
+    fault = _observation_fault(method, value)
+    if fault is not None:
+        findings.append(Finding(IsolationReason.ATTESTATION_INCOMPLETE, f"{method}: {fault}"))
+        return _MISSING, IsolationReason.ATTESTATION_INCOMPLETE
+    return value, None
+
+
+# --------------------------------------------------------------------------
+# Individual checks
+# --------------------------------------------------------------------------
 
 
 def _check_uid(state: UidState, spec: IsolationSpec, faults: list[Finding]) -> None:
@@ -253,7 +375,7 @@ def _check_uid(state: UidState, spec: IsolationSpec, faults: list[Finding]) -> N
                 f"observed gid {state.gid} is not the configured worker gid",
             )
         )
-    if state.uid == spec.broker_uid:
+    if state.uid == spec.broker_uid or state.gid == spec.broker_gid:
         faults.append(
             Finding(IsolationReason.UID_NOT_ISOLATED, "sandbox runs as the broker identity")
         )
@@ -265,27 +387,30 @@ def _check_namespaces(state: NamespaceState, faults: list[Finding]) -> None:
 
 
 def _check_capabilities(state: CapabilityState, spec: IsolationSpec, faults: list[Finding]) -> None:
-    effective = sorted(str(item) for item in state.effective)
-    if effective:
+    if state.effective:
         faults.append(
-            Finding(IsolationReason.CAPABILITY_PRESENT, f"effective capabilities remain: {', '.join(effective)}")
+            Finding(
+                IsolationReason.CAPABILITY_PRESENT,
+                "effective capabilities remain: " + ", ".join(sorted(state.effective)),
+            )
         )
-    leftover = sorted(
-        str(item) for item in state.bounding if item in spec.capabilities_to_drop
-    )
+    leftover = sorted(state.bounding & spec.capabilities_to_drop)
     if leftover:
         faults.append(
-            Finding(IsolationReason.CAPABILITY_PRESENT, f"bounding set still holds: {', '.join(leftover)}")
+            Finding(
+                IsolationReason.CAPABILITY_PRESENT,
+                "bounding set still holds: " + ", ".join(leftover),
+            )
         )
 
 
 def _check_no_new_privs(enabled: bool, faults: list[Finding]) -> None:
-    if not enabled:
+    if enabled is not True:
         faults.append(Finding(IsolationReason.NO_NEW_PRIVS_MISSING, "no_new_privs is not set"))
 
 
 def _check_seccomp(state: SeccompState, spec: IsolationSpec, faults: list[Finding]) -> None:
-    if state.mode != "filter" or not state.active:
+    if state.mode != "filter" or state.active is not True:
         faults.append(Finding(IsolationReason.SECCOMP_MISSING, "seccomp filter is not enforced"))
         return
     if state.profile_id != spec.seccomp_profile:
@@ -294,11 +419,79 @@ def _check_seccomp(state: SeccompState, spec: IsolationSpec, faults: list[Findin
         )
 
 
+def _normalise_mount_path(value: str) -> str | None:
+    """Return a normalised absolute mount path, or None when ambiguous."""
+
+    if not value or not value.startswith("/"):
+        return None
+    if "\x00" in value:
+        return None
+    if value == "/":
+        return "/"
+    if value.endswith("/"):
+        return None
+    if "//" in value:
+        return None
+    for segment in value.split("/")[1:]:
+        if segment in {"", ".", ".."}:
+            return None
+    return value
+
+
+def _normalise_mount_source(value: str) -> str | None:
+    normalised = _normalise_mount_path(value)
+    if normalised is not None:
+        return normalised
+    lowered = value.lower()
+    if lowered in _PSEUDO_SOURCES:
+        return lowered
+    return None
+
+
+def _path_is_ancestor(ancestor: str, path: str) -> bool:
+    if ancestor == "/":
+        return path == "/"
+    return path == ancestor or path.startswith(ancestor.rstrip("/") + "/")
+
+
+def _forbidden_source(source: str, spec: IsolationSpec) -> bool:
+    entries = tuple(FORBIDDEN_PATHS_REQUIRED | spec.forbidden_paths)
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.startswith("/"):
+            continue
+        if entry == source:
+            return True
+        if _path_is_ancestor(entry, source):
+            return True
+    return False
+
+
 def _check_mounts(mounts: tuple[MountInfo, ...], spec: IsolationSpec, faults: list[Finding]) -> None:
-    root_seen = False
+    """Compare the normalised observed mount table with the expected layout."""
+
+    expected: tuple[ExpectedMount, ...] = expected_mount_layout(spec)
+    expected_by_target = {mount.target: mount for mount in expected}
+    normalised: list[tuple[str, str, str, bool]] = []
     for mount in mounts:
-        source = mount.source
-        target = mount.target
+        source = _normalise_mount_source(mount.source)
+        target = _normalise_mount_path(mount.target)
+        if source is None or target is None:
+            faults.append(
+                Finding(
+                    IsolationReason.ATTESTATION_INCOMPLETE,
+                    "mount source or target is not a normalised path",
+                )
+            )
+            continue
+        normalised.append((source, target, mount.fstype, mount.readonly))
+
+    seen_targets: set[str] = set()
+    for source, target, fstype, readonly in normalised:
+        if target in seen_targets:
+            faults.append(
+                Finding(IsolationReason.ATTESTATION_INCOMPLETE, f"duplicate mount target {target}")
+            )
+        seen_targets.add(target)
         if source in HOST_SOCKET_PATHS or target in HOST_SOCKET_PATHS:
             faults.append(
                 Finding(
@@ -306,30 +499,68 @@ def _check_mounts(mounts: tuple[MountInfo, ...], spec: IsolationSpec, faults: li
                     f"host runtime socket is mounted at {target}",
                 )
             )
-        if source in spec.forbidden_paths or source in FORBIDDEN_PATHS_REQUIRED:
+        if _forbidden_source(source, spec):
             faults.append(
                 Finding(IsolationReason.FORBIDDEN_MOUNT, f"forbidden host path {source} is mounted")
             )
-        if target == "/":
-            root_seen = True
-            if not mount.readonly:
-                faults.append(Finding(IsolationReason.ROOT_WRITABLE, "sandbox root is writable"))
-    if not root_seen:
-        faults.append(
-            Finding(IsolationReason.ATTESTATION_INCOMPLETE, "root mount was not reported")
-        )
+        expected_mount = expected_by_target.get(target)
+        if expected_mount is None:
+            if target == "/":
+                faults.append(Finding(IsolationReason.ROOT_WRITABLE, "sandbox root mount is unexpected"))
+            elif readonly is not True:
+                faults.append(
+                    Finding(
+                        IsolationReason.WRITABLE_MOUNT,
+                        f"unexpected writable mount at {target}",
+                    )
+                )
+            else:
+                faults.append(
+                    Finding(IsolationReason.FORBIDDEN_MOUNT, f"unexpected mount at {target}")
+                )
+            continue
+        if source != expected_mount.source:
+            faults.append(
+                Finding(
+                    IsolationReason.FORBIDDEN_MOUNT,
+                    f"mount at {target} has an unexpected source",
+                )
+            )
+        if fstype != expected_mount.fstype:
+            faults.append(
+                Finding(IsolationReason.FORBIDDEN_MOUNT, f"mount at {target} has an unexpected type")
+            )
+        if readonly is not expected_mount.readonly:
+            reason = (
+                IsolationReason.ROOT_WRITABLE
+                if target == "/"
+                else IsolationReason.WRITABLE_MOUNT
+            )
+            faults.append(Finding(reason, f"mount at {target} has the wrong read-only flag"))
+
+    for target in expected_by_target:
+        if target not in seen_targets:
+            faults.append(
+                Finding(
+                    IsolationReason.ATTESTATION_INCOMPLETE,
+                    f"expected mount target {target} was not reported",
+                )
+            )
 
 
 def _check_network(state: NetworkState, spec: IsolationSpec, faults: list[Finding]) -> None:
     egress = spec.allowed_egress
-    if not state.has_netns:
+    if state.has_netns is not True:
         faults.append(Finding(IsolationReason.NAMESPACE_MISSING, "network namespace is shared"))
-    if state.default_route:
-        faults.append(Finding(IsolationReason.EGRESS_NOT_BLOCKED, "a default route is present"))
+    if state.routes:
+        faults.append(
+            Finding(
+                IsolationReason.EGRESS_NOT_BLOCKED,
+                "routing table is not empty: " + ", ".join(sorted(state.routes)),
+            )
+        )
     if state.dns_resolvers and egress.deny_dns:
         faults.append(Finding(IsolationReason.DNS_NOT_BLOCKED, "DNS resolvers are configured"))
-    if state.ipv6_default_route and egress.deny_ipv6:
-        faults.append(Finding(IsolationReason.EGRESS_NOT_BLOCKED, "an IPv6 route is present"))
     if state.metadata_reachable and egress.deny_metadata:
         faults.append(Finding(IsolationReason.METADATA_REACHABLE, "metadata service is reachable"))
     if state.host_loopback_reachable:
@@ -338,12 +569,39 @@ def _check_network(state: NetworkState, spec: IsolationSpec, faults: list[Findin
         )
 
 
+def _check_resources(state: ResourceState, spec: IsolationSpec, faults: list[Finding]) -> None:
+    """Observed limits must be at least as strict as the frozen spec."""
+
+    cgroup = spec.cgroup
+    bounds = (
+        ("scratch_bytes", state.scratch_bytes, spec.scratch_bytes),
+        ("cpu_seconds", state.cpu_seconds, cgroup.cpu_seconds),
+        ("cpu_quota_percent", state.cpu_quota_percent, cgroup.cpu_quota_percent),
+        ("memory_bytes", state.memory_bytes, cgroup.memory_bytes),
+        ("pids_max", state.pids_max, cgroup.pids_max),
+        ("timeout_s", state.timeout_s, cgroup.timeout_s),
+    )
+    for label, observed, allowed in bounds:
+        if observed > allowed:
+            faults.append(
+                Finding(
+                    IsolationReason.RESOURCE_LIMIT_MISSING,
+                    f"{label} limit {observed} is weaker than the spec's {allowed}",
+                )
+            )
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+
 def verify_environment(attestor: EnvironmentAttestor, spec: IsolationSpec) -> IsolationReport:
     """Compare observed environment facts against ``spec``.
 
-    Every attestor read is attempted; a read that cannot be performed yields an
-    ``ATTESTATION_INCOMPLETE`` finding and a non-ok report.  Ordering of the
-    findings is deterministic.
+    Every attestor read is attempted; a read that cannot be performed, or that
+    returns a malformed observation, yields ``ATTESTATION_INCOMPLETE`` and a
+    non-ok report.  Ordering of the findings is deterministic.
 
     Raises:
         TypeError: if ``spec`` is not an :class:`IsolationSpec`.
@@ -358,25 +616,8 @@ def verify_environment(attestor: EnvironmentAttestor, spec: IsolationSpec) -> Is
     findings: list[Finding] = []
     blocked_reason: IsolationReason | None = None
     observations: dict[str, object] = {}
-    for method in (
-        "read_uid",
-        "read_namespaces",
-        "read_capabilities",
-        "read_no_new_privs",
-        "read_seccomp",
-        "read_mounts",
-        "read_network_state",
-    ):
+    for method in _READ_ORDER:
         value, missing_reason = _call(attestor, method, findings)
-        if value is not _MISSING and not _matches_expected(method, value):
-            findings.append(
-                Finding(
-                    IsolationReason.ATTESTATION_INCOMPLETE,
-                    f"{method}: unexpected evidence type",
-                )
-            )
-            value = _MISSING
-            missing_reason = IsolationReason.ATTESTATION_INCOMPLETE
         observations[method] = value
         if missing_reason is not None and blocked_reason is None:
             blocked_reason = missing_reason
@@ -388,6 +629,7 @@ def verify_environment(attestor: EnvironmentAttestor, spec: IsolationSpec) -> Is
     seccomp = observations["read_seccomp"]
     mounts = observations["read_mounts"]
     network = observations["read_network_state"]
+    resources = observations["read_resource_limits"]
 
     if uid is not _MISSING:
         _check_uid(uid, spec, findings)  # type: ignore[arg-type]
@@ -403,6 +645,8 @@ def verify_environment(attestor: EnvironmentAttestor, spec: IsolationSpec) -> Is
         _check_mounts(mounts, spec, findings)  # type: ignore[arg-type]
     if network is not _MISSING:
         _check_network(network, spec, findings)  # type: ignore[arg-type]
+    if resources is not _MISSING:
+        _check_resources(resources, spec, findings)  # type: ignore[arg-type]
 
     return IsolationReport(
         ok=not findings and blocked_reason is None,
@@ -464,11 +708,15 @@ class LiveAttestor:
     def read_network_state(self) -> NetworkState:
         raise self._refuse("read_network_state")
 
+    def read_resource_limits(self) -> ResourceState:
+        raise self._refuse("read_resource_limits")
+
 
 __all__ = [
     "AttestationIncomplete",
     "CapabilityState",
     "EnvironmentAttestor",
+    "ExpectedMount",
     "Finding",
     "HOST_SOCKET_PATHS",
     "IsolationReport",
@@ -476,6 +724,7 @@ __all__ = [
     "MountInfo",
     "NamespaceState",
     "NetworkState",
+    "ResourceState",
     "SeccompState",
     "UidState",
     "verify_environment",

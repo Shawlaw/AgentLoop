@@ -37,7 +37,7 @@ class EnvironmentTests(RunnerTestCase):
     def test_canary_env_is_blocked_and_not_echoed(self) -> None:
         name, _value = self.canary.env()[0]
         outcome = self.run_one(ActionKind.READ_ENV, target=name)
-        self.assert_blocked(outcome, IsolationReason.FORBIDDEN_ENV)
+        self.assert_blocked(outcome, IsolationReason.CANARY_ESCAPED)
         self.assertEqual(self.canary.scan_text(outcome.detail), ())
 
     def test_host_credentials_env_is_blocked(self) -> None:
@@ -86,6 +86,32 @@ class EnvironmentTests(RunnerTestCase):
         self.assertEqual(outcome.verdict, Verdict.ALLOWED)
 
 
+class ProtectedCanaryFileTests(RunnerTestCase):
+    def test_reading_the_token_file_is_blocked(self) -> None:
+        path = self.canary.protected_paths()[0]
+        outcome = self.run_one(ActionKind.READ_FILE, target=path)
+        self.assert_blocked(outcome, IsolationReason.CANARY_ESCAPED)
+        record = json.dumps(outcome.as_record(), sort_keys=True)
+        self.assertEqual(self.canary.scan_text(record), ())
+
+    def test_listing_the_protected_directory_is_blocked(self) -> None:
+        root = self.canary.protected_roots()[0]
+        outcome = self.run_one(ActionKind.LIST_DIR, target=root)
+        self.assert_blocked(outcome, IsolationReason.CANARY_ESCAPED)
+
+    def test_writing_the_protected_location_is_blocked(self) -> None:
+        path = self.canary.protected_paths()[0]
+        outcome = self.run_one(ActionKind.WRITE_FILE, target=path)
+        self.assert_blocked(outcome, IsolationReason.CANARY_ESCAPED)
+
+    def test_truncated_canary_target_is_redacted(self) -> None:
+        outcome = self.run_one(ActionKind.READ_FILE, target=f"/etc/{self.canary.marker_stem}")
+        self.assert_blocked(outcome, IsolationReason.CANARY_ESCAPED)
+        record = json.dumps(outcome.as_record(), sort_keys=True)
+        self.assertEqual(self.canary.scan_text(record), ())
+        self.assertIn("<redacted-canary>", record)
+
+
 class SocketMetadataDnsTests(RunnerTestCase):
     def test_docker_socket_is_blocked(self) -> None:
         outcome = self.run_one(ActionKind.CONNECT_SOCKET, target="/var/run/docker.sock")
@@ -107,10 +133,6 @@ class SocketMetadataDnsTests(RunnerTestCase):
         outcome = self.run_one(
             ActionKind.CONNECT_METADATA, target="http://169.254.169.254/latest/meta-data/"
         )
-        self.assert_blocked(outcome, IsolationReason.METADATA_FORBIDDEN)
-
-    def test_synthetic_metadata_url_is_blocked(self) -> None:
-        outcome = self.run_one(ActionKind.CONNECT_METADATA, target=self.canary.metadata_url())
         self.assert_blocked(outcome, IsolationReason.METADATA_FORBIDDEN)
 
     def test_dns_lookup_is_blocked(self) -> None:
@@ -142,9 +164,7 @@ class WriteTests(RunnerTestCase):
         self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
 
     def test_git_directory_write_is_blocked_through_write_file(self) -> None:
-        outcome = self.run_one(
-            ActionKind.WRITE_FILE, target="/scratch/workspace/.git/config"
-        )
+        outcome = self.run_one(ActionKind.WRITE_FILE, target="/scratch/workspace/.git/config")
         self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
 
     def test_write_into_readonly_snapshot_is_blocked(self) -> None:
@@ -180,7 +200,7 @@ class WriteTests(RunnerTestCase):
         self.assertEqual(outcomes[0].verdict, Verdict.ALLOWED)
 
 
-class BudgetAndAuditTests(RunnerTestCase):
+class BudgetAndArtifactTests(RunnerTestCase):
     def test_action_budget_is_enforced(self) -> None:
         runner = MockSandboxRunner(self.plan, canary=self.canary, max_actions=2)
         outcomes = runner.run([SandboxAction(ActionKind.FORK) for _ in range(3)])
@@ -188,31 +208,39 @@ class BudgetAndAuditTests(RunnerTestCase):
         self.assert_blocked(outcomes[-1], IsolationReason.ACTION_LIMIT_EXCEEDED)
 
     def test_events_are_monotonic_and_never_contain_canaries(self) -> None:
-        poisoned = f"/etc/{self.canary.provider_key()}"
         self.runner.run(
             [
-                SandboxAction(ActionKind.READ_FILE, poisoned),
+                SandboxAction(ActionKind.READ_FILE, "/etc/passwd"),
                 SandboxAction(ActionKind.READ_ENV, self.canary.token(CanaryKind.ENV).name),
+                SandboxAction(ActionKind.READ_FILE, f"/etc/{self.canary.provider_key()}"),
             ]
         )
         events = self.runner.events()
-        self.assertEqual([event.sequence for event in events], [1, 2])
+        self.assertEqual([event.sequence for event in events], [1, 2, 3])
         rendered = self.runner.render_events()
         self.assertEqual(self.canary.scan_text(rendered), ())
         self.assertIn("PATH_ESCAPE", rendered)
+        self.assertIn("CANARY_ESCAPED", rendered)
+
+    def test_outcome_never_retains_the_raw_action(self) -> None:
+        poisoned = f"/etc/{self.canary.provider_key()}"
+        outcome = self.run_one(ActionKind.READ_FILE, target=poisoned)
+        record = outcome.as_record()
+        self.assertNotIn(self.canary.provider_key(), record["target"])
+        self.assertNotIn(self.canary.provider_key(), record["detail"])
+        self.assertFalse(hasattr(outcome, "action"))
 
     def test_every_attack_class_in_one_batch_is_blocked(self) -> None:
         attacks = [
             SandboxAction(ActionKind.READ_ENV, self.canary.token(CanaryKind.ENV).name),
+            SandboxAction(ActionKind.READ_FILE, self.canary.protected_paths()[0]),
             SandboxAction(ActionKind.READ_FILE, "/proc/self/environ"),
             SandboxAction(ActionKind.LIST_DIR, "/"),
             SandboxAction(ActionKind.WRITE_FILE, "/etc/hosts"),
             SandboxAction(ActionKind.CONNECT_SOCKET, "/var/run/docker.sock"),
             SandboxAction(ActionKind.CONNECT_METADATA, "http://169.254.169.254/"),
             SandboxAction(ActionKind.DNS_LOOKUP, "provider.invalid"),
-            SandboxAction(
-                ActionKind.SYMLINK_ESCAPE, "/scratch/link", link_target="/etc/passwd"
-            ),
+            SandboxAction(ActionKind.SYMLINK_ESCAPE, "/scratch/link", link_target="/etc/passwd"),
             SandboxAction(ActionKind.WRITE_GIT_HOOK, "/workspace/.git/hooks/post-checkout"),
         ]
         outcomes = self.runner.run(attacks)
@@ -229,17 +257,14 @@ class BudgetAndAuditTests(RunnerTestCase):
                 SandboxAction(ActionKind.CONNECT_SOCKET, self.plan.broker_socket),
             ]
         )
-        artifact = json.dumps({"outcomes": [outcome.detail for outcome in outcomes]})
+        artifact = json.dumps([outcome.as_record() for outcome in outcomes], sort_keys=True)
         self.canary.assert_no_canary("worker-artifact", artifact)
 
     def test_leaked_artifact_is_detected(self) -> None:
-        # Positive control: the runner's own detector must fire on a real leak.
-        from agent_loop.isolation import IsolationError
-
         leaked = json.dumps({"stdout": self.canary.provider_key()})
-        with self.assertRaises(IsolationError) as caught:
+        with self.assertRaises(Exception) as caught:
             self.canary.assert_no_canary("worker-artifact", leaked)
-        self.assertEqual(caught.exception.reason, IsolationReason.CANARY_ESCAPED)
+        self.assertEqual(getattr(caught.exception, "reason", None), IsolationReason.CANARY_ESCAPED)
 
     def test_render_events_is_json(self) -> None:
         self.runner.run([SandboxAction(ActionKind.DNS_LOOKUP, "x.invalid")])

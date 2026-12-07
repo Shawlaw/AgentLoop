@@ -17,11 +17,11 @@ It provides three testable things:
 | Module | Public surface | Purpose |
 |---|---|---|
 | `errors.py` | `IsolationReason`, `IsolationError` | Stable, non-secret reason codes for every refusal. |
-| `spec.py` | `IsolationSpec`, `CgroupLimits`, `AllowedEgress`, `SpecFault`, `find_faults()`, `validate()`, required constants | Frozen policy plus field-by-field fail-closed validation. |
-| `planner.py` | `SandboxPlan`, `plan_sandbox(spec, command=None)`, `SECCOMP_FD`, `SAFE_ENV`, `ENV_ALLOWLIST`, `MINIMAL_READONLY_BINDS`, `WORKSPACE_PATH` | Deterministic, shell-free bubblewrap-style argv derivation. |
-| `attestor.py` | `EnvironmentAttestor` Protocol, `verify_environment(attestor, spec)`, `IsolationReport`, `Finding`, `UidState`, `NamespaceState`, `CapabilityState`, `SeccompState`, `MountInfo`, `NetworkState`, `AttestationIncomplete`, `LiveAttestor` | Diff observed environment facts against the spec. |
-| `canary.py` | `CanarySet`, `CanaryToken`, `CanaryHit`, `CanaryKind`, `scan_text`/`scan_bytes`/`assert_no_canary`/`redact_text` methods | High-entropy synthetic leak detection. |
-| `mock_runner.py` | `MockSandboxRunner`, `SandboxAction`, `ActionKind`, `ActionOutcome`, `RunnerEvent`, `Verdict` | Declarative attack simulation for negative tests. |
+| `spec.py` | `IsolationSpec`, `CgroupLimits`, `AllowedEgress`, `SpecFault`, `find_faults()`, `validate()`, required constants | Frozen policy plus field-by-field fail-closed validation, including malformed-field and forbidden-path conflict checks. |
+| `planner.py` | `SandboxPlan`, `ExpectedMount`, `LauncherObligation`, `expected_mount_layout()`, `launcher_obligations()`, `plan_sandbox(spec, command=None)`, `SECCOMP_FD`, `SAFE_ENV` | Deterministic, shell-free bubblewrap-style argv, the exact mount layout and explicit launcher obligations. |
+| `attestor.py` | `EnvironmentAttestor` Protocol, `verify_environment(attestor, spec)`, `IsolationReport`, `Finding`, `UidState`, `NamespaceState`, `CapabilityState`, `SeccompState`, `MountInfo`, `NetworkState`, `ResourceState`, `AttestationIncomplete`, `LiveAttestor` | Diff strictly typed observed facts against the spec. |
+| `canary.py` | `CanarySet`, `CanaryToken`, `CanaryHit`, `CanaryKind`, `scan_text`/`scan_bytes`/`assert_no_canary`/`redact_text`/`protected_paths` | High-entropy synthetic leak detection and artefact redaction. |
+| `mock_runner.py` | `MockSandboxRunner`, `SandboxAction`, `ActionKind`, `ActionOutcome`, `RunnerEvent`, `Verdict` | Declarative attack simulation; outcomes are already redacted. |
 
 ## Key invariants
 
@@ -42,42 +42,66 @@ It provides three testable things:
 - the only egress destination is a unix socket below `/run/agent-loop/`, DNS,
   IPv6 and metadata access are denied (`DNS_NOT_BLOCKED`, `EGRESS_NOT_BLOCKED`,
   `METADATA_REACHABLE`);
-- every required forbidden host path/endpoint is listed (`FORBIDDEN_MOUNT`).
+- every required forbidden host path/endpoint is listed (`FORBIDDEN_MOUNT`);
+- malformed fields (non-`frozenset` `forbidden_paths`, non-string members) are a
+  stable `SPEC_INVALID` refusal, never a Python exception, and forbidden
+  ancestors/descendants of the broker socket or the scratch root are
+  contradictions (`FORBIDDEN_MOUNT`).
 
 `SandboxPlan` (derived only from a validated spec):
 
 - argv starts with `bwrap` and contains `--unshare-all`, `--unshare-net`,
   `--new-session`, `--die-with-parent`, `--cap-drop ALL`, `--clearenv`,
-  `--ro-bind` for a minimal read-only runtime, a size-limited `--tmpfs`
-  scratch, `--proc`, `--dev`, `--chdir` into scratch, `--uid`/`--gid` from the
-  spec and `--seccomp 3` (fd 3, documented launcher contract);
+  `--ro-bind` for a minimal read-only runtime, **`--tmpfs /` + `--remount-ro /`**
+  for a read-only root, one `--size N --tmpfs /scratch` budget (there is no
+  second unbounded `/tmp`; `HOME`/`TMPDIR` live inside scratch), `--proc`,
+  `--dev`, `--chdir` into scratch, `--uid`/`--gid` from the spec and
+  `--seccomp 3` (fd 3, documented launcher contract);
+- `mount_layout` is the shared expected layout and matches argv one-to-one;
+- cgroup, wall-clock timeout and privilege settings are emitted as explicit
+  `LauncherObligation` records; `executable_argv()` refuses to return argv until
+  every obligation is acknowledged;
 - environment is built from `SAFE_ENV` only; no host variable can be inherited;
 - exactly one writable bind exists — the broker unix socket;
 - payloads are argv sequences, never strings; a shell binary is refused;
 - `render_command()` is display-only; nothing in this package executes argv.
 
 `verify_environment` returns `ok=True` only when every observed fact matches and
-no evidence was missing. Missing evidence is `ATTESTATION_INCOMPLETE` and a
-non-ok report; `LiveAttestor` reports `ENVIRONMENT_UNVERIFIED` because in-band
+no evidence was missing. Each observation is strictly type-checked (a truthy
+integer is not a boolean namespace flag, an omitted field is not "safe"), and
+the checks cover: identity, namespaces, capabilities, `no_new_privs`, seccomp,
+the **complete normalised mount layout** (sources/targets, forbidden
+descendants, unexpected writable mounts, duplicate/missing targets, broker
+socket identity), the **kernel resource limits** the launcher must set, and
+network reachability including non-default routes. Missing evidence is
+`ATTESTATION_INCOMPLETE` and a non-ok report; `LiveAttestor` reports
+`ENVIRONMENT_UNVERIFIED` and can never produce `ok=True` because in-band
 self-report cannot prove a boundary.
 
 The mock runner blocks canary env reads, `/proc` and host path reads, writes
 outside scratch, host runtime socket connections, metadata access, DNS lookups,
-symlinks leaving scratch, git hook writes, pid/scratch/action budget overruns;
-it records events with all canary material redacted.
+symlinks leaving scratch, git hook writes, pid/scratch/action budget overruns,
+and any access to the protected canary token file (kept outside every
+worker-visible root). Events and `ActionOutcome` records are redacted with full
+and truncated-marker coverage; the raw action is not retained.
 
 ## What is actually verified vs BLOCKED
 
 Verified here (deterministic, offline, `tests/a04`):
 
-- specification validation (positive and per-invariant negative);
-- plan derivation and plan/spec correspondence;
-- attestation diffing (complete, each deviation, missing evidence);
-- live attestor refusal (`ENVIRONMENT_UNVERIFIED`);
-- canary generation, detection (with positive control) and redaction;
-- declarative sandbox denial for every attack class in the test matrix;
+- specification validation (positive and per-invariant negative, including
+  malformed fields and path conflicts);
+- plan derivation, full mount layout and launcher obligations;
+- attestation diffing (complete, each deviation, strict types, resource limits,
+  network routes, missing evidence);
+- live attestor refusal (`ENVIRONMENT_UNVERIFIED`, 8/8 reads);
+- canary generation, detection (with positive control), truncated-marker
+  detection and redaction;
+- declarative sandbox denial for every attack class in the test matrix,
+  including protected canary-file access;
 - mutation checks: breaking the detector, the broker checks, the attestor or the
-  plan makes the corresponding tests fail.
+  plan makes the corresponding tests fail; the R2 regression tests fail against
+  the R1 head.
 
 BLOCKED (not claimed, not simulatable here):
 

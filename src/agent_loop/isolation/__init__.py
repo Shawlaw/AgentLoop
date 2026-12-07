@@ -3,10 +3,12 @@
 The package is the *isolation* half of ADR-0001 D1:
 
 * :mod:`agent_loop.isolation.spec` - frozen, validated isolation policy;
-* :mod:`agent_loop.isolation.planner` - deterministic launcher plan derived
-  from that policy (descriptive, never executed here);
-* :mod:`agent_loop.isolation.attestor` - runtime environment attestation with a
-  fail-closed live attestor;
+* :mod:`agent_loop.isolation.planner` - deterministic launcher plan, exact mount
+  layout and explicit launcher obligations derived from that policy
+  (descriptive, never executed here);
+* :mod:`agent_loop.isolation.attestor` - runtime environment attestation
+  (identity, namespaces, capabilities, seccomp, full mount layout, kernel
+  resource limits, network reachability) with a fail-closed live attestor;
 * :mod:`agent_loop.isolation.canary` - synthetic canaries and leak scanning;
 * :mod:`agent_loop.isolation.mock_runner` - declarative negative-action runner.
 
@@ -20,6 +22,7 @@ from .attestor import (
     AttestationIncomplete,
     CapabilityState,
     EnvironmentAttestor,
+    ExpectedMount,
     Finding,
     HOST_SOCKET_PATHS,
     IsolationReport,
@@ -27,6 +30,7 @@ from .attestor import (
     MountInfo,
     NamespaceState,
     NetworkState,
+    ResourceState,
     SeccompState,
     UidState,
     verify_environment,
@@ -51,13 +55,19 @@ from .mock_runner import (
 )
 from .planner import (
     ENV_ALLOWLIST,
+    ExpectedMount as ExpectedMountPlan,
+    LauncherObligation,
     MINIMAL_READONLY_BINDS,
+    ROOT_PATH,
     SAFE_ENV,
+    SCRATCH_TMP_PATH,
     SECCOMP_FD,
     SHELL_BINARIES,
     WORKSPACE_PATH,
     WRAPPER_BIN,
     SandboxPlan,
+    expected_mount_layout,
+    launcher_obligations,
     plan_sandbox,
 )
 from .spec import (
@@ -90,6 +100,8 @@ __all__ = [
     "CgroupLimits",
     "ENV_ALLOWLIST",
     "EnvironmentAttestor",
+    "ExpectedMount",
+    "ExpectedMountPlan",
     "FORBIDDEN_PATHS_REQUIRED",
     "Finding",
     "HOST_SOCKET_PATHS",
@@ -99,6 +111,7 @@ __all__ = [
     "IsolationSpec",
     "KNOWN_CAPABILITIES",
     "KNOWN_NAMESPACES",
+    "LauncherObligation",
     "LiveAttestor",
     "MARKER_PREFIX",
     "MAX_ACTIONS_PER_RUN",
@@ -110,9 +123,12 @@ __all__ = [
     "REDACTION",
     "REQUIRED_CAPABILITIES_TO_DROP",
     "REQUIRED_NAMESPACES",
+    "ROOT_PATH",
+    "ResourceState",
     "RunnerEvent",
     "SAFE_ENV",
     "SCRATCH_PATH",
+    "SCRATCH_TMP_PATH",
     "SECCOMP_FD",
     "SHELL_BINARIES",
     "SandboxAction",
@@ -123,7 +139,9 @@ __all__ = [
     "Verdict",
     "WORKSPACE_PATH",
     "WRAPPER_BIN",
+    "expected_mount_layout",
     "find_faults",
+    "launcher_obligations",
     "plan_sandbox",
     "validate",
     "verify_environment",

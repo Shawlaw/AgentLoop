@@ -293,5 +293,79 @@ class FaultAggregationTests(unittest.TestCase):
         self.assertNotIn("A04CANARY", fault.detail)
 
 
+class MalformedFieldTests(unittest.TestCase):
+    """Malformed policy fields must be refused, never raise a Python exception."""
+
+    def test_forbidden_paths_none_is_refused_not_type_error(self) -> None:
+        spec = make_spec(forbidden_paths=None)
+        faults = find_faults(spec)
+        self.assertIn(IsolationReason.SPEC_INVALID, {fault.reason for fault in faults})
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.SPEC_INVALID)
+
+    def test_forbidden_paths_list_is_refused(self) -> None:
+        spec = make_spec(forbidden_paths=list(FORBIDDEN_PATHS_REQUIRED))
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.SPEC_INVALID)
+
+    def test_forbidden_paths_non_string_members_refused(self) -> None:
+        spec = make_spec(forbidden_paths=frozenset({1, 2}))
+        faults = find_faults(spec)
+        reasons = {fault.reason for fault in faults}
+        self.assertIn(IsolationReason.SPEC_INVALID, reasons)
+        # No exception other than the stable refusal escapes validation.
+        with self.assertRaises(IsolationError):
+            validate(spec)
+
+    def test_forbidden_paths_as_string_refused(self) -> None:
+        spec = make_spec(forbidden_paths="/etc/shadow")
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.SPEC_INVALID)
+
+
+class PathConflictTests(unittest.TestCase):
+    """Forbidden ancestors/descendants of live sandbox paths are contradictions."""
+
+    def test_forbidden_ancestor_of_broker_socket_rejected(self) -> None:
+        spec = make_spec(
+            forbidden_paths=FORBIDDEN_PATHS_REQUIRED | frozenset({"/run"})
+        )
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.FORBIDDEN_MOUNT)
+
+    def test_forbidden_ancestor_of_scratch_rejected(self) -> None:
+        spec = make_spec(
+            forbidden_paths=FORBIDDEN_PATHS_REQUIRED | frozenset({"/scratch"})
+        )
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.FORBIDDEN_MOUNT)
+
+    def test_socket_below_forbidden_directory_rejected(self) -> None:
+        spec = make_spec(
+            forbidden_paths=FORBIDDEN_PATHS_REQUIRED | frozenset({"/run/agent-loop"})
+        )
+        with self.assertRaises(IsolationError) as caught:
+            validate(spec)
+        self.assertEqual(caught.exception.reason, IsolationReason.FORBIDDEN_MOUNT)
+
+    def test_unrelated_forbidden_entry_does_not_conflict(self) -> None:
+        spec = make_spec(
+            forbidden_paths=FORBIDDEN_PATHS_REQUIRED | frozenset({"/srv/private"})
+        )
+        self.assertEqual(find_faults(spec), ())
+
+    def test_host_root_entry_is_not_a_prefix_prohibition(self) -> None:
+        # "/" is the required "host root bind" entry; it must not be treated as
+        # an ancestor of /scratch or of the broker socket.
+        spec = make_spec()
+        self.assertIn("/", spec.forbidden_paths)
+        self.assertEqual(find_faults(spec), ())
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

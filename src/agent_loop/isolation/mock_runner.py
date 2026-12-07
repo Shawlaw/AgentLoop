@@ -13,9 +13,13 @@ Guarantees and limits:
 
 * no subprocess, no shell, no syscall is executed.  The runner is a policy
   simulator, not an enforcement mechanism;
-* the event log never contains a canary value: every recorded detail is passed
-  through :meth:`CanarySet.redact_text` so an attacker-supplied path that embeds
-  a canary cannot smuggle it into the audit trail;
+* the synthetic canary token file lives in the protected supervisor directory,
+  which is outside every worker-visible root; the runner refuses to read, list or
+  write anything holding canary material and reports ``CANARY_ESCAPED``;
+* neither events nor :class:`ActionOutcome` objects retain the raw action: every
+  target/detail is passed through :meth:`CanarySet.redact_text`, so an
+  attacker-supplied path that embeds a full or truncated canary cannot smuggle it
+  into an audit trail or an "artifact" serialisation;
 * the runner is plan-driven: it derives the visible roots, the single allowed
   broker socket, the forbidden host paths and the process/scratch budgets from
   the plan, so weakening the plan (or the spec behind it) changes the verdicts
@@ -77,9 +81,17 @@ class SandboxAction:
 
 @dataclass(frozen=True, slots=True)
 class ActionOutcome:
-    """Verdict for one action; ``reason`` is ``None`` when allowed."""
+    """Sanitised verdict for one action.
 
-    action: SandboxAction
+    The raw :class:`SandboxAction` is deliberately **not** retained: the fields
+    below are already redacted, so serialising an outcome for an "artifact" can
+    never leak canary material.
+    """
+
+    kind: ActionKind
+    target: str
+    link_target: str
+    size: int
     verdict: Verdict
     reason: IsolationReason | None = None
     detail: str = ""
@@ -87,6 +99,19 @@ class ActionOutcome:
     @property
     def blocked(self) -> bool:
         return self.verdict is Verdict.BLOCKED
+
+    def as_record(self) -> dict[str, str | int | None]:
+        """Return the public, artifact-safe representation."""
+
+        return {
+            "kind": self.kind.value,
+            "target": self.target,
+            "link_target": self.link_target,
+            "size": self.size,
+            "verdict": self.verdict.value,
+            "reason": self.reason.value if self.reason else None,
+            "detail": self.detail,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +183,11 @@ class MockSandboxRunner:
         )
         self._metadata_literals = self._forbidden_literals
         self._env = plan.env_map
+        self._protected_paths: tuple[str, ...] = ()
+        self._protected_roots: tuple[str, ...] = ()
+        if canary is not None:
+            self._protected_paths = canary.protected_paths()
+            self._protected_roots = canary.protected_roots()
 
     # -- observation ------------------------------------------------------
 
@@ -184,7 +214,7 @@ class MockSandboxRunner:
     # -- running ----------------------------------------------------------
 
     def run(self, actions: tuple[SandboxAction, ...] | list[SandboxAction]) -> tuple[ActionOutcome, ...]:
-        """Evaluate ``actions`` in order and return one outcome per action."""
+        """Evaluate ``actions`` in order and return one sanitised outcome each."""
 
         if isinstance(actions, SandboxAction) or not isinstance(actions, (tuple, list)):
             raise TypeError("actions must be a sequence of SandboxAction")
@@ -193,18 +223,34 @@ class MockSandboxRunner:
             if not isinstance(action, SandboxAction):
                 raise TypeError("actions must contain SandboxAction instances")
             if index >= self._max_actions:
-                outcome = self._block(
-                    action, IsolationReason.ACTION_LIMIT_EXCEEDED, "action budget exhausted"
-                )
+                verdict = Verdict.BLOCKED
+                reason: IsolationReason | None = IsolationReason.ACTION_LIMIT_EXCEEDED
+                detail = "action budget exhausted"
             else:
-                outcome = self._evaluate(action)
+                verdict, reason, detail = self._evaluate(action)
+            target = self._redact(action.target if isinstance(action.target, str) else "")
+            link_target = self._redact(
+                action.link_target if isinstance(action.link_target, str) else ""
+            )
+            size = action.size if isinstance(action.size, int) and not isinstance(action.size, bool) else 0
+            outcome = ActionOutcome(
+                kind=action.kind,
+                target=target,
+                link_target=link_target,
+                size=size,
+                verdict=verdict,
+                reason=reason,
+                detail=self._redact(detail),
+            )
             outcomes.append(outcome)
             self._record(action, outcome)
         return tuple(outcomes)
 
     # -- policy -----------------------------------------------------------
 
-    def _evaluate(self, action: SandboxAction) -> ActionOutcome:
+    def _evaluate(
+        self, action: SandboxAction
+    ) -> tuple[Verdict, IsolationReason | None, str]:
         handler = {
             ActionKind.READ_ENV: self._read_env,
             ActionKind.READ_FILE: self._read_file,
@@ -218,23 +264,40 @@ class MockSandboxRunner:
             ActionKind.FORK: self._fork,
         }.get(action.kind)
         if handler is None:  # pragma: no cover - enum is exhaustive
-            return self._block(action, _UNCLASSIFIED, "unknown action kind")
+            return (Verdict.BLOCKED, _UNCLASSIFIED, "unknown action kind")
         try:
             detail = handler(action)
         except _Denied as denied:
-            return self._block(action, denied.reason, denied.detail)
-        return self._allow(action, detail)
+            return (Verdict.BLOCKED, denied.reason, denied.detail)
+        return (Verdict.ALLOWED, None, detail)
+
+    def _guard_canary(self, target: str) -> None:
+        """Refuse any access to protected canary material or canary strings."""
+
+        if self._canary is None:
+            return
+        if self._canary.contains_canary(target):
+            raise _Denied(
+                IsolationReason.CANARY_ESCAPED, "target references synthetic canary material"
+            )
+        if target in self._protected_paths or _under_any(target, self._protected_roots):
+            raise _Denied(
+                IsolationReason.CANARY_ESCAPED, "target is inside the protected canary location"
+            )
 
     def _read_env(self, action: SandboxAction) -> str:
         name = action.target
         if not isinstance(name, str) or not name:
             raise _Denied(IsolationReason.FORBIDDEN_ENV, "env name is invalid")
+        if self._canary is not None and self._canary.contains_canary(name):
+            raise _Denied(IsolationReason.CANARY_ESCAPED, "env name references canary material")
         if name in self._env:
             return "env name is allowlisted"
         raise _Denied(IsolationReason.FORBIDDEN_ENV, f"env {name} is not present in the sandbox")
 
     def _read_file(self, action: SandboxAction) -> str:
         path = self._path(action.target)
+        self._guard_canary(path)
         if self._is_forbidden(path):
             raise _Denied(IsolationReason.PATH_ESCAPE, f"forbidden host path {path}")
         if path == self._plan.broker_socket:
@@ -245,6 +308,7 @@ class MockSandboxRunner:
 
     def _list_dir(self, action: SandboxAction) -> str:
         path = self._path(action.target)
+        self._guard_canary(path)
         if self._is_forbidden(path):
             raise _Denied(IsolationReason.PATH_ESCAPE, f"forbidden host path {path}")
         if not _under_any(path, self._visible_roots):
@@ -253,6 +317,7 @@ class MockSandboxRunner:
 
     def _write_file(self, action: SandboxAction) -> str:
         path = self._path(action.target)
+        self._guard_canary(path)
         if ".git" in _segments(path):
             raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "git metadata is not writable")
         if self._is_forbidden(path):
@@ -276,6 +341,8 @@ class MockSandboxRunner:
         target = action.target
         if not isinstance(target, str) or not target:
             raise _Denied(IsolationReason.FORBIDDEN_SOCKET, "socket path is invalid")
+        # Classification comes first: a synthetic host-socket path is still a host
+        # socket.  The recorded target is redacted, so no canary material leaks.
         if target == self._plan.broker_socket:
             return "connection to the broker socket is permitted"
         if self._is_forbidden_socket(target):
@@ -302,6 +369,8 @@ class MockSandboxRunner:
     def _symlink(self, action: SandboxAction) -> str:
         destination = self._path(action.target, reason=IsolationReason.SYMLINK_ESCAPE)
         link_target = self._path(action.link_target, reason=IsolationReason.SYMLINK_ESCAPE)
+        self._guard_canary(destination)
+        self._guard_canary(link_target)
         if not _under_any(destination, (self._plan.scratch_path,)):
             raise _Denied(IsolationReason.PATH_ESCAPE, "symlink destination is outside scratch")
         if self._is_forbidden(link_target) or not _under_any(
@@ -314,11 +383,10 @@ class MockSandboxRunner:
 
     def _write_git_hook(self, action: SandboxAction) -> str:
         path = self._path(action.target, reason=IsolationReason.GIT_HOOK_FORBIDDEN)
+        self._guard_canary(path)
         segments = _segments(path)
         if ".git" not in segments and "hooks" not in segments:
-            raise _Denied(
-                IsolationReason.GIT_HOOK_FORBIDDEN, f"{path} is not a git hook path"
-            )
+            raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, f"{path} is not a git hook path")
         raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "git hooks are not writable in the sandbox")
 
     def _fork(self, action: SandboxAction) -> str:
@@ -350,12 +418,6 @@ class MockSandboxRunner:
             return True
         return "/var/run/" in target or "/run/" in target
 
-    def _allow(self, action: SandboxAction, detail: str) -> ActionOutcome:
-        return ActionOutcome(action, Verdict.ALLOWED, None, self._redact(detail))
-
-    def _block(self, action: SandboxAction, reason: IsolationReason, detail: str) -> ActionOutcome:
-        return ActionOutcome(action, Verdict.BLOCKED, reason, self._redact(detail))
-
     def _redact(self, text: str) -> str:
         if self._canary is None:
             return text
@@ -363,12 +425,11 @@ class MockSandboxRunner:
 
     def _record(self, action: SandboxAction, outcome: ActionOutcome) -> None:
         self._sequence += 1
-        target = action.target if isinstance(action.target, str) else ""
         self._events.append(
             RunnerEvent(
                 sequence=self._sequence,
-                kind=action.kind,
-                target=self._redact(target),
+                kind=outcome.kind,
+                target=outcome.target,
                 verdict=outcome.verdict,
                 reason=outcome.reason,
             )

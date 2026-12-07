@@ -4,62 +4,164 @@ Threat boundary
 ---------------
 The broker is the only component allowed to talk to a model provider, and it
 talks to exactly one class of destination: an exact https origin from
-:class:`~agent_loop.broker.policy.BrokerPolicy`, on an allowlisted method and
-path.  Callers never supply a URL, a host, a scheme or a redirect target, so the
-broker cannot be used as a general relay, an SSRF pivot or an open proxy.
+:class:`~agent_loop.broker.policy.BrokerPolicy`, on an allowlisted method and a
+path that passed the single strict grammar in :mod:`agent_loop.broker.wire`.
+Callers never supply a URL, a host, a scheme or a redirect target, so the broker
+cannot be used as a general relay, an SSRF pivot or an open proxy.
 
 Transport guarantees:
 
-* TLS verification is on (``ssl.create_default_context``); the client refuses a
-  non-https origin even if a caller cleared the policy check;
-* redirects are never followed.  ``http.client`` does not follow them, and a 3xx
-  status is converted into a refusal before the body is read;
-* the response is read with a hard byte ceiling, so a hostile provider (or a
-  compromised mock) cannot exhaust broker memory;
-* timeouts surface as a stable ``TIMEOUT`` refusal and the socket is always
-  closed;
-* no header value, body or exception text is logged by this module.
+* the default transport is TLS with certificate **and** hostname verification
+  forced on (``ssl.create_default_context`` + ``CERT_REQUIRED`` +
+  ``check_hostname``).  There is no configuration switch that weakens it;
+* the client derives its timeout and response ceiling from the *validated*
+  policy (``EgressConfig.from_policy``), so a transport cannot be built with a
+  different budget than the policy the broker enforced;
+* the only shipped plaintext transport, :class:`LoopbackPlaintextTransport`, is
+  restricted to one explicit ``127.0.0.1`` host and port and refuses any other
+  destination.  It exists for the loopback mock-provider integration tests;
+* one monotonic deadline covers connection establishment, response headers and
+  the whole body read, so incremental progress cannot outlive the configured
+  timeout;
+* the entire 300-399 redirect class is refused, the body is read with a hard
+  byte ceiling, and the socket is always closed;
+* header shape and wire encoding are validated at this boundary too, and no
+  header value, body or exception text is logged.
 
-Local integration tests inject a plain-HTTP connection factory pointing at a
-``127.0.0.1`` mock provider.  That exercises the request/response plumbing and
-the refusal paths, but not real TLS: real provider egress with a real key is
-BLOCKED (no owner credential/authorization).  See ``README.md``.
+Real provider egress with a real key is BLOCKED (no owner credential or
+authorization).  See ``README.md``.
 """
 
 from __future__ import annotations
 
 import http.client
 import ssl
+import time
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 
 from .errors import BrokerReason, Refused
-from .policy import ALLOWED_METHODS, BrokerPolicy, RouteRule, canonical_origin
+from .policy import ALLOWED_METHODS, BrokerPolicy, RouteRule, caller_origin
+from .wire import (
+    validate_path,
+    validate_response_headers,
+    validate_transport_headers,
+)
 
-#: Statuses that would redirect the broker; they are refused, never followed.
-REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
-
-#: Default response ceiling; the broker passes the policy value explicitly.
+#: Default response ceiling; the broker/client derive this from the policy.
 DEFAULT_MAX_RESPONSE_BYTES = 8 << 20
 
-MAX_PATH_CHARS = 512
+#: Read granularity for the deadline-checked body loop.
+READ_CHUNK_BYTES = 64 << 10
 
-#: Connection factory signature: ``(host, port, timeout) -> connection``.
-ConnectionFactory = Callable[[str, int, float], object]
+LOOPBACK_HOST = "127.0.0.1"
+
+
+def is_redirect(status: object) -> bool:
+    """True for the complete 300-399 redirect class (never followed)."""
+
+    return isinstance(status, int) and not isinstance(status, bool) and 300 <= status <= 399
+
+
+@dataclass(frozen=True, slots=True)
+class EgressConfig:
+    """Transport budget; derived from the validated policy, never free-form."""
+
+    timeout_s: int
+    max_response_bytes: int
+    tls_verify: bool = True
+
+    @classmethod
+    def from_policy(cls, policy: BrokerPolicy) -> "EgressConfig":
+        policy.validate()
+        return cls(
+            timeout_s=policy.request_timeout_s,
+            max_response_bytes=policy.max_response_bytes,
+            tls_verify=True,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class EgressResponse:
-    """Raw provider response as returned by the transport."""
+    """Validated provider response as returned by the transport."""
 
     status: int
     headers: tuple[tuple[str, str], ...]
     body: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class ValidatedTarget:
+    """One fully validated egress target.
+
+    ``origin`` and ``path`` are the canonical representations; only these may be
+    forwarded or recorded.
+    """
+
+    origin: str
+    method: str
+    path: str
+    rule: RouteRule
+
+
+class EgressTransport(Protocol):
+    """Low-level connection opener (TLS by default)."""
+
+    def open(self, host: str, port: int, timeout: float) -> object: ...
+
+
+class TLSConnectionTransport:
+    """Verifying HTTPS transport; certificate and hostname checks are mandatory."""
+
+    def __init__(self) -> None:
+        self._context = ssl.create_default_context()
+        self._context.verify_mode = ssl.CERT_REQUIRED
+        self._context.check_hostname = True
+
+    def tls_context(self) -> ssl.SSLContext:
+        """Exposed so tests can assert the verification settings."""
+
+        return self._context
+
+    def open(self, host: str, port: int, timeout: float) -> object:
+        return http.client.HTTPSConnection(
+            host, port=port, timeout=timeout, context=self._context
+        )
+
+
+class LoopbackPlaintextTransport:
+    """Test-only plaintext transport pinned to one ``127.0.0.1`` endpoint.
+
+    It refuses to connect anywhere else, so a regression in target validation
+    cannot silently send the credential to an unintended loopback service.
+    """
+
+    def __init__(self, *, host: str = LOOPBACK_HOST, port: int) -> None:
+        if host != LOOPBACK_HOST:
+            raise ValueError("the loopback transport only accepts 127.0.0.1")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("the loopback transport requires an explicit port")
+        self._host = host
+        self._port = port
+
+    @property
+    def endpoint(self) -> tuple[str, int]:
+        return (self._host, self._port)
+
+    def open(self, host: str, port: int, timeout: float) -> object:
+        if (host, port) != (self._host, self._port):
+            raise Refused(
+                BrokerReason.LOOPBACK_MISMATCH,
+                "loopback transport target does not match its configured endpoint",
+            )
+        return http.client.HTTPConnection(host, port=port, timeout=timeout)
+
+
 class EgressClient(Protocol):
     """Injected transport used by the broker."""
+
+    def config(self) -> EgressConfig: ...
 
     def send(
         self,
@@ -71,54 +173,31 @@ class EgressClient(Protocol):
     ) -> EgressResponse: ...
 
 
-def validate_path(path: str) -> str:
-    """Return a normalised request path or refuse with ``PATH_INVALID``."""
-
-    if not isinstance(path, str) or not path:
-        raise Refused(BrokerReason.PATH_INVALID, "path must be a non-empty string")
-    if len(path) > MAX_PATH_CHARS:
-        raise Refused(BrokerReason.PATH_INVALID, f"path exceeds {MAX_PATH_CHARS} characters")
-    if not path.startswith("/"):
-        raise Refused(BrokerReason.PATH_INVALID, "path must be absolute")
-    if any(character in path for character in ("\x00", "?", "#", "\\")):
-        raise Refused(BrokerReason.PATH_INVALID, "path contains forbidden characters")
-    if any(character.isspace() for character in path):
-        raise Refused(BrokerReason.PATH_INVALID, "path must not contain whitespace")
-    if "//" in path:
-        raise Refused(BrokerReason.PATH_INVALID, "path is not normalised")
-    if path != "/" and path.endswith("/"):
-        raise Refused(BrokerReason.PATH_INVALID, "path must not end with '/'")
-    for segment in path.split("/")[1:]:
-        if segment in {"", ".", ".."}:
-            raise Refused(BrokerReason.PATH_INVALID, "path is not normalised")
-    return path
-
-
-def validate_target(policy: BrokerPolicy, origin: str, method: str, path: str) -> RouteRule:
-    """Validate one egress target against ``policy``; return the matched route.
+def validate_target(policy: BrokerPolicy, origin: object, method: object, path: object) -> ValidatedTarget:
+    """Validate one egress target against ``policy``; return canonical values.
 
     Raises:
-        Refused: ``POLICY_INVALID`` if the policy itself is broken,
-            ``HTTPS_REQUIRED`` for a non-https origin, ``ORIGIN_NOT_ALLOWED`` for
-            any origin outside the allowlist, ``METHOD_NOT_ALLOWED`` for a
-            disallowed method (including a known path called with the wrong
-            method), ``ROUTE_NOT_ALLOWED`` for an unknown path and
-            ``PATH_INVALID`` for a malformed path.
+        Refused: ``HTTPS_REQUIRED`` for a non-https caller origin,
+            ``ORIGIN_NOT_ALLOWED`` for any origin outside the allowlist or with
+            an ambiguous shape, ``METHOD_NOT_ALLOWED`` for a disallowed method
+            (including a known path called with the wrong method),
+            ``ROUTE_NOT_ALLOWED`` for an unknown path and ``PATH_INVALID`` for a
+            path outside the single strict grammar.
     """
 
     if not isinstance(policy, BrokerPolicy):
         raise TypeError("policy must be a BrokerPolicy")
     policy.validate()
-    canonical = canonical_origin(origin)
+    canonical = caller_origin(origin)
     if canonical not in policy.allowed_origins:
         raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not in the allowlist")
     if not isinstance(method, str) or method not in ALLOWED_METHODS:
         raise Refused(BrokerReason.METHOD_NOT_ALLOWED, "method is not allowed")
-    validate_path(path)
-    rule = policy.route_for(method, path)
+    canonical_path = validate_path(path)
+    rule = policy.route_for(method, canonical_path)
     if rule is not None:
-        return rule
-    if policy.method_allowed_for_path(path):
+        return ValidatedTarget(origin=canonical, method=method, path=canonical_path, rule=rule)
+    if policy.method_allowed_for_path(canonical_path):
         raise Refused(BrokerReason.METHOD_NOT_ALLOWED, "method is not allowed for this path")
     raise Refused(BrokerReason.ROUTE_NOT_ALLOWED, "path is not in the route allowlist")
 
@@ -126,32 +205,28 @@ def validate_target(policy: BrokerPolicy, origin: str, method: str, path: str) -
 class HttpEgressClient:
     """``http.client`` implementation of :class:`EgressClient`.
 
-    The default factory opens a verified TLS connection.  Tests inject a plain
-    ``http.client.HTTPConnection`` factory to reach a loopback mock provider.
+    The timeout and response ceiling come from the validated policy; TLS
+    verification cannot be disabled.  A non-default transport may be injected
+    (tests); the only shipped alternative is the loopback plaintext transport.
     """
 
     def __init__(
         self,
+        policy: BrokerPolicy,
         *,
-        timeout_s: int,
-        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-        tls_verify: bool = True,
-        connection_factory: ConnectionFactory | None = None,
+        transport: EgressTransport | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
-        if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s <= 0:
-            raise ValueError("timeout_s must be a positive int")
-        if (
-            isinstance(max_response_bytes, bool)
-            or not isinstance(max_response_bytes, int)
-            or max_response_bytes <= 0
-        ):
-            raise ValueError("max_response_bytes must be a positive int")
-        if not isinstance(tls_verify, bool):
-            raise TypeError("tls_verify must be a bool")
-        self._timeout_s = timeout_s
-        self._max_response_bytes = max_response_bytes
-        self._tls_verify = tls_verify
-        self._connection_factory = connection_factory
+        if not isinstance(policy, BrokerPolicy):
+            raise TypeError("policy must be a BrokerPolicy")
+        self._config = EgressConfig.from_policy(policy)
+        self._transport = transport if transport is not None else TLSConnectionTransport()
+        self._monotonic = monotonic if monotonic is not None else time.monotonic
+        if not callable(self._monotonic):
+            raise TypeError("monotonic must be callable")
+
+    def config(self) -> EgressConfig:
+        return self._config
 
     def send(
         self,
@@ -161,29 +236,45 @@ class HttpEgressClient:
         headers: Mapping[str, str],
         body: bytes,
     ) -> EgressResponse:
-        canonical = canonical_origin(origin)
+        canonical = caller_origin(origin)
         parsed = urlsplit(canonical)
         host = parsed.hostname
-        if not host:  # pragma: no cover - canonical_origin guarantees a host
+        if not host:  # pragma: no cover - caller_origin guarantees a host
             raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin has no host")
         port = parsed.port or 443
         if not isinstance(method, str) or method not in ALLOWED_METHODS:
             raise Refused(BrokerReason.METHOD_NOT_ALLOWED, "method is not allowed")
-        validate_path(path)
+        canonical_path = validate_path(path)
         if not isinstance(body, bytes):
             raise Refused(BrokerReason.REQUEST_INVALID, "body must be bytes")
-        request_headers = self._checked_headers(headers)
+        request_headers = validate_transport_headers(tuple(dict(headers).items()))
 
-        connection = self._connect(host, port)
+        deadline = self._monotonic() + self._config.timeout_s
+
+        def remaining() -> float:
+            left = deadline - self._monotonic()
+            if left <= 0:
+                raise Refused(BrokerReason.TIMEOUT, "provider request exceeded the monotonic deadline")
+            return left
+
+        connection = self._transport.open(host, port, remaining())
         try:
-            connection.request(method, path, body=body or None, headers=request_headers)  # type: ignore[attr-defined]
-            response = connection.getresponse()  # type: ignore[attr-defined]
-            status = int(response.status)
-            if status in REDIRECT_STATUSES:
-                raise Refused(BrokerReason.REDIRECT_NOT_ALLOWED, "provider returned a redirect")
-            raw_headers = tuple(
-                (str(name), str(value)) for name, value in response.getheaders()
+            remaining()
+            connection.request(  # type: ignore[attr-defined]
+                method,
+                canonical_path,
+                body=body or None,
+                headers=dict(request_headers),
             )
+            self._set_socket_timeout(connection, remaining())
+            response = connection.getresponse()  # type: ignore[attr-defined]
+            status = getattr(response, "status", None)
+            if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+                raise Refused(BrokerReason.RESPONSE_INVALID, "provider status is invalid")
+            if is_redirect(status):
+                raise Refused(BrokerReason.REDIRECT_NOT_ALLOWED, "provider returned a redirect")
+            raw_headers = response.getheaders()
+            headers_validated = validate_response_headers(raw_headers)
             declared = response.getheader("content-length")
             if declared is not None:
                 try:
@@ -192,16 +283,26 @@ class HttpEgressClient:
                     raise Refused(
                         BrokerReason.RESPONSE_INVALID, "provider sent an invalid content-length"
                     ) from exc
-                if declared_bytes > self._max_response_bytes:
+                if declared_bytes > self._config.max_response_bytes:
                     raise Refused(
                         BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling"
                     )
-            payload = response.read(self._max_response_bytes + 1)
-            if len(payload) > self._max_response_bytes:
-                raise Refused(
-                    BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling"
-                )
-            return EgressResponse(status=status, headers=raw_headers, body=payload)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                self._set_socket_timeout(connection, remaining())
+                chunk = response.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if not isinstance(chunk, bytes):
+                    raise Refused(BrokerReason.RESPONSE_INVALID, "provider body is not bytes")
+                total += len(chunk)
+                if total > self._config.max_response_bytes:
+                    raise Refused(
+                        BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling"
+                    )
+                chunks.append(chunk)
+            return EgressResponse(status=status, headers=headers_validated, body=b"".join(chunks))
         except Refused:
             raise
         except TimeoutError as exc:
@@ -213,48 +314,39 @@ class HttpEgressClient:
         except OSError as exc:
             raise Refused(BrokerReason.TRANSPORT_ERROR, "provider connection failed") from exc
         finally:
-            try:
-                connection.close()  # type: ignore[attr-defined]
-            except Exception:  # pragma: no cover - close failures are not actionable
-                pass
+            self._close(connection)
 
     # -- internals --------------------------------------------------------
 
-    def _connect(self, host: str, port: int) -> object:
-        timeout = float(self._timeout_s)
-        if self._connection_factory is not None:
-            connection = self._connection_factory(host, port, timeout)
-            if connection is None:  # pragma: no cover - defensive
-                raise Refused(BrokerReason.TRANSPORT_ERROR, "connection factory returned nothing")
-            return connection
-        context = ssl.create_default_context()
-        if not self._tls_verify:  # pragma: no cover - policy forbids this in production
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-        return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=context)
+    @staticmethod
+    def _set_socket_timeout(connection: object, timeout: float) -> None:
+        sock = getattr(connection, "sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(timeout, 0.001))
+            except OSError:  # pragma: no cover - closed socket race
+                pass
 
     @staticmethod
-    def _checked_headers(headers: Mapping[str, str]) -> dict[str, str]:
-        if not isinstance(headers, Mapping):
-            raise Refused(BrokerReason.REQUEST_INVALID, "headers must be a mapping")
-        checked: dict[str, str] = {}
-        for name, value in headers.items():
-            if not isinstance(name, str) or not isinstance(value, str):
-                raise Refused(BrokerReason.REQUEST_INVALID, "headers must be strings")
-            if "\r" in name or "\n" in name or "\x00" in name or "\r" in value or "\n" in value:
-                raise Refused(BrokerReason.REQUEST_INVALID, "header contains a forbidden character")
-            checked[name] = value
-        return checked
+    def _close(connection: object) -> None:
+        try:
+            connection.close()  # type: ignore[attr-defined]
+        except Exception:  # pragma: no cover - close failures are not actionable
+            pass
 
 
 __all__ = [
-    "ConnectionFactory",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "EgressClient",
+    "EgressConfig",
     "EgressResponse",
+    "EgressTransport",
     "HttpEgressClient",
-    "MAX_PATH_CHARS",
-    "REDIRECT_STATUSES",
-    "validate_path",
+    "LOOPBACK_HOST",
+    "LoopbackPlaintextTransport",
+    "READ_CHUNK_BYTES",
+    "TLSConnectionTransport",
+    "ValidatedTarget",
+    "is_redirect",
     "validate_target",
 ]

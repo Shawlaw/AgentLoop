@@ -10,6 +10,7 @@ from agent_loop.broker import (
     BrokerReason,
     Refused,
     RouteRule,
+    caller_origin,
     canonical_origin,
 )
 from tests.a04.support import make_policy
@@ -146,6 +147,79 @@ class RouteTests(unittest.TestCase):
         rule = RouteRule("GET", "/v1/models/*")
         self.assertTrue(rule.matches("GET", "/v1/models/a04"))
         self.assertFalse(rule.matches("GET", "/v1/models/a/b"))
+
+
+class RouteGrammarTests(unittest.TestCase):
+    """Route patterns share the single strict path grammar."""
+
+    def test_encoded_separator_in_route_rejected(self) -> None:
+        for pattern in ("/v1/chat%2Fcompletions", "/v1/..%2fsecrets", "/v1/%2e%2e/x"):
+            with self.subTest(pattern=pattern):
+                policy = make_policy(allowed_routes=(RouteRule("POST", pattern),))
+                self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_dot_segment_in_route_rejected(self) -> None:
+        policy = make_policy(allowed_routes=(RouteRule("POST", "/v1/../secrets"),))
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_non_ascii_route_rejected(self) -> None:
+        policy = make_policy(allowed_routes=(RouteRule("POST", "/v1/селёдка"),))
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+    def test_trailing_slash_route_rejected(self) -> None:
+        policy = make_policy(allowed_routes=(RouteRule("POST", "/v1/chat/"),))
+        self.assertEqual(_reason(policy.validate), BrokerReason.POLICY_INVALID)
+
+
+class CallerOriginTests(unittest.TestCase):
+    """Caller origins fail with caller-facing reasons, never POLICY_INVALID."""
+
+    def test_valid_https_origin_passes(self) -> None:
+        self.assertEqual(caller_origin("https://provider.invalid"), "https://provider.invalid")
+        self.assertEqual(
+            caller_origin("https://provider.invalid:8443"), "https://provider.invalid:8443"
+        )
+
+    def test_http_origin_rejected_as_caller_violation(self) -> None:
+        self.assertEqual(
+            _reason(caller_origin, "http://provider.invalid"), BrokerReason.HTTPS_REQUIRED
+        )
+
+    def test_wildcard_origin_is_not_policy_invalid(self) -> None:
+        self.assertEqual(
+            _reason(caller_origin, "https://*.provider.invalid"),
+            BrokerReason.ORIGIN_NOT_ALLOWED,
+        )
+
+    def test_origin_with_path_is_a_caller_violation(self) -> None:
+        self.assertEqual(
+            _reason(caller_origin, "https://provider.invalid/v1"),
+            BrokerReason.ORIGIN_NOT_ALLOWED,
+        )
+
+    def test_non_canonical_origin_is_a_caller_violation(self) -> None:
+        self.assertEqual(
+            _reason(caller_origin, "https://Provider.Invalid"),
+            BrokerReason.ORIGIN_NOT_ALLOWED,
+        )
+
+    def test_origin_never_raises_policy_invalid(self) -> None:
+        userinfo_origin = "https://user:" + "credential" + "@provider.invalid"
+        for origin in (
+            "",
+            "not-a-url",
+            "ftp://provider.invalid",
+            userinfo_origin,
+            "https://[::1]:8443",
+            "https://provider.invalid?x=1",
+        ):
+            with self.subTest(origin=origin):
+                reason = _reason(caller_origin, origin)
+                self.assertNotEqual(reason, BrokerReason.POLICY_INVALID)
+                self.assertIn(
+                    reason,
+                    {BrokerReason.ORIGIN_NOT_ALLOWED, BrokerReason.HTTPS_REQUIRED},
+                )
 
 
 class LimitTests(unittest.TestCase):
