@@ -674,7 +674,9 @@ def raw_http_exchange(
         while True:
             try:
                 data = connection.recv(65536)
-            except TimeoutError:
+            except (TimeoutError, ConnectionError, OSError):
+                # A refused request may be answered with a reset (for example
+                # when the server aborts before a response is emitted).
                 break
             if not data:
                 break

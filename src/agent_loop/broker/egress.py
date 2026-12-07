@@ -19,20 +19,31 @@ Transport guarantees:
 * production TLS is explicit: :class:`TransportAttestation` reports
   ``mode="tls"`` with internal context ownership and verification, and the
   broker refuses construction unless it receives that attestation (or an
-  explicitly opted-in mock attestation).  The TLS context is created and owned
-  internally - there is no factory parameter that could retain an alias - and
-  verification is re-asserted immediately before each connect;
+  explicitly opted-in mock attestation).  The client context is created without
+  ``ssl.create_default_context`` (which honours ``SSLKEYLOGFILE`` and would write
+  TLS session keys while certificate checks still pass); key logging is forced
+  off at construction and rejected again at every open;
+* cancellation is **per send**: the client gives each transport call its own
+  :class:`_Cancellation`, so overlapping requests never share ownership.  A
+  timed-out phase cancels only that request's registered connection; a value
+  published after cancellation is disposed by the worker instead of being used;
 * one absolute monotonic deadline is enforced *inside* each blocking phase:
   connection establishment (including DNS and TLS handshake), the request write
-  and response-header parsing run under a deadline watchdog that closes the
-  owned socket, while body reads use single-read buffers with a per-read socket
-  timeout derived from the same absolute deadline.  The deadline is checked again
-  after the final (empty) read;
+  and response-header parsing run under a deadline watchdog that cancels the
+  owned connection, while body reads (counted and chunked alike) use
+  ``read1`` with a per-read socket timeout derived from the same deadline and a
+  check between every underlying read.  The deadline is checked again after the
+  final (empty) read;
 * provider framing is classified exactly once (:class:`ResponseFraming`) and the
   body reader consumes that classification: content-length bodies are counted and
-  compared byte-for-byte, chunked bodies are parsed by this module (complete
-  chunk terminators and trailer blank line required), so the parser that decides
-  framing and the parser that reads the body cannot disagree;
+  compared byte-for-byte, chunked bodies are parsed by this module with strict
+  chunk-size, chunk-data and trailer grammar (no delegating to the stdlib trailer
+  reader, no unsupported extensions, no forbidden trailer fields);
+* provider header parser defects are rejected before framing classification, so
+  a malformed header cannot hide later framing fields from the singleton and
+  conflict checks;
+* refusals are sanitised: parser/transport failures are mapped to stable reasons
+  without keeping raw provider text in the exception chain;
 * the whole 300-399 redirect class is refused, bodies respect the byte ceiling,
   the connection and its socket are always closed.
 
@@ -45,6 +56,7 @@ from __future__ import annotations
 import http.client
 import socket
 import ssl
+import string
 import threading
 import time
 from dataclasses import dataclass
@@ -54,6 +66,7 @@ from urllib.parse import urlsplit
 from .errors import BrokerReason, Refused
 from .policy import ALLOWED_METHODS, BrokerPolicy, RouteRule, caller_origin
 from .wire import (
+    TRANSPORT_OWNED_HEADERS,
     ResponseFraming,
     reject_transport_owned_headers,
     validate_path,
@@ -74,7 +87,16 @@ MAX_TRAILER_LINE_BYTES = 1024
 MAX_TRAILER_LINES = 16
 MAX_TRAILER_BYTES = 8192
 
+#: Trailer fields that would change framing, routing or credentials.
+FORBIDDEN_TRAILER_HEADERS: frozenset[str] = TRANSPORT_OWNED_HEADERS | frozenset(
+    {"content-encoding", "content-type", "expect", "trailer"}
+)
+
 LOOPBACK_HOST = "127.0.0.1"
+
+_TOKEN = frozenset(string.ascii_lowercase + string.digits + "!#$%&'*+-.^_`|~")
+_TOKEN_BYTES = frozenset(ord(character) for character in _TOKEN)
+_PRINTABLE = frozenset(chr(code) for code in range(0x20, 0x7F))
 
 
 def is_redirect(status: object) -> bool:
@@ -103,13 +125,7 @@ class EgressConfig:
 
 @dataclass(frozen=True, slots=True)
 class TransportAttestation:
-    """Explicit statement about how an egress client reaches the provider.
-
-    The broker requires this attestation at construction (R4): a client that
-    merely exposes ``config()`` and ``send()`` cannot be treated as TLS by
-    default, and a mock/plaintext client is only accepted with an explicit
-    test-only opt-in.
-    """
+    """Explicit statement about how an egress client reaches the provider."""
 
     mode: str
     tls_verified: bool
@@ -127,11 +143,7 @@ class EgressResponse:
 
 @dataclass(frozen=True, slots=True)
 class ValidatedTarget:
-    """One fully validated egress target.
-
-    ``origin`` and ``path`` are the canonical representations; only these may be
-    forwarded or recorded.
-    """
+    """One fully validated egress target."""
 
     origin: str
     method: str
@@ -140,13 +152,83 @@ class ValidatedTarget:
 
 
 class EgressTransport(Protocol):
-    """Low-level connection opener (TLS by default, mock for tests)."""
+    """Low-level connection opener (TLS by default, mock for tests).
 
-    def open(self, host: str, port: int, timeout: float) -> object: ...
+    Each call receives its own cancellation handle; implementations register the
+    connection they own so that only that request's I/O can be cancelled.
+    """
+
+    def open(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        cancellation: "_Cancellation",
+    ) -> object: ...
+
+
+def _close_quietly(target: object | None) -> None:
+    if target is None:
+        return
+    try:
+        target.close()  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - close failures are not actionable
+        pass
+
+
+class _Cancellation:
+    """Per-send cancellation state: the only owner of one request's I/O."""
+
+    __slots__ = ("_event", "_lock", "_resources")
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._resources: list[object] = []
+
+    def register(self, resource: object) -> None:
+        """Register a resource; close it immediately if already cancelled."""
+
+        close_now = False
+        with self._lock:
+            if self._event.is_set():
+                close_now = True
+            else:
+                self._resources.append(resource)
+        if close_now:
+            _close_quietly(resource)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._event.set()
+            resources = self._resources
+            self._resources = []
+        for resource in resources:
+            _close_quietly(resource)
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
+def _new_client_context() -> ssl.SSLContext:
+    """Create the verifying client context without environment key logging.
+
+    ``ssl.create_default_context`` honours ``SSLKEYLOGFILE``; a context with key
+    logging enabled would write TLS session secrets while certificate and
+    hostname checks still pass, so the context is built explicitly and key
+    logging is forced off.
+    """
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_default_certs()
+    context.keylog_filename = None
+    return context
 
 
 def _verified_context(context: object) -> ssl.SSLContext:
-    """Return ``context`` only when certificate and hostname checks are forced."""
+    """Return ``context`` only when verification is forced and key logging is off."""
 
     if not isinstance(context, ssl.SSLContext):
         raise Refused(BrokerReason.POLICY_INVALID, "TLS context is not an SSLContext")
@@ -155,31 +237,22 @@ def _verified_context(context: object) -> ssl.SSLContext:
             BrokerReason.POLICY_INVALID,
             "TLS context must enforce CERT_REQUIRED and hostname verification",
         )
+    if getattr(context, "keylog_filename", None) is not None:
+        raise Refused(
+            BrokerReason.POLICY_INVALID,
+            "TLS context must not write session keys to a key log",
+        )
     return context
 
 
 class TLSConnectionTransport:
-    """Verifying HTTPS transport; context ownership stays inside this object.
-
-    The ``SSLContext`` is created here and never handed to an external factory or
-    caller.  The only public observation is :meth:`ssl_snapshot`; the context is
-    re-validated immediately before every connection and the exact validated
-    object is passed to ``HTTPSConnection``.
-    """
+    """Verifying HTTPS transport; context ownership stays inside this object."""
 
     is_mock_transport = False
     context_owned = True
 
     def __init__(self) -> None:
-        self._context = _verified_context(ssl.create_default_context())
-        self._pending: object | None = None
-
-    def cancel(self) -> None:
-        """Cancel a connection attempt that is still inside ``open()``."""
-
-        pending = self._pending
-        self._pending = None
-        _close_quietly(pending)
+        self._context = _verified_context(_new_client_context())
 
     def ssl_snapshot(self) -> dict[str, object]:
         """Return verification facts without exposing the mutable context."""
@@ -189,23 +262,28 @@ class TLSConnectionTransport:
             "check_hostname": self._context.check_hostname,
             "minimum_version": self._context.minimum_version.name,
             "context_owned": True,
+            "key_logging": getattr(self._context, "keylog_filename", None) is not None,
         }
 
     def _assert_verifying(self) -> ssl.SSLContext:
         return _verified_context(self._context)
 
-    def open(self, host: str, port: int, timeout: float) -> object:
+    def open(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        cancellation: _Cancellation,
+    ) -> object:
         context = self._assert_verifying()
         connection = http.client.HTTPSConnection(
             host, port=port, timeout=timeout, context=context
         )
-        # Connect eagerly so the deadline covers DNS, TCP and the TLS handshake
-        # inside the client's deadline wrapper rather than inside request().
-        self._pending = connection
-        try:
-            connection.connect()
-        finally:
-            self._pending = None
+        # Register before connect so a deadline can cancel this request's I/O
+        # even while DNS or the handshake is still pending.  Cancellation state
+        # is per call; there is no transport-wide pending slot.
+        cancellation.register(connection)
+        connection.connect()
         return connection
 
 
@@ -221,18 +299,11 @@ class LoopbackMockTransport:
     is_mock_transport = True
     context_owned = False
 
-    def cancel(self) -> None:
-        """Cancel a connection attempt that is still inside ``open()``."""
-
-        pending = getattr(self, "_pending", None)
-        self._pending = None
-        _close_quietly(pending)
-
     def __init__(
         self,
         *,
         port: int | None = None,
-        connection_factory: Callable[[str, int, float], object] | None = None,
+        connection_factory: Callable[[str, int, float, "_Cancellation"], object] | None = None,
     ) -> None:
         self._connection_factory = connection_factory
         self._endpoint: tuple[str, int] | None = None
@@ -247,23 +318,27 @@ class LoopbackMockTransport:
     def endpoint(self) -> tuple[str, int] | None:
         return self._endpoint
 
-    def open(self, host: str, port: int, timeout: float) -> object:
+    def open(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        cancellation: _Cancellation,
+    ) -> object:
         if self._endpoint is not None and (host, port) != self._endpoint:
             raise Refused(
                 BrokerReason.LOOPBACK_MISMATCH,
                 "loopback transport target does not match its configured endpoint",
             )
         if self._connection_factory is not None:
-            connection = self._connection_factory(host, port, timeout)
+            connection = self._connection_factory(host, port, timeout, cancellation)
             if connection is None:  # pragma: no cover - defensive
                 raise Refused(BrokerReason.TRANSPORT_ERROR, "connection factory returned nothing")
+            cancellation.register(connection)
             return connection
         connection = http.client.HTTPConnection(host, port=port, timeout=timeout)
-        self._pending = connection
-        try:
-            connection.connect()
-        finally:
-            self._pending = None
+        cancellation.register(connection)
+        connection.connect()
         return connection
 
 
@@ -320,56 +395,56 @@ class _Deadline:
 def _call_with_deadline(
     operation: Callable[[], object],
     deadline: _Deadline,
-    cleanup: Callable[[], None],
+    cancellation: _Cancellation,
 ) -> object:
     """Run one blocking phase and bound it by the absolute deadline.
 
     DNS resolution, TCP connect, the TLS handshake and response-header parsing
     can stay inside one C call that no socket timeout is guaranteed to
-    interrupt.  The phase therefore runs in a daemon worker; when the absolute
-    deadline expires the owned socket is closed (which also cancels the pending
-    I/O) and the request fails with ``TIMEOUT``.  A worker that is still alive
-    after its socket was closed is left to unwind on its own; it cannot affect
-    the request result.
+    interrupt.  The phase runs in a daemon worker; on expiry only this request's
+    cancellation handle is fired (closing its registered connection), and a
+    value published after cancellation is closed by the worker rather than
+    handed to a caller that has already unwound.
     """
 
     outcome: dict[str, object] = {}
 
     def run() -> None:
         try:
-            outcome["value"] = operation()
+            value = operation()
         except BaseException as exc:  # noqa: BLE001 - re-raised in caller thread
             outcome["error"] = exc
+            return
+        if cancellation.is_cancelled():
+            _close_quietly(value)
+            outcome["late"] = True
+            return
+        outcome["value"] = value
 
     worker = threading.Thread(target=run, daemon=True, name="a04-egress-phase")
     try:
         wait_for = deadline.remaining()
     except Refused:
-        cleanup()
+        cancellation.cancel()
         raise
     worker.start()
     worker.join(wait_for)
     if worker.is_alive():
-        cleanup()
+        cancellation.cancel()
         raise Refused(
             BrokerReason.TIMEOUT, "provider phase exceeded the monotonic deadline"
         )
     if "error" in outcome:
         raise outcome["error"]  # type: ignore[misc]
+    if "late" in outcome:  # pragma: no cover - late value after cancellation
+        raise Refused(
+            BrokerReason.TIMEOUT, "provider phase completed after cancellation"
+        )
     return outcome["value"]
 
 
 def validate_target(policy: BrokerPolicy, origin: object, method: object, path: object) -> ValidatedTarget:
-    """Validate one egress target against ``policy``; return canonical values.
-
-    Raises:
-        Refused: ``HTTPS_REQUIRED`` for a non-https caller origin,
-            ``ORIGIN_NOT_ALLOWED`` for any origin outside the allowlist or with
-            an ambiguous shape, ``METHOD_NOT_ALLOWED`` for a disallowed method
-            (including a known path called with the wrong method),
-            ``ROUTE_NOT_ALLOWED`` for an unknown path and ``PATH_INVALID`` for a
-            path outside the single strict grammar.
-    """
+    """Validate one egress target against ``policy``; return canonical values."""
 
     if not isinstance(policy, BrokerPolicy):
         raise TypeError("policy must be a BrokerPolicy")
@@ -403,79 +478,121 @@ def _owned_socket(connection: object, response: object | None = None) -> object 
     return None
 
 
-def _close_quietly(target: object | None) -> None:
-    if target is None:
-        return
-    try:
-        target.close()  # type: ignore[attr-defined]
-    except Exception:  # pragma: no cover - close failures are not actionable
-        pass
+def _response_has_header_defects(response: object) -> bool:
+    """True when the stdlib parser recorded a defect for the provider headers."""
+
+    for holder in (getattr(response, "headers", None), getattr(response, "msg", None)):
+        if holder is None:
+            continue
+        defects = getattr(holder, "defects", ()) or ()
+        if defects:
+            return True
+    return False
 
 
 class _ChunkedBodyReader:
-    """Authoritative chunked reader; never delegates framing to http.client."""
+    """Authoritative chunked reader using only single-read operations."""
 
-    def __init__(self, fp: object, deadline: _Deadline, sock: object | None) -> None:
-        if fp is None or not hasattr(fp, "read") or not hasattr(fp, "readline"):
+    def __init__(
+        self,
+        fp: object,
+        deadline: _Deadline,
+        sock: object | None,
+        max_body_bytes: int,
+    ) -> None:
+        if fp is None or not hasattr(fp, "read1"):
             raise Refused(
                 BrokerReason.RESPONSE_INVALID,
-                "provider chunked response has no readable body stream",
+                "provider chunked response has no single-read body stream",
             )
         self._fp = fp
         self._deadline = deadline
         self._sock = sock
+        self._max_body_bytes = max_body_bytes
 
-    def _read_some(self, amount: int, *, context: str) -> bytes:
+    def _read1(self, size: int, *, context: str) -> bytes:
         self._deadline.arm(self._sock)
-        data = self._fp.read(amount)  # type: ignore[attr-defined]
+        data = self._fp.read1(size)  # type: ignore[attr-defined]
         if not isinstance(data, bytes):
             raise Refused(BrokerReason.RESPONSE_INVALID, f"{context} is not bytes")
         self._deadline.check()
+        if not data:
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID, f"provider response ended during {context}"
+            )
         return data
 
     def _read_exactly(self, amount: int, *, context: str) -> bytes:
         chunks: list[bytes] = []
         remaining = amount
         while remaining > 0:
-            data = self._read_some(remaining, context=context)
-            if not data:
-                raise Refused(
-                    BrokerReason.RESPONSE_INVALID, f"provider response ended during {context}"
-                )
+            data = self._read1(min(remaining, READ_CHUNK_BYTES), context=context)
             chunks.append(data)
             remaining -= len(data)
         return b"".join(chunks)
 
     def _read_line(self, limit: int, *, context: str) -> bytes:
-        self._deadline.arm(self._sock)
-        line = self._fp.readline(limit)  # type: ignore[attr-defined]
-        if not isinstance(line, bytes):
-            raise Refused(BrokerReason.RESPONSE_INVALID, f"{context} is not bytes")
-        self._deadline.check()
+        line = bytearray()
+        while len(line) < limit:
+            byte = self._read1(1, context=context)
+            line += byte
+            if byte == b"\n":
+                break
         if len(line) >= limit and not line.endswith(b"\r\n"):
             raise Refused(BrokerReason.RESPONSE_INVALID, f"{context} is too long")
-        return line
+        if not line.endswith(b"\r\n"):
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID, f"{context} is not CRLF-terminated"
+            )
+        body = bytes(line[:-2])
+        if b"\r" in body or b"\n" in body:
+            raise Refused(BrokerReason.RESPONSE_INVALID, f"{context} contains a bare CR/LF")
+        return body
 
-    def read(self, max_bytes: int) -> bytes:
+    @staticmethod
+    def _validate_trailer_field(line: bytes) -> None:
+        if b":" not in line:
+            raise Refused(BrokerReason.RESPONSE_INVALID, "trailer field has no colon")
+        raw_name, raw_value = line.split(b":", 1)
+        name_bytes = raw_name.lower()
+        if not name_bytes or any(byte not in _TOKEN_BYTES for byte in name_bytes):
+            raise Refused(BrokerReason.RESPONSE_INVALID, "trailer field name is invalid")
+        name = name_bytes.decode("ascii")
+        value = raw_value
+        # OWS after the colon is legal trailer syntax; nothing else is.
+        if value.startswith(b" "):
+            value = value[1:]
+        if value.startswith(b" ") or value.endswith(b" "):
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID,
+                "trailer field value has edge whitespace",
+            )
+        if any(chr(byte) not in _PRINTABLE for byte in value):
+            raise Refused(BrokerReason.RESPONSE_INVALID, "trailer field value is invalid")
+        if name in FORBIDDEN_TRAILER_HEADERS:
+            raise Refused(
+                BrokerReason.RESPONSE_INVALID,
+                f"forbidden trailer field {name}",
+            )
+
+    def read(self) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
-            line = self._read_line(MAX_CHUNK_LINE_BYTES, context="chunk size line")
-            if not line.endswith(b"\r\n"):
-                raise Refused(
-                    BrokerReason.RESPONSE_INVALID, "chunk size line is not terminated"
-                )
-            size_text = line[:-2]
+            size_text = self._read_line(MAX_CHUNK_LINE_BYTES, context="chunk size line")
             if b";" in size_text:
-                size_text = size_text.split(b";", 1)[0]
+                raise Refused(
+                    BrokerReason.RESPONSE_INVALID, "unsupported chunk extension"
+                )
             if not size_text or any(byte not in b"0123456789abcdefABCDEF" for byte in size_text):
                 raise Refused(BrokerReason.RESPONSE_INVALID, "chunk size is not strict hex")
             size = int(size_text, 16)
             if size == 0:
                 break
-            if total + size > max_bytes:
+            if total + size > self._max_body_bytes:
                 raise Refused(
-                    BrokerReason.RESPONSE_TOO_LARGE, "provider response exceeds the byte ceiling"
+                    BrokerReason.RESPONSE_TOO_LARGE,
+                    "provider response exceeds the byte ceiling",
                 )
             chunks.append(self._read_exactly(size, context="chunk data"))
             terminator = self._read_exactly(2, context="chunk terminator")
@@ -489,27 +606,18 @@ class _ChunkedBodyReader:
         while True:
             line = self._read_line(MAX_TRAILER_LINE_BYTES, context="chunk trailer")
             trailer_lines += 1
-            trailer_bytes += len(line)
+            trailer_bytes += len(line) + 2
             if trailer_lines > MAX_TRAILER_LINES or trailer_bytes > MAX_TRAILER_BYTES:
                 raise Refused(BrokerReason.RESPONSE_INVALID, "chunk trailer is too large")
-            if line == b"\r\n":
+            if not line:
                 break
-            if not line.endswith(b"\r\n"):
-                raise Refused(
-                    BrokerReason.RESPONSE_INVALID,
-                    "chunk trailer ended before the terminating blank line",
-                )
+            self._validate_trailer_field(line)
         self._deadline.check()
         return b"".join(chunks)
 
 
 class HttpEgressClient:
-    """``http.client`` implementation of :class:`EgressClient`.
-
-    Production construction is TLS-only and carries no injectable transport.
-    Tests must use :meth:`for_mock`, which requires an explicit
-    :class:`LoopbackMockTransport`.
-    """
+    """``http.client`` implementation of :class:`EgressClient`."""
 
     def __init__(
         self,
@@ -566,6 +674,7 @@ class HttpEgressClient:
             snapshot["verify_mode"] == int(ssl.CERT_REQUIRED)
             and snapshot["check_hostname"] is True
             and snapshot.get("context_owned") is True
+            and snapshot.get("key_logging") is False
         )
         return TransportAttestation(mode="tls", tls_verified=verified, context_owned=True)
 
@@ -577,9 +686,38 @@ class HttpEgressClient:
         headers: Mapping[str, str],
         body: bytes,
     ) -> EgressResponse:
-        # The client enforces its own construction policy: exact target, route,
-        # header grammar, transport-owned header prohibition and request byte
-        # ceiling, all before opening anything.
+        """Send one validated request, mapping failures to sanitised refusals."""
+
+        failure: tuple[BrokerReason, str] | None = None
+        try:
+            return self._send(origin, method, path, headers, body)
+        except Refused:
+            raise
+        except TimeoutError:
+            failure = (BrokerReason.TIMEOUT, "provider request timed out")
+        except http.client.IncompleteRead:
+            failure = (BrokerReason.RESPONSE_INVALID, "provider response ended prematurely")
+        except ValueError:
+            failure = (BrokerReason.RESPONSE_INVALID, "provider response is invalid")
+        except ssl.SSLError:
+            failure = (BrokerReason.TRANSPORT_ERROR, "TLS connection failed")
+        except http.client.HTTPException:
+            failure = (BrokerReason.TRANSPORT_ERROR, "provider protocol error")
+        except OSError:
+            failure = (BrokerReason.TRANSPORT_ERROR, "provider connection failed")
+        assert failure is not None
+        # Raised outside every ``except`` block: the raw provider/parser error is
+        # not retained in ``__context__`` or ``__cause__``.
+        raise Refused(*failure)
+
+    def _send(
+        self,
+        origin: str,
+        method: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes,
+    ) -> EgressResponse:
         target = validate_target(self._policy, origin, method, path)
         if not isinstance(body, bytes):
             raise Refused(BrokerReason.REQUEST_INVALID, "body must be bytes")
@@ -597,25 +735,17 @@ class HttpEgressClient:
         port = parsed.port or 443
 
         deadline = _Deadline(self._monotonic, self._config.timeout_s)
+        cancellation = _Cancellation()
         connection: object | None = None
         response: object | None = None
         sock: object | None = None
         try:
-            def cleanup() -> None:
-                transport_cancel()
-                _close_quietly(sock)
-                _close_quietly(response)
-                _close_quietly(connection)
-
-            def transport_cancel() -> None:
-                cancel = getattr(self._transport, "cancel", None)
-                if callable(cancel):
-                    cancel()
-
             connection = _call_with_deadline(
-                lambda: self._transport.open(host, port, deadline.remaining()),
+                lambda: self._transport.open(
+                    host, port, deadline.remaining(), cancellation
+                ),
                 deadline,
-                cleanup,
+                cancellation,
             )
             deadline.check()
             sock = _owned_socket(connection)
@@ -627,13 +757,13 @@ class HttpEgressClient:
                     headers=request_headers,
                 ),
                 deadline,
-                cleanup,
+                cancellation,
             )
             deadline.check()
             response = _call_with_deadline(
                 lambda: connection.getresponse(),  # type: ignore[attr-defined]
                 deadline,
-                cleanup,
+                cancellation,
             )
             deadline.check()
             status = getattr(response, "status", None)
@@ -641,6 +771,11 @@ class HttpEgressClient:
                 raise Refused(BrokerReason.RESPONSE_INVALID, "provider status is invalid")
             if is_redirect(status):
                 raise Refused(BrokerReason.REDIRECT_NOT_ALLOWED, "provider returned a redirect")
+            if _response_has_header_defects(response):
+                raise Refused(
+                    BrokerReason.RESPONSE_INVALID,
+                    "provider response headers failed strict parsing",
+                )
             headers_validated = validate_response_headers(response.getheaders())  # type: ignore[attr-defined]
             framing: ResponseFraming = validate_response_framing(headers_validated)
             if (
@@ -653,37 +788,22 @@ class HttpEgressClient:
             sock = _owned_socket(connection, response)
             if framing.is_chunked:
                 body_bytes = _ChunkedBodyReader(
-                    getattr(response, "fp", None), deadline, sock
-                ).read(self._config.max_response_bytes)
+                    getattr(response, "fp", None),
+                    deadline,
+                    sock,
+                    self._config.max_response_bytes,
+                ).read()
             else:
                 body_bytes = self._read_counted_body(response, deadline, sock)
-            # A late final read must not complete a request that outlived the
-            # deadline, even though every individual read made progress.
             deadline.check()
             if framing.length is not None and len(body_bytes) != framing.length:
                 raise Refused(
                     BrokerReason.RESPONSE_INVALID,
                     "provider body length does not match content-length",
                 )
-            return EgressResponse(
-                status=status, headers=headers_validated, body=body_bytes
-            )
-        except Refused:
-            raise
-        except TimeoutError as exc:
-            raise Refused(BrokerReason.TIMEOUT, "provider request timed out") from exc
-        except http.client.IncompleteRead as exc:
-            raise Refused(BrokerReason.RESPONSE_INVALID, "provider response ended prematurely") from exc
-        except ValueError as exc:
-            raise Refused(BrokerReason.RESPONSE_INVALID, "provider response is invalid") from exc
-        except ssl.SSLError as exc:
-            raise Refused(BrokerReason.TRANSPORT_ERROR, "TLS connection failed") from exc
-        except http.client.HTTPException as exc:
-            raise Refused(BrokerReason.TRANSPORT_ERROR, "provider protocol error") from exc
-        except OSError as exc:
-            raise Refused(BrokerReason.TRANSPORT_ERROR, "provider connection failed") from exc
+            return EgressResponse(status=status, headers=headers_validated, body=body_bytes)
         finally:
-            transport_cancel()
+            cancellation.cancel()
             _close_quietly(response)
             _close_quietly(connection)
 
@@ -693,7 +813,7 @@ class HttpEgressClient:
     def _read_counted_body(
         response: object, deadline: _Deadline, sock: object | None
     ) -> bytes:
-        """Read a content-length body with a per-read absolute-deadline timeout."""
+        """Read a content-length body with single-read socket operations."""
 
         read1 = getattr(response, "read1", None)
         reader = read1 if callable(read1) else getattr(response, "read", None)
@@ -718,6 +838,7 @@ __all__ = [
     "EgressConfig",
     "EgressResponse",
     "EgressTransport",
+    "FORBIDDEN_TRAILER_HEADERS",
     "HttpEgressClient",
     "LOOPBACK_HOST",
     "LoopbackMockTransport",

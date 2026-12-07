@@ -56,7 +56,8 @@ HOST_SOCKET_PATHS: frozenset[str] = frozenset(
     }
 )
 
-_NAMESPACE_FIELDS = ("pid", "mount", "user", "net", "ipc")
+_REQUIRED_NAMESPACE_FIELDS = ("pid", "mount", "user", "net", "ipc")
+_NAMESPACE_FIELDS = _REQUIRED_NAMESPACE_FIELDS + ("uts", "cgroup")
 
 _PSEUDO_SOURCES: frozenset[str] = frozenset({"tmpfs", "proc", "devtmpfs", "devpts", "none"})
 
@@ -78,16 +79,28 @@ class UidState:
 
 @dataclass(frozen=True, slots=True)
 class NamespaceState:
-    """Which namespaces are unshared for the observed process."""
+    """Which namespaces are unshared for the observed process.
+
+    The five required namespaces are mandatory observations.  ``uts`` and
+    ``cgroup`` are optional in a spec; when the spec requires them the observed
+    value must be present (a missing observation is ``ATTESTATION_INCOMPLETE``),
+    never silently skipped.
+    """
 
     pid: bool
     mount: bool
     user: bool
     net: bool
     ipc: bool
+    uts: bool | None = None
+    cgroup: bool | None = None
 
     def missing(self) -> tuple[str, ...]:
-        return tuple(name for name in _NAMESPACE_FIELDS if getattr(self, name) is not True)
+        return tuple(
+            name
+            for name in _REQUIRED_NAMESPACE_FIELDS
+            if getattr(self, name) is not True
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,9 +290,13 @@ def _observation_fault(method: str, value: object) -> str | None:
     if method == "read_namespaces":
         if not isinstance(value, NamespaceState):
             return "namespace observation is malformed"
-        for name in _NAMESPACE_FIELDS:
+        for name in _REQUIRED_NAMESPACE_FIELDS:
             if not isinstance(getattr(value, name), bool):
                 return f"namespace field {name} is not a boolean"
+        for name in ("uts", "cgroup"):
+            observed = getattr(value, name, None)
+            if observed is not None and not isinstance(observed, bool):
+                return f"namespace field {name} is not a boolean or None"
         return None
     if method == "read_capabilities":
         if not isinstance(value, CapabilityState):
@@ -407,9 +424,28 @@ def _check_uid(state: UidState, spec: IsolationSpec, faults: list[Finding]) -> N
         )
 
 
-def _check_namespaces(state: NamespaceState, faults: list[Finding]) -> None:
-    for name in state.missing():
+def _check_namespaces(
+    state: NamespaceState, spec: IsolationSpec, faults: list[Finding]
+) -> None:
+    required = state.missing()
+    for name in required:
         faults.append(Finding(IsolationReason.NAMESPACE_MISSING, f"{name} namespace is shared"))
+    for name in sorted(spec.namespaces):
+        observed = getattr(state, name, None)
+        if observed is None:
+            faults.append(
+                Finding(
+                    IsolationReason.ATTESTATION_INCOMPLETE,
+                    f"{name} namespace observation is missing",
+                )
+            )
+        elif observed is not True:
+            faults.append(
+                Finding(
+                    IsolationReason.NAMESPACE_MISSING,
+                    f"{name} namespace is shared",
+                )
+            )
 
 
 def _check_capabilities(state: CapabilityState, spec: IsolationSpec, faults: list[Finding]) -> None:
@@ -672,7 +708,7 @@ def verify_environment(attestor: EnvironmentAttestor, spec: IsolationSpec) -> Is
     if uid is not _MISSING:
         _check_uid(uid, spec, findings)  # type: ignore[arg-type]
     if namespaces is not _MISSING:
-        _check_namespaces(namespaces, findings)  # type: ignore[arg-type]
+        _check_namespaces(namespaces, spec, findings)  # type: ignore[arg-type]
     if capabilities is not _MISSING:
         _check_capabilities(capabilities, spec, findings)  # type: ignore[arg-type]
     if no_new_privs is not _MISSING:

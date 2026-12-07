@@ -10,6 +10,7 @@ import unittest
 
 import http.client
 
+import agent_loop.broker.egress as egress_module
 from agent_loop.broker import (
     BrokerPolicy,
     BrokerReason,
@@ -43,6 +44,11 @@ class _StepClock:
         self.now += seconds
 
 
+class _HeaderHolder:
+    def __init__(self) -> None:
+        self.defects: list[object] = []
+
+
 class _FakeResponse:
     def __init__(
         self,
@@ -54,6 +60,9 @@ class _FakeResponse:
         advance_per_read: float = 0.0,
     ) -> None:
         self.status = status
+        self.headers = _HeaderHolder()
+        self.msg = self.headers
+        self.fp: object | None = None
         self._headers = list(headers) if headers else [("content-type", "application/json")]
         body_length = sum(len(chunk) for chunk in chunks)
         if not any(name == "content-length" for name, _ in self._headers) and not any(
@@ -119,8 +128,17 @@ class _FakeFactory:
         self.connection = connection or _FakeConnection()
         self.calls: list[tuple[str, int, float]] = []
 
-    def __call__(self, host: str, port: int, timeout: float) -> _FakeConnection:
+    def __call__(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        cancellation: object,
+    ) -> _FakeConnection:
         self.calls.append((host, port, timeout))
+        register = getattr(cancellation, "register", None)
+        if callable(register):
+            register(self.connection)
         return self.connection
 
 
@@ -189,6 +207,49 @@ class TransportConfigurationTests(unittest.TestCase):
                 self.policy, transport=LoopbackMockTransport(port=8080)
             )
 
+    def test_environment_key_logging_is_disabled(self) -> None:
+        import os
+        import tempfile
+
+        for name in ("SSLKEYLOGFILE",):
+            previous = os.environ.get(name)
+            os.environ[name] = os.path.join(tempfile.gettempdir(), "a04-keylog.txt")
+            try:
+                transport = TLSConnectionTransport()
+            finally:
+                if previous is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = previous
+        self.assertFalse(transport.ssl_snapshot()["key_logging"])
+        self.assertIsNone(transport._context.keylog_filename)  # noqa: SLF001
+
+    def test_key_logging_change_after_construction_is_refused(self) -> None:
+        import os
+        import tempfile
+        import uuid
+
+        transport = TLSConnectionTransport()
+        snapshot = transport.ssl_snapshot()
+        self.assertFalse(snapshot["key_logging"])
+        keylog_path = os.path.join(
+            tempfile.gettempdir(), f"a04-keys-{uuid.uuid4().hex}.log"
+        )
+        transport._context.keylog_filename = keylog_path  # noqa: SLF001
+        try:
+            reason = _refusal(
+                transport.open,
+                "provider.invalid",
+                443,
+                5.0,
+                egress_module._Cancellation(),
+            )
+        finally:
+            transport._context.keylog_filename = None  # noqa: SLF001
+            if os.path.exists(keylog_path):
+                os.unlink(keylog_path)
+        self.assertEqual(reason, BrokerReason.POLICY_INVALID)
+
     def test_tls_context_verification_is_forced(self) -> None:
         snapshot = TLSConnectionTransport().ssl_snapshot()
         self.assertEqual(snapshot["verify_mode"], int(ssl.CERT_REQUIRED))
@@ -201,13 +262,13 @@ class TransportConfigurationTests(unittest.TestCase):
             context.verify_mode = ssl.CERT_NONE
             return context
 
-        original = ssl.create_default_context
-        ssl.create_default_context = permissive  # type: ignore[assignment]
+        original = egress_module._new_client_context
+        egress_module._new_client_context = permissive  # type: ignore[assignment]
         try:
             with self.assertRaises(Refused) as caught:
                 TLSConnectionTransport()
         finally:
-            ssl.create_default_context = original  # type: ignore[assignment]
+            egress_module._new_client_context = original  # type: ignore[assignment]
         self.assertEqual(caught.exception.reason, BrokerReason.POLICY_INVALID)
 
     def test_production_client_attests_verified_owned_tls(self) -> None:
@@ -237,25 +298,31 @@ class TransportConfigurationTests(unittest.TestCase):
 
     def test_retained_context_alias_cannot_weaken_verification(self) -> None:
         captured: list[ssl.SSLContext] = []
-        original = ssl.create_default_context
+        original = egress_module._new_client_context
 
         def capture() -> ssl.SSLContext:
             context = original()
             captured.append(context)
             return context
 
-        ssl.create_default_context = capture  # type: ignore[assignment]
+        egress_module._new_client_context = capture  # type: ignore[assignment]
         try:
             transport = TLSConnectionTransport()
         finally:
-            ssl.create_default_context = original  # type: ignore[assignment]
+            egress_module._new_client_context = original  # type: ignore[assignment]
         self.assertEqual(len(captured), 1)
         # An external alias to the internally created context exists here only
         # because the test replaced the stdlib factory; weakening it through that
         # alias must not weaken the next connection.
         captured[0].check_hostname = False
         self.assertEqual(
-            _refusal(transport.open, "provider.invalid", 443, 5.0),
+            _refusal(
+                transport.open,
+                "provider.invalid",
+                443,
+                5.0,
+                egress_module._Cancellation(),
+            ),
             BrokerReason.POLICY_INVALID,
         )
 
@@ -265,7 +332,7 @@ class TransportConfigurationTests(unittest.TestCase):
         try:
             _SpyHTTPSConnection.instances.clear()
             transport = TLSConnectionTransport()
-            transport.open("provider.invalid", 443, 5.0)
+            transport.open("provider.invalid", 443, 5.0, egress_module._Cancellation())
         finally:
             http.client.HTTPSConnection = original  # type: ignore[assignment]
         context = _SpyHTTPSConnection.last_context
@@ -277,7 +344,9 @@ class TransportConfigurationTests(unittest.TestCase):
     def test_open_rechecks_verification(self) -> None:
         transport = TLSConnectionTransport()
         transport._context.check_hostname = False  # type: ignore[attr-defined]
-        reason = _refusal(transport.open, "provider.invalid", 443, 5.0)
+        reason = _refusal(
+            transport.open, "provider.invalid", 443, 5.0, egress_module._Cancellation()
+        )
         self.assertEqual(reason, BrokerReason.POLICY_INVALID)
 
     def test_mock_construction_path_is_explicit(self) -> None:
@@ -286,9 +355,13 @@ class TransportConfigurationTests(unittest.TestCase):
 
     def test_loopback_mock_transport_pins_its_endpoint(self) -> None:
         transport = LoopbackMockTransport(port=5000)
-        reason = _refusal(transport.open, "127.0.0.1", 5001, 5.0)
+        reason = _refusal(
+            transport.open, "127.0.0.1", 5001, 5.0, egress_module._Cancellation()
+        )
         self.assertEqual(reason, BrokerReason.LOOPBACK_MISMATCH)
-        reason = _refusal(transport.open, "10.0.0.1", 5000, 5.0)
+        reason = _refusal(
+            transport.open, "10.0.0.1", 5000, 5.0, egress_module._Cancellation()
+        )
         self.assertEqual(reason, BrokerReason.LOOPBACK_MISMATCH)
         with self.assertRaises(ValueError):
             LoopbackMockTransport(port=0)
@@ -397,6 +470,74 @@ class ClientPolicyEnforcementTests(unittest.TestCase):
         self.assertNotIn("host", call["headers"])
         self.assertNotIn("content-length", call["headers"])
         self.assertNotIn("transfer-encoding", call["headers"])
+
+
+class ChunkedSingleReadTests(unittest.TestCase):
+    """Chunked framing/data/trailers use single reads and the same deadline."""
+
+    def _response_with_stream(self, stream: object) -> _FakeResponse:
+        response = _FakeResponse(
+            headers=(("transfer-encoding", "chunked"),),
+            chunks=(),
+        )
+        response.fp = stream
+        return response
+
+    def test_incremental_chunk_data_cannot_outlive_the_deadline(self) -> None:
+        clock = _StepClock()
+
+        class _Stream:
+            def __init__(self) -> None:
+                self.steps = [b"5", b"\r", b"\n", b"hello", b"\r", b"\n"]
+                self.calls = 0
+
+            def read1(self, size: int) -> bytes:
+                self.calls += 1
+                clock.advance(2.0)
+                return self.steps.pop(0) if self.steps else b""
+
+        stream = _Stream()
+        connection = _FakeConnection(self._response_with_stream(stream))
+        client = _mock_client(
+            make_policy(request_timeout_s=5), _FakeFactory(connection), clock
+        )
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
+        self.assertGreater(stream.calls, 1)
+
+    def test_incremental_trailer_cannot_outlive_the_deadline(self) -> None:
+        clock = _StepClock()
+
+        class _Stream:
+            def __init__(self) -> None:
+                # Small chunks complete quickly; the trailer read then consumes
+                # the rest of the budget one single read at a time.
+                self.steps = [
+                    (b"2", 0.1),
+                    (b"\r", 0.1),
+                    (b"\n", 0.1),
+                    (b"{}", 0.1),
+                    (b"\r", 0.1),
+                    (b"\n", 0.1),
+                    (b"0", 0.1),
+                    (b"\r", 0.1),
+                    (b"\n", 0.1),
+                    (b"X", 10.0),
+                ]
+
+            def read1(self, size: int) -> bytes:
+                if not self.steps:
+                    return b""
+                data, advance = self.steps.pop(0)
+                clock.advance(advance)
+                return data
+
+        connection = _FakeConnection(self._response_with_stream(_Stream()))
+        client = _mock_client(
+            make_policy(request_timeout_s=5), _FakeFactory(connection), clock
+        )
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
 
 
 class RedirectClassTests(unittest.TestCase):
@@ -517,6 +658,18 @@ class ProviderFramingTests(unittest.TestCase):
         reason = self._exchange(self._raw([("Content-Type", "application/json")], b'{"ok":true}'))
         self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
 
+    def test_malformed_provider_header_line_refused(self) -> None:
+        body = b'{"ok":true}'
+        payload = (
+            b"HTTP/1.1 200 OK\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"BrokenProviderHeader\r\n"
+            + b"Content-Type: application/json\r\n\r\n"
+            + body
+        )
+        reason = self._exchange(payload)
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
     def test_transfer_encoding_with_whitespace_refused(self) -> None:
         chunked = b'b\r\n{"ok":true}\r\n0\r\n\r\n'
         reason = self._exchange(
@@ -541,6 +694,33 @@ class ProviderFramingTests(unittest.TestCase):
             self._raw(
                 [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
                 b'b\r\n{"ok":true}\r\n0\r\n',
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_forbidden_trailer_field_refused(self) -> None:
+        reason = self._exchange(
+            self._raw(
+                [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+                b'b\r\n{"ok":true}\r\n0\r\nContent-Length: 3\r\n\r\n',
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_malformed_trailer_field_refused(self) -> None:
+        reason = self._exchange(
+            self._raw(
+                [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+                b'b\r\n{"ok":true}\r\n0\r\nBrokenTrailerField\r\n\r\n',
+            )
+        )
+        self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
+
+    def test_chunk_extension_refused(self) -> None:
+        reason = self._exchange(
+            self._raw(
+                [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+                b'b;ext=1\r\n{"ok":true}\r\n0\r\n\r\n',
             )
         )
         self.assertEqual(reason, BrokerReason.RESPONSE_INVALID)
@@ -609,7 +789,7 @@ class DeadlineTests(unittest.TestCase):
         connection = _FakeConnection()
 
         class _SlowTransport(LoopbackMockTransport):
-            def open(self, host: str, port: int, timeout: float) -> object:
+            def open(self, host: str, port: int, timeout: float, cancellation: object) -> object:
                 clock.advance(10.0)  # connect consumed the whole budget
                 return connection
 
@@ -619,18 +799,134 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(reason, BrokerReason.TIMEOUT)
         self.assertTrue(connection.closed)
 
+    def test_overlapping_sends_cancel_only_their_own_request(self) -> None:
+        gates = {"short": threading.Event(), "long": threading.Event()}
+        connections: dict[str, _FakeConnection] = {}
+        entered = {"short": threading.Event(), "long": threading.Event()}
+
+        class _GatedConnection(_FakeConnection):
+            def __init__(self, key: str) -> None:
+                super().__init__()
+                self.key = key
+
+            def getresponse(self) -> _FakeResponse:
+                entered[self.key].set()
+                gates[self.key].wait(10)
+                return self.response
+
+        def factory(host: str, port: int, timeout: float, cancellation: object) -> _FakeConnection:
+            # The short-lived client has a 1s policy budget; the long one 5s.
+            key = "short" if timeout <= 2.0 else "long"
+            connection = _GatedConnection(key)
+            connections[key] = connection
+            register = getattr(cancellation, "register", None)
+            if callable(register):
+                register(connection)
+            return connection
+
+        transport = LoopbackMockTransport(connection_factory=factory)
+        short_client = HttpEgressClient.for_mock(
+            make_policy(request_timeout_s=1), transport=transport
+        )
+        long_client = HttpEgressClient.for_mock(
+            make_policy(request_timeout_s=5), transport=transport
+        )
+        outcome: dict[str, object] = {}
+
+        def short_send() -> None:
+            try:
+                short_client.send("https://provider.invalid", "GET", "/v1/models", {}, b"")
+                outcome["short"] = "ok"
+            except Refused as exc:
+                outcome["short"] = exc.reason
+
+        def long_send() -> None:
+            try:
+                long_client.send("https://provider.invalid", "GET", "/v1/models", {}, b"")
+                outcome["long"] = "ok"
+            except Refused as exc:
+                outcome["long"] = exc.reason
+
+        short_thread = threading.Thread(target=short_send, name="a04-short-send")
+        long_thread = threading.Thread(target=long_send, name="a04-long-send")
+        short_thread.start()
+        long_thread.start()
+        self.assertTrue(entered["short"].wait(5))
+        self.assertTrue(entered["long"].wait(5))
+        short_thread.join(timeout=5)
+        self.assertFalse(short_thread.is_alive())
+        self.assertEqual(outcome.get("short"), BrokerReason.TIMEOUT)
+        # The long request's connection must still be open: the short request's
+        # cancellation may only close its own registered connection.
+        self.assertFalse(connections["long"].closed)
+        gates["long"].set()
+        long_thread.join(timeout=5)
+        self.assertEqual(outcome.get("long"), "ok")
+        gates["short"].set()
+
+    def test_connection_published_after_timeout_is_disposed(self) -> None:
+        release = threading.Event()
+        connection = _FakeConnection()
+        disposed = threading.Event()
+
+        class _LateTransport(LoopbackMockTransport):
+            def open(self, host: str, port: int, timeout: float, cancellation: object) -> object:
+                register = getattr(cancellation, "register", None)
+                if callable(register):
+                    register(connection)
+                release.wait(10)
+                return connection
+
+        class _CloseSpy(_FakeConnection):
+            def close(self) -> None:
+                disposed.set()
+                super().close()
+
+        connection = _CloseSpy()  # type: ignore[assignment]
+        transport = _LateTransport(connection_factory=lambda h, p, t, c: connection)
+        client = HttpEgressClient.for_mock(
+            make_policy(request_timeout_s=1), transport=transport
+        )
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
+        release.set()
+        self.assertTrue(disposed.wait(5), "late connection was not disposed")
+        self.assertTrue(connection.closed)
+
+    def test_connection_published_after_timeout_without_registration_is_disposed(self) -> None:
+        release = threading.Event()
+        connection = _FakeConnection()
+
+        class _LateTransport(LoopbackMockTransport):
+            def open(self, host: str, port: int, timeout: float, cancellation: object) -> object:
+                # Deliberately does not register: the worker must still dispose
+                # of the value it publishes after the caller timed out.
+                release.wait(10)
+                return connection
+
+        transport = _LateTransport(connection_factory=lambda h, p, t, c: connection)
+        client = HttpEgressClient.for_mock(
+            make_policy(request_timeout_s=1), transport=transport
+        )
+        reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
+        self.assertEqual(reason, BrokerReason.TIMEOUT)
+        release.set()
+        deadline = time.monotonic() + 5
+        while not connection.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(connection.closed, "late unregistered connection was not disposed")
+
     def test_pending_connect_phase_times_out_and_cleans_up(self) -> None:
         release = threading.Event()
         connection = _FakeConnection()
 
         class _BlockingOpenTransport(LoopbackMockTransport):
-            def open(self, host: str, port: int, timeout: float) -> object:
-                self._pending = connection
-                try:
-                    release.wait(10)
-                    return connection
-                finally:
-                    self._pending = None
+            def open(self, host: str, port: int, timeout: float, cancellation: object) -> object:
+                register = getattr(cancellation, "register", None)
+                if callable(register):
+                    register(connection)
+                release.wait(10)
+                return connection
 
         transport = _BlockingOpenTransport(connection_factory=lambda h, p, t: connection)
         client = HttpEgressClient.for_mock(
@@ -652,22 +948,16 @@ class DeadlineTests(unittest.TestCase):
                 release.wait(10)
                 return self.response
 
-        class _CancelSpyTransport(LoopbackMockTransport):
-            cancel_calls = 0
-
-            def cancel(self) -> None:
-                self.cancel_calls += 1
-                super().cancel()
-
         connection = _BlockingResponseConnection()
-        transport = _CancelSpyTransport(connection_factory=lambda h, p, t: connection)
+        transport = LoopbackMockTransport(
+            connection_factory=lambda h, p, t, c: connection
+        )
         client = HttpEgressClient.for_mock(
             make_policy(request_timeout_s=1), transport=transport
         )
         reason = _refusal(client.send, "https://provider.invalid", "GET", "/v1/models", {}, b"")
         release.set()
         self.assertEqual(reason, BrokerReason.TIMEOUT)
-        self.assertGreaterEqual(transport.cancel_calls, 1)
         self.assertTrue(connection.closed)
 
     def test_body_reads_are_checked_before_the_next_read(self) -> None:
@@ -727,7 +1017,9 @@ class DeadlineTests(unittest.TestCase):
             (ssl.SSLError("bad certificate"), BrokerReason.TRANSPORT_ERROR),
         ):
             with self.subTest(error=type(error).__name__):
-                def failing_open(host: str, port: int, timeout: float, error=error) -> object:
+                def failing_open(
+                    host: str, port: int, timeout: float, cancellation: object, error=error
+                ) -> object:
                     raise error
 
                 client = HttpEgressClient.for_mock(

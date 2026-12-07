@@ -38,7 +38,7 @@ real provider with a real key) is BLOCKED; see the section at the end.
 | `wire.py` | the single path/header grammar: `validate_path()`, `validate_route_pattern()`, `validate_request_headers()`, `validate_response_headers()`, `ResponseFraming` + `validate_response_framing()` (one authoritative classification: singleton headers, strict `Content-Length`, exact `chunked` coding), `reject_transport_owned_headers()`, `validate_transport_headers()` (case-insensitive duplicate refusal), byte ceilings |
 | `jsonstrict.py` | `parse_json()` (duplicate members, non-finite numbers, depth/node/string budgets, per-field string budget, recursion caught), `canonical_json()`, `iter_strings()` |
 | `capability.py` | `Capability`, `CapabilityRecord`, `CapabilityIssuer` (`issue`/`check`/`consume`/`record_for`/`revoke`/`remaining_requests`/`correlation_for`/`policy`), `ALLOWED_ROLES` |
-| `egress.py` | `EgressClient` Protocol, `EgressConfig`, `EgressResponse`, `TransportAttestation`, `ValidatedTarget`, `validate_target()`, `HttpEgressClient` (production TLS-only, `for_mock()` test path), `TLSConnectionTransport` (internal verifying context, no external factory), `LoopbackMockTransport` (cancellable pending connect), authoritative `_ChunkedBodyReader`, `is_redirect()` |
+| `egress.py` | `EgressClient` Protocol, `EgressConfig`, `EgressResponse`, `TransportAttestation`, `ValidatedTarget`, `validate_target()`, `HttpEgressClient` (production TLS-only, `for_mock()` test path), `TLSConnectionTransport` (internal verifying, key-log-free context, no external factory), `LoopbackMockTransport`, per-send `_Cancellation`, authoritative single-read `_ChunkedBodyReader` with trailer grammar, `is_redirect()` |
 | `server.py` | `Broker`, `BrokerRequest`, `BrokerResponse`, `BrokerEvent`, `SecretProvider`, `StaticSecretProvider`, `ProviderCredential`, `MockBrokerServer`, `read_bounded_body()`, `InboundTimeout`/`InboundProtocolError`, header/body reserved-key sets, `VIOLATION_REASONS` |
 
 ## Policy invariants
@@ -146,23 +146,39 @@ broker's log stream never prints request data.
   (`HttpEgressClient.for_mock(policy, transport=LoopbackMockTransport(...))`);
   `LoopbackMockTransport` pins the real socket to one `127.0.0.1` host and port
   and refuses every other target.
+- Cancellation is **per send**: each transport call receives its own
+  cancellation handle, which owns exactly the connection that call registered.
+  Overlapping sends can never close each other's connection, and a connection
+  published by a worker after its caller timed out is closed by that worker
+  instead of being used.
 - One absolute monotonic deadline is enforced *inside* each blocking phase:
   connection establishment (DNS, TCP, TLS handshake), the request write and
-  response-header parsing run under a per-phase watchdog that cancels/closes the
-  owned pending connection, while counted bodies read through `read1` with a
-  per-read socket timeout derived from the same deadline and a deadline check
-  between reads. The deadline is checked again after the final empty read, so
-  incremental progress and late completion cannot outlive it;
-  open/connect failures are normalised to `TIMEOUT`/`TRANSPORT_ERROR` and the
-  connection/socket is always closed.
+  response-header parsing run under a per-phase watchdog that fires only that
+  send's cancellation, while counted and chunked bodies read through `read1`
+  (one underlying socket read per call) with a per-read socket timeout derived
+  from the same deadline and a deadline check between every read. The deadline
+  is checked again after the final empty read; open/connect failures are
+  normalised to `TIMEOUT`/`TRANSPORT_ERROR` and the connection/socket is always
+  closed.
+- The client context is built without `ssl.create_default_context` (which would
+  honour `SSLKEYLOGFILE` and write TLS session keys while certificate checks
+  still pass); key logging is forced off at construction and rejected again at
+  every open (construction and a later context change are both covered).
+- Provider header parser defects are rejected with `RESPONSE_INVALID` before
+  framing classification, so a malformed header line cannot hide later framing
+  fields from singleton/conflict checks.
+- Refusals are sanitised: parser and transport exceptions are mapped to stable
+  reasons outside their `except` blocks, so raw provider/parser text is not
+  retained in `__cause__`, `__context__` or the formatted traceback.
 - Provider framing is classified exactly once (`ResponseFraming`) and enforced by
   the body reader: duplicate singleton headers, conflicting
   `Content-Length`/`Transfer-Encoding`, malformed `Content-Length`, any transfer
-  coding that is not exactly `chunked` (accepting a whitespace-padded spelling
-  would disagree with `http.client`'s reader), missing framing, premature EOF,
+  coding that is not exactly `chunked`, missing framing, premature EOF,
   truncated chunk terminators, missing trailer blank lines and
   declared/received length mismatches are refused. Chunked bodies are parsed by
-  this module, not delegated to the stdlib trailer reader.
+  this module, not delegated to the stdlib trailer reader; chunk extensions are
+  rejected, trailer fields are grammar-checked and framing/routing trailer fields
+  are refused.
 - The entire 300-399 class is refused at both the transport and broker
   boundaries; `content-length` and streamed bytes both respect the ceiling.
 - The broker and transport scan every adapter-visible artefact for the
@@ -206,8 +222,17 @@ Verified here (deterministic, offline, `tests/a04`):
   re-asserted at every open, a retained context alias cannot weaken a later
   connect, and mock egress requires an explicit broker opt-in;
 - deadline phases that remain pending at expiry (connect and header parse) time
-  out, cancel the pending connection and close it; a body that completes in time
-  but whose final empty read crosses the deadline is refused;
+  out, cancel that send's connection and close it; overlapping sends cancel only
+  their own connection; a value published after the caller timed out is disposed;
+- body reads (counted and chunked) are checked after each underlying read, and a
+  body that completes in time but whose final empty read crosses the deadline is
+  refused;
+- environment-driven TLS key logging is disabled and a later key-log change is
+  rejected before any connection;
+- provider header parser defects, forbidden/malformed trailer fields and chunk
+  extensions are refused;
+- refusals retain no raw parser/provider text in their exception chain (verified
+  by formatted traceback, `__cause__`, `__context__`, `str` and `repr`);
 - authoritative chunked framing: whitespace-padded `Transfer-Encoding` refused,
   truncated chunk terminator/trailer refused, trailer headers accepted;
 - broker boundary declared-vs-actual `Content-Length` mismatch refused in both

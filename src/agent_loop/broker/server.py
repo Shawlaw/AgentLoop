@@ -862,6 +862,72 @@ class _EnvelopeError(Exception):
         self.detail = detail
 
 
+class _InboundReader:
+    """Unbuffered, absolute-deadline request reader for the mock endpoint.
+
+    ``BaseHTTPRequestHandler`` parses the request line and headers itself before
+    ``do_POST`` runs.  Its reads use an inactivity timeout per socket operation,
+    so incremental header input can keep a handler alive past the inbound
+    deadline.  This reader starts one absolute monotonic deadline at the first
+    byte of the request and recomputes the remaining budget before every
+    underlying ``recv``, covering the request line, every header line and the
+    envelope body with the same deadline.
+    """
+
+    def __init__(
+        self,
+        connection: socket.socket,
+        monotonic: Callable[[], float],
+        timeout_s: float,
+    ) -> None:
+        self._connection = connection
+        self._monotonic = monotonic
+        self._timeout_s = timeout_s
+        self._deadline: float | None = None
+
+    def reset_deadline(self) -> None:
+        self._deadline = None
+
+    def _start(self) -> float:
+        if self._deadline is None:
+            self._deadline = self._monotonic() + self._timeout_s
+        return self._deadline
+
+    def _recv(self, size: int) -> bytes:
+        deadline = self._start()
+        left = deadline - self._monotonic()
+        if left <= 0:
+            raise TimeoutError("inbound request exceeded the absolute deadline")
+        self._connection.settimeout(max(left, 0.001))
+        data = self._connection.recv(size)
+        if self._monotonic() >= deadline:
+            raise TimeoutError("inbound request outlived the absolute deadline")
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        maximum = limit if isinstance(limit, int) and limit > 0 else 65537
+        data = bytearray()
+        while len(data) < maximum:
+            chunk = self._recv(1)
+            if not chunk:
+                break
+            data += chunk
+            if chunk == b"\n":
+                break
+        return bytes(data)
+
+    def read(self, size: int = -1) -> bytes:
+        if not isinstance(size, int) or size < 0:
+            raise ValueError("bounded read size is required")
+        return self._recv(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+    def close(self) -> None:  # pragma: no cover - connection handled by server
+        return
+
+
 class _BrokerHandler(http.server.BaseHTTPRequestHandler):
     """One strict JSON envelope in, one sanitised envelope out."""
 
@@ -876,6 +942,31 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
     def handle_error(self, request: object, client_address: object) -> None:
         # Never print a traceback that could contain request data.
         return
+
+    def setup(self) -> None:
+        super().setup()
+        # Replace the stdlib buffered reader with one absolute-deadline reader;
+        # the request line and headers are then covered before do_POST runs.
+        try:
+            self.rfile.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+        self.rfile = _InboundReader(  # type: ignore[assignment]
+            self.connection, self.server.monotonic, INBOUND_TIMEOUT_S  # type: ignore[attr-defined]
+        )
+
+    def handle_one_request(self) -> None:
+        reset = getattr(self.rfile, "reset_deadline", None)
+        if callable(reset):
+            reset()
+        try:
+            super().handle_one_request()
+        except TimeoutError:
+            self.close_connection = True
+            try:
+                self._send_json(408, {"ok": False, "reason": BrokerReason.TIMEOUT.value})
+            except OSError:
+                pass
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib signature
         self._send_json(405, {"ok": False, "reason": BrokerReason.METHOD_NOT_ALLOWED.value})
@@ -968,15 +1059,20 @@ class _BrokerHandler(http.server.BaseHTTPRequestHandler):
         if media_type != "application/json":
             raise self._framing_error(415, BrokerReason.REQUEST_INVALID, "content-type must be JSON")
         raw = self._read_bounded(length)
+        failure: tuple[BrokerReason, str] | None = None
+        parsed: object = None
         try:
-            return parse_json(
+            parsed = parse_json(
                 raw,
                 reason=BrokerReason.REQUEST_INVALID,
                 max_bytes=MAX_ENVELOPE_BYTES,
                 max_string_chars=_base64_chars_for(MAX_ENVELOPE_BYTES) + MAX_ENVELOPE_FIELD_CHARS,
             )
         except Refused as exc:
-            raise self._framing_error(400, exc.reason, exc.detail) from exc
+            failure = (exc.reason, exc.detail)
+        if failure is not None:
+            raise self._framing_error(400, *failure)
+        return parsed
 
     def _read_bounded(self, length: int) -> bytes:
         monotonic = self.server.monotonic  # type: ignore[attr-defined]
@@ -1080,8 +1176,10 @@ def _decode_request(envelope: object, *, max_body_bytes: int) -> BrokerRequest:
     for name, value in headers_payload.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.headers must be strings")
-        if len(name) > MAX_ENVELOPE_FIELD_CHARS or len(value) > MAX_ENVELOPE_FIELD_CHARS:
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.headers are too long")
+        # Header grammar and shared byte limits are enforced by the broker's
+        # validate_request_headers() after authentication, so oversize values
+        # follow the normal HEADER_TOO_LARGE revocation/audit path instead of a
+        # pre-auth envelope error.
         headers.append((name, value))
 
     encoded = request_payload.get("body_b64", "")
@@ -1092,10 +1190,14 @@ def _decode_request(envelope: object, *, max_body_bytes: int) -> BrokerRequest:
         raise _EnvelopeError(413, BrokerReason.REQUEST_TOO_LARGE, "request body exceeds the policy limit")
     body = b""
     if encoded:
+        decoded_body: bytes | None = None
         try:
-            body = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 is invalid") from exc
+            decoded_body = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            decoded_body = None
+        if decoded_body is None:
+            raise _EnvelopeError(400, BrokerReason.REQUEST_INVALID, "request.body_b64 is invalid")
+        body = decoded_body
         # Decoded policy ceiling: a padding-identical encoding can still decode
         # one byte past the policy limit, so both checks are required.
         if len(body) > max_body_bytes:

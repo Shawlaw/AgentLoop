@@ -110,29 +110,38 @@ def parse_json(
         raise Refused(reason, "JSON payload must be bytes")
     if len(data) > max_bytes:
         raise Refused(reason, "JSON payload exceeds the byte ceiling")
+    decoded: str | None = None
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise Refused(reason, "JSON payload is not valid UTF-8") from exc
-    if len(text) > max_bytes:
+        decoded = data.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = None
+    if decoded is None:
+        raise Refused(reason, "JSON payload is not valid UTF-8")
+    if len(decoded) > max_bytes:
         raise Refused(reason, "JSON payload exceeds the character budget")
+    failure: str | None = None
+    parsed: object = None
     try:
         parsed = json.loads(
-            text,
+            decoded,
             object_pairs_hook=_reject_duplicates,
             parse_constant=_reject_constant,
             parse_float=_finite_float,
         )
-    except _DuplicateMember as exc:
-        raise Refused(reason, "JSON object has duplicate members") from exc
-    except _NonFiniteNumber as exc:
-        raise Refused(reason, "JSON document contains a non-finite number") from exc
-    except json.JSONDecodeError as exc:
-        raise Refused(reason, "JSON document is malformed") from exc
-    except RecursionError as exc:
-        raise Refused(reason, "JSON document exceeds the parser nesting limit") from exc
-    except ValueError as exc:  # pragma: no cover - defensive
-        raise Refused(reason, "JSON document is invalid") from exc
+    except _DuplicateMember:
+        failure = "JSON object has duplicate members"
+    except _NonFiniteNumber:
+        failure = "JSON document contains a non-finite number"
+    except json.JSONDecodeError:
+        failure = "JSON document is malformed"
+    except RecursionError:
+        failure = "JSON document exceeds the parser nesting limit"
+    except ValueError:  # pragma: no cover - defensive
+        failure = "JSON document is invalid"
+    if failure is not None:
+        # Raised after the except blocks: the parser exception (whose attributes
+        # can contain the raw provider text) is not retained in the chain.
+        raise Refused(reason, failure)
     _walk_bounded(parsed, reason=reason, max_string_chars=max_string_chars)
     return parsed
 
@@ -140,17 +149,20 @@ def parse_json(
 def canonical_json(value: object, *, reason: BrokerReason) -> bytes:
     """Serialise ``value`` into the canonical bytes the broker may forward."""
 
+    encoded: str | None = None
     try:
-        text = json.dumps(
+        encoded = json.dumps(
             value,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
             allow_nan=False,
         )
-    except (TypeError, ValueError) as exc:  # pragma: no cover - parsed input is plain JSON
-        raise Refused(reason, "value cannot be serialised as JSON") from exc
-    return text.encode("utf-8")
+    except (TypeError, ValueError):  # pragma: no cover - parsed input is plain JSON
+        encoded = None
+    if encoded is None:
+        raise Refused(reason, "value cannot be serialised as JSON")
+    return encoded.encode("utf-8")
 
 
 def iter_strings(value: object) -> list[str]:

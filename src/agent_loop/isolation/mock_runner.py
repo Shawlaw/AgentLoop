@@ -347,7 +347,7 @@ class MockSandboxRunner:
     def _write_file(self, action: SandboxAction) -> str:
         path = self._path(action.target)
         self._guard_canary(path)
-        if ".git" in _segments(path):
+        if self._is_git_metadata(path):
             raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "git metadata is not writable")
         if self._is_forbidden(path):
             raise _Denied(IsolationReason.PATH_ESCAPE, f"forbidden host path {path}")
@@ -400,6 +400,10 @@ class MockSandboxRunner:
         link_target = self._path(action.link_target, reason=IsolationReason.SYMLINK_ESCAPE)
         self._guard_canary(destination)
         self._guard_canary(link_target)
+        # Creating an entry inside Git metadata is a Git metadata write, even
+        # though it is not the WRITE_FILE action.
+        if self._is_git_metadata(destination):
+            raise _Denied(IsolationReason.GIT_HOOK_FORBIDDEN, "git metadata is not writable")
         if not _under_any(destination, (self._plan.scratch_path,)):
             raise _Denied(IsolationReason.PATH_ESCAPE, "symlink destination is outside scratch")
         if self._is_forbidden(link_target) or not _under_any(
@@ -425,6 +429,12 @@ class MockSandboxRunner:
             raise _Denied(IsolationReason.FORK_LIMIT_EXCEEDED, "pid budget exhausted")
         self._forks += 1
         return "fork is within the pid budget"
+
+    @staticmethod
+    def _is_git_metadata(path: str) -> bool:
+        """True when a path is inside Git metadata (including hooks)."""
+
+        return ".git" in _segments(path)
 
     # -- helpers ----------------------------------------------------------
 

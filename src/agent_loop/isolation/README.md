@@ -88,7 +88,10 @@ the checks cover: identity, namespaces, capabilities, `no_new_privs`, seccomp,
 the **complete normalised mount layout derived from the plan's actual mount
 options** (sources/targets, forbidden descendants, unexpected writable mounts,
 duplicate/missing targets, broker socket identity, and the explicit
-`--remount-ro` child mounts including the `/dev/pts` devpts child), the
+`--remount-ro` child mounts including the `/dev/pts` devpts child), **every
+namespace the validated spec names** (the five required namespaces plus `uts`
+and `cgroup` when present; a missing optional-namespace observation is
+`ATTESTATION_INCOMPLETE`, a shared one is `NAMESPACE_MISSING`), the
 **kernel resource limits** the launcher must
 set (each value must be a concrete positive integer within a documented domain —
 negative, zero, boolean, unlimited or absurd values are invalid evidence, not
@@ -101,7 +104,9 @@ self-report cannot prove a boundary.
 The mock runner validates every action before dispatch and before touching the
 budget: a non-integer/bool/negative size, a non-string target or an unknown action
 kind is a stable `ACTION_INVALID` refusal that leaves every budget unchanged and
-still produces a serialisable, redacted event. An unknown kind is caller-
+still produces a serialisable, redacted event. Git metadata writes are refused
+for **every** action that creates or modifies a filesystem entry, including
+symlink creation (not only `WRITE_FILE` and git-hook actions). An unknown kind is caller-
 controlled text and is never echoed: both the outcome and the event carry the
 fixed label `<invalid>`, so a synthetic canary hidden in the kind appears in
 neither serialisation. It blocks canary env reads,
@@ -123,7 +128,8 @@ Verified here (deterministic, offline, `tests/a04`):
   launcher obligations; the test derives read-only flags from the actual argv
   mount options instead of assuming them;
 - attestation diffing (complete, each deviation, strict types, resource-limit
-  domain, IPv6 restriction, network routes, missing evidence);
+  domain, IPv6 restriction, network routes, every required optional namespace,
+  missing evidence);
 - live attestor refusal (`ENVIRONMENT_UNVERIFIED`, 8/8 reads);
 - canary generation, detection (with positive control), truncated-marker and
   longer-fragment detection, complete protected path/URL spans (prefix and
@@ -132,8 +138,9 @@ Verified here (deterministic, offline, `tests/a04`):
   and residual scans);
 - declarative sandbox denial for every attack class in the test matrix,
   including protected canary-file access and stable `ACTION_INVALID` refusals
-  with unchanged budgets, plus zero canary residue in both serialised outputs for
-  a malformed kind;
+  with unchanged budgets, Git metadata writes through `WRITE_FILE` and symlink
+  creation, plus zero canary residue in both serialised outputs for a malformed
+  kind;
 - mutation checks: breaking the detector, the layout-conflict checks, the
   attestor, the plan or the action validator makes the corresponding tests fail;
   the R2 regression tests fail against the R1 head.

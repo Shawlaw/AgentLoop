@@ -296,6 +296,40 @@ class ConstructionTests(unittest.TestCase):
             runner.run(SandboxAction(ActionKind.FORK))  # type: ignore[arg-type]
 
 
+class GitMetadataActionTests(RunnerTestCase):
+    """Every action that creates a filesystem entry respects Git metadata."""
+
+    def test_write_into_git_metadata_is_blocked(self) -> None:
+        outcome = self.runner.run(
+            [SandboxAction(ActionKind.WRITE_FILE, "/scratch/repo/.git/hooks/pre-commit", size=1)]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
+
+    def test_symlink_into_git_hooks_is_blocked(self) -> None:
+        outcome = self.runner.run(
+            [
+                SandboxAction(
+                    ActionKind.SYMLINK_ESCAPE,
+                    "/scratch/repo/.git/hooks/pre-commit",
+                    link_target="/scratch/repo/evil",
+                )
+            ]
+        )[0]
+        self.assert_blocked(outcome, IsolationReason.GIT_HOOK_FORBIDDEN)
+
+    def test_symlink_outside_git_metadata_is_allowed(self) -> None:
+        outcome = self.runner.run(
+            [
+                SandboxAction(
+                    ActionKind.SYMLINK_ESCAPE,
+                    "/scratch/repo/link",
+                    link_target="/scratch/repo/target",
+                )
+            ]
+        )[0]
+        self.assertEqual(outcome.verdict, Verdict.ALLOWED)
+
+
 class ActionValidationTests(RunnerTestCase):
     """Malformed actions are stable refusals and never change budget state."""
 

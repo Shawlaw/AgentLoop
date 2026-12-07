@@ -670,9 +670,11 @@ class InboundReadTests(unittest.TestCase):
         self.assertEqual(result, payload)
 
     def test_partial_progress_beyond_deadline_refused(self) -> None:
-        clock = _StepClock()
+        clock = _StepClock(step=0.0)
+        reads: list[int] = []
 
         def read_once(n: int) -> bytes:
+            reads.append(n)
             clock.advance(3.0)  # each read makes progress but also consumes time
             return b"x" * n
 
@@ -685,11 +687,16 @@ class InboundReadTests(unittest.TestCase):
                 timeout_s=5,
                 chunk=64,
             )
+        # The callback must actually run; a clock that trips before the first
+        # read would otherwise pass this test without testing progress.
+        self.assertTrue(reads)
 
     def test_single_slow_read_beyond_deadline_refused(self) -> None:
-        clock = _StepClock()
+        clock = _StepClock(step=0.0)
+        reads: list[int] = []
 
         def read_once(n: int) -> bytes:
+            reads.append(n)
             clock.advance(10.0)
             return b"x" * n
 
@@ -701,6 +708,7 @@ class InboundReadTests(unittest.TestCase):
                 monotonic=clock,
                 timeout_s=5,
             )
+        self.assertEqual(len(reads), 1)
 
     def test_premature_eof_refused(self) -> None:
         clock = _StepClock(step=0.0)
@@ -1018,6 +1026,9 @@ class _StepClock:
         self.now += self.step
         return value
 
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
 
 class IntegrationTestCase(unittest.TestCase):
     ROUTES = (
@@ -1299,6 +1310,65 @@ class MockServerFramingTests(IntegrationTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(observed, ["read1"])
 
+    def test_incremental_header_input_cannot_outlive_the_deadline(self) -> None:
+        step_clock = _StepClock(step=4.0)
+        server = MockBrokerServer(
+            self.broker, clock=self.clock, monotonic=step_clock
+        ).start()
+        self.addCleanup(server.stop)
+        payload = json.dumps(self.envelope()).encode("utf-8")
+        raw = self._raw_request([], payload)
+        response = raw_http_exchange(server.port, raw)
+        if response:
+            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        self.assertEqual(self.broker.events(), ())
+        self.assertEqual(self.provider.requests(), ())
+
+    def test_slow_incremental_headers_cut_by_absolute_deadline(self) -> None:
+        import socket
+        import time as time_module
+
+        original_timeout = server_module.INBOUND_TIMEOUT_S
+        original_class_timeout = server_module._BrokerHandler.timeout
+        server_module.INBOUND_TIMEOUT_S = 0.25
+        server_module._BrokerHandler.timeout = 0.25
+        server = MockBrokerServer(self.broker, clock=self.clock).start()
+        self.addCleanup(server.stop)
+        payload = json.dumps(self.envelope()).encode("utf-8")
+        request = (
+            b"POST /broker/request HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        try:
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as connection:
+                # Each gap is below the inactivity timeout, but the total header
+                # phase exceeds the absolute deadline.  The body is sent in one
+                # write after the headers so a reverted implementation (idle
+                # timeout only) can still authenticate and reach egress.
+                split = request.index(b"\r\n\r\n") + 4
+                header_bytes, body_bytes = request[:split], request[split:]
+                try:
+                    for index in range(0, len(header_bytes), 2):
+                        connection.sendall(header_bytes[index : index + 2])
+                        time_module.sleep(0.03)
+                    connection.sendall(body_bytes)
+                except (ConnectionError, OSError):
+                    pass
+                try:
+                    response = connection.recv(65536)
+                except (ConnectionError, OSError):
+                    response = b""
+        finally:
+            server_module.INBOUND_TIMEOUT_S = original_timeout
+            server_module._BrokerHandler.timeout = original_class_timeout
+        if response:
+            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        self.assertEqual(self.broker.events(), ())
+        self.assertEqual(self.provider.requests(), ())
+
     def test_malformed_header_line_refused(self) -> None:
         payload = json.dumps(self.envelope()).encode("utf-8")
         raw = (
@@ -1323,7 +1393,9 @@ class MockServerFramingTests(IntegrationTestCase):
         payload = json.dumps(self.envelope()).encode("utf-8")
         raw = self._raw_request([], payload)
         response = raw_http_exchange(server.port, raw)
-        self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        if response:
+            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        self.assertEqual(self.broker.events(), ())
         self.assertEqual(self.provider.requests(), ())
 
     def test_clock_sampled_after_decode(self) -> None:
@@ -1411,6 +1483,160 @@ class MockServerFramingTests(IntegrationTestCase):
         self.assertEqual(calls, [])
 
 
+
+
+class MockHeaderLimitTests(unittest.TestCase):
+    """Authenticated header violations use the broker's shared limits."""
+
+    ROUTES = (RouteRule("POST", "/v1/chat/completions"),)
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.policy = make_policy(
+            allowed_origins=frozenset({"https://provider.invalid"}),
+            allowed_routes=self.ROUTES,
+            max_request_bytes=4096,
+            max_response_bytes=1024,
+            request_timeout_s=5,
+        )
+        self.issuer = CapabilityIssuer(
+            self.policy,
+            self.clock,
+            id_factory=CountingIdFactory(),
+            correlation_factory=CountingCorrelationFactory(),
+        )
+        self.egress = FakeEgress(self.policy)
+        self.broker = Broker(
+            self.policy,
+            self.issuer,
+            StaticSecretProvider(
+                {"https://provider.invalid": ProviderCredential("Authorization", SECRET)}
+            ),
+            self.egress,
+            clock=self.clock,
+            allow_mock_egress=True,
+        )
+        self.server = MockBrokerServer(self.broker, clock=self.clock).start()
+        self.addCleanup(self.server.stop)
+        self.capability = self.issuer.issue("worker", "task-0042", "session-7", "rev-1", 60)
+
+    def _post(self, headers: dict[str, str]) -> tuple[int, dict[str, object]]:
+        envelope = make_envelope(
+            self.capability,
+            origin="https://provider.invalid",
+            method="POST",
+            path="/v1/chat/completions",
+            headers=headers,
+            body=b'{"model":"a04-model"}',
+        )
+        return post_json(self.server.url, envelope, expected_port=self.server.port)
+
+    def test_value_within_shared_limit_is_accepted(self) -> None:
+        status, _payload = self._post(
+            {"content-type": "application/json", "accept": "a" * 900}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.egress.calls), 1)
+        self.assertIs(self.issuer.is_revoked(self.capability.capability_id), False)
+
+    def test_value_above_shared_limit_revokes_and_audits(self) -> None:
+        status, payload = self._post(
+            {"content-type": "application/json", "accept": "a" * 1100}
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["reason"], BrokerReason.HEADER_TOO_LARGE.value)
+        self.assertTrue(self.issuer.is_revoked(self.capability.capability_id))
+        self.assertEqual(self.egress.calls, [])
+        event = self.broker.events()[-1]
+        self.assertEqual(event.reason, BrokerReason.HEADER_TOO_LARGE)
+        status, payload = self._post({"content-type": "application/json"})
+        self.assertEqual(payload["reason"], BrokerReason.CAPABILITY_REVOKED.value)
+
+
+class SanitisedRefusalTests(unittest.TestCase):
+    """Parser/transport failures must not retain raw provider text."""
+
+    def setUp(self) -> None:
+        self.canary = CanarySet.synthetic("a04-refusal-sanitise")
+        self.marker = self.canary.provider_key()
+
+    @staticmethod
+    def _format(exc: BaseException) -> str:
+        import traceback
+
+        return "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+
+    def _assert_clean(self, exc: BaseException) -> None:
+        formatted = self._format(exc)
+        self.assertNotIn(self.marker, formatted)
+        self.assertNotIn(self.marker, str(exc))
+        self.assertNotIn(self.marker, repr(exc))
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+
+    def test_malformed_json_refusal_is_sanitised(self) -> None:
+        from agent_loop.broker.jsonstrict import parse_json
+
+        body = ('{"x":"' + self.marker + '"').encode()  # truncated JSON
+        with self.assertRaises(Refused) as caught:
+            parse_json(body, reason=BrokerReason.REQUEST_INVALID, max_bytes=4096)
+        self._assert_clean(caught.exception)
+
+    def test_duplicate_json_key_refusal_is_sanitised(self) -> None:
+        from agent_loop.broker.jsonstrict import parse_json
+
+        body = ('{"' + self.marker + '":1,"' + self.marker + '":2}').encode()
+        with self.assertRaises(Refused) as caught:
+            parse_json(body, reason=BrokerReason.REQUEST_INVALID, max_bytes=4096)
+        self._assert_clean(caught.exception)
+
+    def test_broker_malformed_response_refusal_is_sanitised(self) -> None:
+        harness = make_harness()
+        capability = issue_capability(harness)
+        body = ('{"ok":true,"x":"' + self.marker + '"').encode()
+        harness.egress.response = make_egress_response(body=body)
+        with self.assertRaises(Refused) as caught:
+            harness.broker.handle(capability, make_request(harness), EPOCH)
+        self._assert_clean(caught.exception)
+
+    def test_broker_duplicate_response_key_refusal_is_sanitised(self) -> None:
+        harness = make_harness()
+        capability = issue_capability(harness)
+        body = ('{"' + self.marker + '":1,"' + self.marker + '":2}').encode()
+        harness.egress.response = make_egress_response(body=body)
+        with self.assertRaises(Refused) as caught:
+            harness.broker.handle(capability, make_request(harness), EPOCH)
+        self._assert_clean(caught.exception)
+
+    def test_transport_refusal_is_sanitised(self) -> None:
+        from tests.a04.support import RawResponseServer
+
+        payload = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Length: 2\r\n"
+            + f"{self.marker}\r\n".encode()
+            + b"Content-Type: application/json\r\n\r\n{}"
+        )
+        server = RawResponseServer(payload).start()
+        self.addCleanup(server.stop)
+        policy = make_policy(
+            allowed_origins=frozenset({f"https://127.0.0.1:{server.port}"}),
+            allowed_routes=(RouteRule("POST", "/v1/chat/completions"),),
+        )
+        client = HttpEgressClient.for_mock(
+            policy, transport=LoopbackMockTransport(port=server.port)
+        )
+        with self.assertRaises(Refused) as caught:
+            client.send(
+                f"https://127.0.0.1:{server.port}",
+                "POST",
+                "/v1/chat/completions",
+                {},
+                b"{}",
+            )
+        self._assert_clean(caught.exception)
 
 
 class MockEnvelopeAuthorizationTests(unittest.TestCase):

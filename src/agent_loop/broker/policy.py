@@ -115,10 +115,13 @@ def canonical_origin(origin: str) -> str:
         raise Refused(BrokerReason.POLICY_INVALID, "IPv6 origins are not allowed")
     if any(character.isspace() for character in origin):
         raise Refused(BrokerReason.POLICY_INVALID, "origin must not contain whitespace")
+    parsed = None
     try:
         parsed = urlsplit(origin)
-    except ValueError as exc:  # pragma: no cover - urlsplit is lenient
-        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not a valid URL") from exc
+    except ValueError:  # pragma: no cover - urlsplit is lenient
+        parsed = None
+    if parsed is None:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not a valid URL")
     if parsed.scheme != "https":
         raise Refused(BrokerReason.HTTPS_REQUIRED, "only https origins are allowed")
     if parsed.path or parsed.query or parsed.fragment:
@@ -128,10 +131,14 @@ def canonical_origin(origin: str) -> str:
         raise Refused(BrokerReason.POLICY_INVALID, "origin has no host")
     if host != host.lower():
         raise Refused(BrokerReason.POLICY_INVALID, "origin host must be lowercase")
+    port: int | None = None
+    port_invalid = False
     try:
         port = parsed.port
-    except ValueError as exc:
-        raise Refused(BrokerReason.POLICY_INVALID, "origin port is invalid") from exc
+    except ValueError:
+        port_invalid = True
+    if port_invalid:
+        raise Refused(BrokerReason.POLICY_INVALID, "origin port is invalid")
     if port is not None and not 1 <= port <= 65535:  # pragma: no cover - urlsplit guards
         raise Refused(BrokerReason.POLICY_INVALID, "origin port is out of range")
     canonical = f"https://{host}" + (f":{port}" if port is not None else "")
@@ -157,10 +164,13 @@ def caller_origin(origin: object) -> str:
         raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin shape is not allowed")
     if any(character.isspace() for character in origin):
         raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin must not contain whitespace")
+    parsed = None
     try:
         parsed = urlsplit(origin)
-    except ValueError as exc:  # pragma: no cover - defensive
-        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not a valid URL") from exc
+    except ValueError:  # pragma: no cover - defensive
+        parsed = None
+    if parsed is None:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not a valid URL")
     if parsed.scheme != "https":
         raise Refused(BrokerReason.HTTPS_REQUIRED, "only https origins are allowed")
     if parsed.path or parsed.query or parsed.fragment:
@@ -168,10 +178,14 @@ def caller_origin(origin: object) -> str:
     host = parsed.hostname
     if not host or host != host.lower():
         raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin host is invalid")
+    port: int | None = None
+    port_invalid = False
     try:
         port = parsed.port
-    except ValueError as exc:
-        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin port is invalid") from exc
+    except ValueError:
+        port_invalid = True
+    if port_invalid:
+        raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin port is invalid")
     canonical = f"https://{host}" + (f":{port}" if port is not None else "")
     if canonical != origin:
         raise Refused(BrokerReason.ORIGIN_NOT_ALLOWED, "origin is not canonical")

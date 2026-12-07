@@ -20,6 +20,7 @@ from agent_loop.isolation import (
     expected_mount_layout,
     verify_environment,
 )
+from agent_loop.isolation import REQUIRED_NAMESPACES, NamespaceState
 from tests.a04.support import BROKER_SOCKET, FakeAttestor, complete_mounts, make_spec
 
 
@@ -519,6 +520,66 @@ class LiveAttestorTests(unittest.TestCase):
         report = verify_environment(LiveAttestor(), self.spec)
         self.assertEqual(set(report.reasons()), {IsolationReason.ATTESTATION_INCOMPLETE})
         self.assertEqual(len(report.findings), 8)
+
+
+
+
+class OptionalNamespaceTests(unittest.TestCase):
+    """Every namespace in the spec needs a matching typed observation."""
+
+    def _spec(self):
+        return make_spec(namespaces=REQUIRED_NAMESPACES | frozenset({"uts", "cgroup"}))
+
+    def _state(self, **overrides: object) -> NamespaceState:
+        values: dict[str, object] = {
+            "pid": True,
+            "mount": True,
+            "user": True,
+            "net": True,
+            "ipc": True,
+            "uts": True,
+            "cgroup": True,
+        }
+        values.update(overrides)
+        return NamespaceState(**values)  # type: ignore[arg-type]
+
+    def test_complete_optional_namespaces_pass(self) -> None:
+        spec = self._spec()
+        report = verify_environment(
+            FakeAttestor(spec, namespaces=self._state()), spec
+        )
+        self.assertTrue(report.ok)
+
+    def test_missing_uts_observation_is_incomplete(self) -> None:
+        spec = self._spec()
+        report = verify_environment(
+            FakeAttestor(spec, namespaces=self._state(uts=None)), spec
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_missing_cgroup_observation_is_incomplete(self) -> None:
+        spec = self._spec()
+        report = verify_environment(
+            FakeAttestor(spec, namespaces=self._state(cgroup=None)), spec
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.ATTESTATION_INCOMPLETE, report.reasons())
+
+    def test_shared_uts_namespace_is_rejected(self) -> None:
+        spec = self._spec()
+        report = verify_environment(
+            FakeAttestor(spec, namespaces=self._state(uts=False)), spec
+        )
+        self.assertFalse(report.ok)
+        self.assertIn(IsolationReason.NAMESPACE_MISSING, report.reasons())
+
+    def test_shared_cgroup_namespace_is_rejected(self) -> None:
+        spec = self._spec()
+        report = verify_environment(
+            FakeAttestor(spec, namespaces=self._state(cgroup=False)), spec
+        )
+        self.assertIn(IsolationReason.NAMESPACE_MISSING, report.reasons())
 
 
 if __name__ == "__main__":  # pragma: no cover
